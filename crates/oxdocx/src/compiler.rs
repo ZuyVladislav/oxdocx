@@ -38710,11 +38710,58 @@ Word $binom(2345, 1)$ inline text."#;
         );
         let styles = format!(r#"<w:styles xmlns:w="{W_NS}">
             <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
-                <w:rPr><w:rFonts w:ascii="Aptos"/><w:sz w:val="24"/></w:rPr>
+                <w:rPr><w:rFonts w:ascii="TestZeroLead" w:hAnsi="TestZeroLead"/><w:sz w:val="24"/></w:rPr>
             </w:style></w:styles>"#);
+        // Minimal valid SFNT (head + hhea + maxp) with zero residual natural leading
+        // so the test is independent of host OS fonts (e.g. Aptos on Windows Server runners).
+        let zero_lead_sfnt = {
+            let mut head = vec![0u8; 54];
+            head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+            head[18..20].copy_from_slice(&2048u16.to_be_bytes());
+            let mut hhea = vec![0u8; 36];
+            hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            hhea[4..6].copy_from_slice(&1923i16.to_be_bytes());
+            hhea[6..8].copy_from_slice(&(-577i16).to_be_bytes());
+            hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+            let mut maxp = vec![0u8; 6];
+            maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+            maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+            let tables: [(&[u8; 4], &[u8]); 3] = [(b"head", &head), (b"hhea", &hhea), (b"maxp", &maxp)];
+            let mut sfnt = Vec::new();
+            sfnt.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            sfnt.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+            sfnt.extend_from_slice(&32u16.to_be_bytes());
+            sfnt.extend_from_slice(&1u16.to_be_bytes());
+            sfnt.extend_from_slice(&16u16.to_be_bytes());
+            let mut offset = 12 + tables.len() * 16;
+            for (tag, data) in tables {
+                sfnt.extend_from_slice(tag);
+                sfnt.extend_from_slice(&0u32.to_be_bytes());
+                sfnt.extend_from_slice(&(offset as u32).to_be_bytes());
+                sfnt.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                offset += (data.len() + 3) & !3;
+            }
+            for (_, data) in tables {
+                sfnt.extend_from_slice(data);
+                while sfnt.len() % 4 != 0 {
+                    sfnt.push(0);
+                }
+            }
+            sfnt
+        };
         let bytes = build_minimal_docx(&doc, Some(&styles));
         let source = |mode| {
             let mut compiler = DocxToTypstCompiler::from_docx_bytes(&bytes).unwrap();
+            compiler.embedded_fonts.push(crate::embedded_fonts::EmbeddedFont {
+                declared_family: "TestZeroLead".to_string(),
+                actual_family: "TestZeroLead".to_string(),
+                bold: false,
+                italic: false,
+                supports_cyrillic: false,
+                from_cloud: false,
+                data: zero_lead_sfnt.clone(),
+            });
             compiler.styles.settings.compatibility_mode = mode;
             compiler.styles.settings.use_fe_layout = true;
             compiler.compile().unwrap().typst_source

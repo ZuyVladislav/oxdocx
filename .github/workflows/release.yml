@@ -105,9 +105,10 @@ jobs:
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           gh release create "${TAG}" dist/* \
+            --repo "${{ github.repository }}" \
             --title "OxDocx ${TAG}" \
             --generate-notes \
-            --verify-tag || gh release upload "${TAG}" dist/* --clobber
+            --verify-tag || gh release upload "${TAG}" dist/* --repo "${{ github.repository }}" --clobber
 
   publish-docker:
     name: Publish Docker Image to GHCR

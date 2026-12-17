@@ -12,7 +12,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         fonts-crosextra-carlito \
         fonts-crosextra-caladea \
         fonts-dejavu-core \
-        fonts-dejavu-extra \
         fonts-stix \
     && mkdir -p /opt/oxdocx-fonts \
     && find /usr/share/fonts/truetype /usr/share/fonts/opentype -type f \
