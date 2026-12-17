@@ -45,7 +45,7 @@ FROM gcr.io/distroless/cc-debian12:nonroot AS runtime-distroless
 
 LABEL org.opencontainers.image.title="oxdocx" \
       org.opencontainers.image.description="Native headless DOCX (OOXML) to PDF / PDF/A-2b layout engine (distroless, 512 MiB RO)" \
-      org.opencontainers.image.source="https://github.com/ZuyVladislav/oxdocx" \
+      org.opencontainers.image.source="https://github.com/zuyvladislav/oxdocx" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 ENV MALLOC_ARENA_MAX=2 \
@@ -73,7 +73,7 @@ FROM debian:bookworm-slim AS runtime-slim
 
 LABEL org.opencontainers.image.title="oxdocx" \
       org.opencontainers.image.description="Native headless DOCX (OOXML) to PDF / PDF/A-2b layout engine (debian-slim, 512 MiB RO)" \
-      org.opencontainers.image.source="https://github.com/ZuyVladislav/oxdocx" \
+      org.opencontainers.image.source="https://github.com/zuyvladislav/oxdocx" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 ENV MALLOC_ARENA_MAX=2 \

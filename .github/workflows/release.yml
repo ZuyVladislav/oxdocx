@@ -12,7 +12,6 @@ on:
 
 permissions:
   contents: write
-  packages: write
 
 jobs:
   build-binaries:
@@ -109,25 +108,3 @@ jobs:
             --title "OxDocx ${TAG}" \
             --generate-notes \
             --verify-tag || gh release upload "${TAG}" dist/* --repo "${{ github.repository }}" --clobber
-
-  publish-docker:
-    name: Publish Docker Image to GHCR
-    needs: build-binaries
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push GHCR images (slim + distroless)
-        run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          IMAGE="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
-          docker build --target runtime-slim -t "${IMAGE}:${TAG}" -t "${IMAGE}:latest" .
-          docker build --target runtime-distroless -t "${IMAGE}:${TAG}-distroless" -t "${IMAGE}:distroless" .
-          docker push "${IMAGE}:${TAG}"
-          docker push "${IMAGE}:latest"
-          docker push "${IMAGE}:${TAG}-distroless"
-          docker push "${IMAGE}:distroless"
