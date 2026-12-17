@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+*.pdb
+*.log
+*.pdf
+*.typ
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+# Built wasm-bindgen artifacts are generated in CI/Pages workflow
+/web/pkg/

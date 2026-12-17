@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/oxdocx",
+    "crates/oxdocx-wasm",
+]
+exclude = [
+    "vendor/krilla",
+    "vendor/typst-layout",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = false
+
+[patch.crates-io]
+krilla = { path = "vendor/krilla" }
+typst-layout = { path = "vendor/typst-layout" }

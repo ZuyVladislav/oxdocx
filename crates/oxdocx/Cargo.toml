@@ -1,0 +1,50 @@
+[package]
+name = "oxdocx"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "High-fidelity native headless DOCX (OOXML) to PDF layout engine built on Rust and Typst"
+repository = "https://github.com/ZuyVladislav/oxdocx"
+homepage = "https://github.com/ZuyVladislav/oxdocx"
+keywords = ["docx", "ooxml", "pdf", "typst", "layout"]
+categories = ["command-line-utilities", "text-processing"]
+
+[lib]
+name = "oxdocx"
+path = "src/lib.rs"
+
+[[bin]]
+name = "oxdocx"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli", "embedded-fonts"]
+cli = []
+embedded-fonts = ["typst-kit/embedded-fonts"]
+
+[dependencies]
+base64 = "0.22.1"
+comemo = "0.5.1"
+hypher = "0.1.8"
+typst = "0.15.1"
+typst-layout = "0.15.1"
+typst-pdf = "0.15.1"
+krilla = { path = "../../vendor/krilla", default-features = false }
+roxmltree = "0.21.2"
+zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
+ttf-parser = "0.25.1"
+rustybuzz = "0.20.1"
+time = { version = "0.3.55", features = ["parsing"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
+regex = "1.11"
+unicode-bidi = "0.3.18"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+typst-kit = { version = "0.15.1", default-features = false, features = ["scan-fonts"] }
+rayon = "1.12.0"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }

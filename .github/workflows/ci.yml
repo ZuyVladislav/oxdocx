@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+jobs:
+  test-linux:
+    name: Linux Tests (default + no-default-features)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install open-source fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea fonts-dejavu-core
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test oxdocx (default features)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test -p oxdocx --locked
+      - name: Test oxdocx (--no-default-features, zero bundled fonts)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test -p oxdocx --lib --no-default-features --locked
+      - name: Test vendored typst-layout patches
+        run: cargo test --manifest-path vendor/typst-layout/Cargo.toml --lib
+
+  test-windows:
+    name: Windows Tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check & test oxdocx
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test -p oxdocx --locked
+
+  test-macos:
+    name: macOS Check & CLI Tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check & test CLI
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo check -p oxdocx --all-targets --locked
+          cargo test -p oxdocx --bin oxdocx --locked
+
+  check-wasm:
+    name: WebAssembly Check (wasm32-unknown-unknown)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Check oxdocx-wasm
+        run: cargo check --target wasm32-unknown-unknown -p oxdocx-wasm --locked
+
+  docker-smoke:
+    name: Docker Build & 512m RO Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build slim image
+        run: docker build --target runtime-slim -t oxdocx:ci .
+      - name: Check image size & 512m read-only execution
+        run: |
+          docker images oxdocx:ci --format "Image size: {{.Size}}"
+          docker run --rm --read-only --network=none --memory=512m oxdocx:ci --version
+
+  mcp-smoke:
+    name: MCP Server Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify MCP JSON-RPC initialize and tools/list
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          reqs = [
+              {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+              {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+          ]
+          proc = subprocess.run(
+              [sys.executable, "mcp/server.py"],
+              input="\n".join(json.dumps(r) for r in reqs) + "\n",
+              text=True,
+              capture_output=True,
+              check=True,
+          )
+          lines = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+          assert lines[0]["result"]["serverInfo"]["name"] == "oxdocx-mcp"
+          names = {t["name"] for t in lines[1]["result"]["tools"]}
+          assert {"oxdocx_convert_pdf", "oxdocx_batch_convert", "oxdocx_emit_typst", "oxdocx_version"} <= names
+          print("MCP smoke test OK:", sorted(names))
+          PY

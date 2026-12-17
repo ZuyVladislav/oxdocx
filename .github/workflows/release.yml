@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-binaries:
+    name: Build ${{ matrix.asset_target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset_target: linux-x86_64
+            archive: tar.gz
+            bin: oxdocx
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset_target: linux-aarch64
+            archive: tar.gz
+            bin: oxdocx
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_target: windows-x86_64
+            archive: zip
+            bin: oxdocx.exe
+          - os: macos-14
+            target: aarch64-apple-darwin
+            asset_target: macos-aarch64
+            archive: tar.gz
+            bin: oxdocx
+          - os: macos-14
+            target: x86_64-apple-darwin
+            asset_target: macos-x86_64
+            archive: tar.gz
+            bin: oxdocx
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release --locked --target ${{ matrix.target }} -p oxdocx --bin oxdocx
+      - name: Package archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          STAGE="oxdocx-${TAG}-${{ matrix.asset_target }}"
+          mkdir -p "${STAGE}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${STAGE}/"
+          cp LICENSE NOTICE README.md "${STAGE}/"
+          tar -czf "${STAGE}.tar.gz" "${STAGE}"
+      - name: Package archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
+          $stage = "oxdocx-$tag-${{ matrix.asset_target }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "$stage\"
+          Copy-Item LICENSE, NOTICE, README.md "$stage\"
+          Compress-Archive -Path "$stage\*" -DestinationPath "$stage.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_target }}
+          path: |
+            oxdocx-*.tar.gz
+            oxdocx-*.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum oxdocx-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          gh release create "${TAG}" dist/* \
+            --title "OxDocx ${TAG}" \
+            --generate-notes \
+            --verify-tag || gh release upload "${TAG}" dist/* --clobber
+
+  publish-docker:
+    name: Publish Docker Image to GHCR
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push GHCR images (slim + distroless)
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          IMAGE="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
+          docker build --target runtime-slim -t "${IMAGE}:${TAG}" -t "${IMAGE}:latest" .
+          docker build --target runtime-distroless -t "${IMAGE}:${TAG}-distroless" -t "${IMAGE}:distroless" .
+          docker push "${IMAGE}:${TAG}"
+          docker push "${IMAGE}:latest"
+          docker push "${IMAGE}:${TAG}-distroless"
+          docker push "${IMAGE}:distroless"

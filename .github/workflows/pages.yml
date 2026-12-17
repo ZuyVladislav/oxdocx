@@ -1,0 +1,65 @@
+name: Deploy WebAssembly Demo (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "vendor/**"
+      - "web/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build-pages:
+    name: Build WASM Demo
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-bindgen-cli 0.2.130
+        run: |
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz" -o /tmp/wb.tar.gz
+          tar -xzf /tmp/wb.tar.gz -C /tmp
+          sudo mv /tmp/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/wasm-bindgen
+          wasm-bindgen --version
+      - name: Compile oxdocx-wasm (wasm-release)
+        run: cargo build --target wasm32-unknown-unknown --profile wasm-release -p oxdocx-wasm --locked
+      - name: Generate JS/WASM bindings into web/pkg
+        run: |
+          wasm-bindgen \
+            --target web \
+            --no-typescript \
+            --out-dir web/pkg \
+            target/wasm32-unknown-unknown/wasm-release/oxdocx_wasm.wasm
+          ls -lh web/pkg
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
+  deploy-pages:
+    name: Deploy to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build-pages
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

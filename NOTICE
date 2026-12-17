@@ -1,0 +1,103 @@
+OxDocx
+Copyright 2026 Vladislav Zyuzin and OxDocx Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+===============================================================================
+Third-Party Components and Modifications
+===============================================================================
+
+1. Modified `typst-layout` v0.15.1 (`vendor/typst-layout/`)
+   - Upstream project: Typst (https://github.com/typst/typst)
+   - Upstream copyright: Copyright The Typst Project Developers
+   - Upstream license: Apache License, Version 2.0
+   - Summary of modifications carried in `vendor/typst-layout/` (in compliance
+     with Section 4(b) of the Apache License, Version 2.0):
+     * `src/inline/gdi_metrics.rs` (added): optional thread-safe glyph-advance
+       matching for Word printer-grid quantization (pure Rust) and gated
+       Windows GDI `GetCharWidthI` (`#[cfg(windows)]`).
+     * `src/inline/metric_match.rs`, `src/inline/east_asian_font.rs`, and
+       compact binary metric tables (`metric_tables.bin`,
+       `metric_match_office.bin`, `metric_match_ext.bin`,
+       `metric_match_ext2.bin`, `metric_match_ext3.bin`,
+       `metric_match_proportional.bin`) (added): Metric-Matched Shaping lookup
+       and purely numeric OpenType OS/2, hmtx `x_advance`, and OpenType MATH
+       metric tables (0 bytes of proprietary fonts, glyph outlines, or hinting).
+       Used solely when rendering with open-source substitute fonts; returns
+       `None` when the requested font is natively installed.
+     * `src/inline/metric_lato.bin` (added): numeric OpenType metrics derived
+       from Lato 2.015 (Copyright 2011-2015 tyPoland, Lukasz Dziedzic),
+       distributed under the SIL Open Font License 1.1
+       (https://www.latofonts.com/). Contains character advances and line
+       metrics only.
+     * `src/inline/metric_open_sans.bin` (added): numeric OpenType metrics
+       derived from Open Sans (Copyright 2020 The Open Sans Project Authors),
+       distributed under the SIL Open Font License 1.1 / Apache-2.0. Contains
+       character advances and line metrics only.
+     * `src/inline/rtl_face.rs`, `src/inline/rtl_kashida.rs`,
+       `src/inline/rtl_metrics.rs`, `src/inline/rtl_simplified_kern.rs`,
+       `src/inline/rtl_width_data.rs`, `src/inline/rtl_widths.bin`,
+       `src/inline/rtl_arabic_kern.bin` (added): Arabic/Hebrew BiDi shaping
+       adjustments, Kashida justification, and purely numeric RTL advance and
+       kerning tables for open-font parity.
+     * `src/inline/shaping.rs` (modified): optional glyph-advance override hook,
+       Metric-Matched Shaping integration (`lookup_text_advance`,
+       `lookup_text_edges`, open-font MATH fallback), CJK punctuation spacing,
+       and Word-compatible trailing-space handling before line breaks.
+     * `src/inline/linebreak.rs` (modified): Word-compatible line-break rules
+       for hyphenated segments, CJK overflow punctuation, and justification
+       space compression.
+     * `src/inline/line.rs`, `src/inline/mod.rs`, `src/lib.rs` (modified):
+       exports and integration of `WordGdiGuard`, `metric_match`, and RTL
+       shaping helpers.
+     * `src/flow/exclusions.rs` (added) and `src/flow/collect.rs`,
+       `src/flow/compose.rs`, `src/flow/mod.rs` (modified): Word-compatible
+       floating-object wrap exclusions, balanced multi-column layout, line-level
+       `keepNext` sticky behavior (ECMA-376 §17.3.1.14), displaced footnote
+       reservation rollback, and removal of global block-fragment memoization to
+       bound batch RAM usage.
+     * `src/grid/mod.rs`, `src/grid/layouter.rs`, `src/grid/lines.rs`
+       (modified): support for `dc-row-min-h` metadata preserving
+       `<w:trHeight w:hRule="atLeast"/>` across split table rows, continuation
+       ascent restoration, and top-alignment of split cell continuation
+       fragments (`layout_cell_with_opts`, ECMA-376 §17.4.84).
+     * `src/pages/mod.rs`, `src/pages/run.rs` (modified): per-section first-page
+       margin overrides (`titlePg` header/footer parity) and removal of top-level
+       full-document memoization to bound batch RAM usage.
+     * `src/math/mod.rs`, `src/math/accent.rs`, `src/math/fenced.rs`,
+       `src/math/fraction.rs`, `src/math/fragment/glyph.rs`,
+       `src/math/fragment/mod.rs`, `src/math/line.rs`, `src/math/radical.rs`,
+       `src/math/scripts.rs`, `src/math/shaping.rs`, `src/math/table.rs`
+       (modified): OMML-compatible math layout metrics, spacing, reading order,
+       and Metric-Matched OpenType MATH constants/glyphs for open math fonts.
+
+2. Vendored `krilla` v0.8.2 (`vendor/krilla/`), maintained by Laurenz Stampfl
+   and contributors
+   - Upstream project: https://github.com/LaurenzV/krilla
+   - Upstream license: MIT OR Apache-2.0. Distributed here under Apache-2.0.
+   - The ICC assets retain their upstream CC0 license in
+     `vendor/krilla/icc/LICENSE`.
+   - Summary of modifications carried in `vendor/krilla/` (in compliance with
+     Section 4(b) of the Apache License, Version 2.0):
+     * `src/text/font.rs` (modified): emits the font descriptor ascent and
+       descent selected by `skrifa`, respecting the OpenType `USE_TYPO_METRICS`
+       flag.
+     * Updated annotation bounds to use primitive `f32` infinity constants.
+
+3. Additional Open-Source Dependencies (resolved via Cargo)
+   - `typst`, `typst-pdf`, `typst-kit`, `comemo` (Apache-2.0)
+   - `roxmltree`, `ttf-parser`, `rustybuzz`, `unicode-bidi`, `hypher` (MIT / Apache-2.0)
+   - `zip`, `image`, `regex`, `rayon`, `time`, `base64` (MIT / Apache-2.0)
+
+4. Proprietary Fonts Notice
+   - OxDocx does NOT bundle, distribute, or embed any proprietary Microsoft
+     fonts (such as Times New Roman, Calibri, Cambria, or Arial).
+   - Document-embedded fonts (`word/fontTable.xml` + `word/fonts/*.odttf`)
+     provided inside input `.docx` archives are deobfuscated in memory per
+     ECMA-376 Part 1 §17.8.1 solely for rendering that document.
+   - On Linux, macOS, WASM, and `--pure-rust` environments without proprietary
+     fonts, OxDocx automatically maps OOXML font families to open-source
+     metric-compatible fonts (`Liberation Serif/Sans/Mono`, `Carlito`,
+     `Caladea`, `STIX Two Math`, `Libertinus Math`, `New Computer Modern Math`,
+     `DejaVu`, `Noto`, and optional `embedded-fonts` feature) via `--font-dir`
+     or system font paths.

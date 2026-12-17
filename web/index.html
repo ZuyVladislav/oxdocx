@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; frame-src blob:; object-src blob:; worker-src 'self'; img-src 'self' data: blob:;"
+  />
+  <title>OxDocx — Native Rust DOCX to PDF in WebAssembly</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-row">
+          <h1>OxDocx</h1>
+          <span id="version-pill" class="pill pill-version">v1.0.0</span>
+          <span class="pill">100% Client-Side WASM · 0 bytes uploaded</span>
+        </div>
+        <p class="subtitle">
+          High-fidelity headless DOCX (OOXML) to PDF &amp; PDF/A-2b engine compiled to WebAssembly with metric-matched open-source fonts.
+        </p>
+      </div>
+      <div class="top-links">
+        <a class="btn" href="https://github.com/ZuyVladislav/oxdocx" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="btn" href="https://github.com/ZuyVladislav/oxdocx/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noopener noreferrer">Benchmarks</a>
+      </div>
+    </header>
+
+    <main class="grid">
+      <section class="card">
+        <div class="status-bar" role="status" aria-live="polite">
+          <span id="status-dot" class="dot"></span>
+          <span id="status-text">Initializing WebAssembly worker...</span>
+        </div>
+
+        <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop a DOCX file here or click to browse">
+          <div class="dropzone-title">Drop a .docx file here</div>
+          <div class="dropzone-hint">or click to choose from disk (processed strictly in browser memory)</div>
+          <input id="file-input" class="hidden-input" type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
+        </div>
+
+        <div class="sample-row">
+          <button id="sample-btn" class="btn btn-primary" type="button" disabled>Load Sample DOCX</button>
+          <button id="rerender-btn" class="btn" type="button" disabled>Re-render</button>
+        </div>
+
+        <h2 class="section-label">Render Options</h2>
+        <div class="control-group">
+          <label class="field-row">
+            <span>Track Changes</span>
+            <select id="revisions-select">
+              <option value="accept" selected>Accept (Final)</option>
+              <option value="markup">All Markup (Ins/Del)</option>
+              <option value="markup-format">Markup + Formatting</option>
+              <option value="reject">Reject (Original)</option>
+            </select>
+          </label>
+          <label class="field-row">
+            <span>Comments</span>
+            <select id="comments-select">
+              <option value="hide" selected>Hide</option>
+              <option value="margin">Margin Cards (Word-style)</option>
+              <option value="inline">Inline</option>
+              <option value="endnotes">Endnotes</option>
+            </select>
+          </label>
+          <label class="checkbox-row">
+            <input id="pdfa-check" type="checkbox" />
+            <span>Export archival PDF/A-2b (ISO 19005-2)</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="eval-fields-check" type="checkbox" />
+            <span>Evaluate dynamic fields (PAGE, NUMPAGES)</span>
+          </label>
+        </div>
+
+        <h2 class="section-label">Last Render</h2>
+        <div class="metrics-grid">
+          <div class="metric-box">
+            <div class="metric-label">Render Time</div>
+            <div id="metric-time" class="metric-value">-</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">Pages</div>
+            <div id="metric-pages" class="metric-value">-</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">DOCX Size</div>
+            <div id="metric-in-size" class="metric-value">-</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">PDF Size</div>
+            <div id="metric-out-size" class="metric-value">-</div>
+          </div>
+        </div>
+
+        <div id="error-banner" class="error-banner" role="alert"></div>
+
+        <div class="privacy-note">
+          <strong>Zero-upload guarantee:</strong> enforced via strict CSP (<code>connect-src 'self'</code>).
+          Open DevTools → Network tab while dropping any confidential document — zero bytes leave your browser.
+        </div>
+      </section>
+
+      <section class="card preview-card">
+        <div class="preview-header">
+          <span id="preview-title" class="preview-title">No document rendered yet</span>
+          <div class="preview-actions">
+            <button id="open-tab-btn" class="btn" type="button" disabled>Open in Tab</button>
+            <button id="download-btn" class="btn btn-primary" type="button" disabled>Download PDF</button>
+          </div>
+        </div>
+        <div class="preview-body">
+          <div id="preview-empty" class="preview-empty">
+            <h2>Drop any Word document to preview PDF</h2>
+            <p>
+              Try <strong>Load Sample DOCX</strong> to inspect native OMML math equations, styled tables, Track Changes, and Word-style margin comment cards — rendered locally by Rust + Typst in WebAssembly.
+            </p>
+          </div>
+          <iframe id="preview-frame" class="preview-frame" title="Rendered PDF preview"></iframe>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
