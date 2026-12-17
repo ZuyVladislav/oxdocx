@@ -4,6 +4,7 @@
 *.log
 *.pdf
 *.typ
+!crates/**/*.typ
 .DS_Store
 Thumbs.db
 __pycache__/

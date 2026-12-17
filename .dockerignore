@@ -7,5 +7,6 @@ skills/
 *.pdf
 *.docx
 *.typ
+!crates/**/*.typ
 *.pdb
 *.log
