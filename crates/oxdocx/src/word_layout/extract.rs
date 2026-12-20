@@ -2247,7 +2247,6 @@ impl<'a> ExtractCtx<'a> {
 
         let mark_vanished = pp.p_mark_rpr.as_ref().is_some_and(|r| r.vanish);
         let is_vanished = mark_vanished
-            && !in_table
             && !in_hf
             && !has_change_bar
             && inlines.is_empty()

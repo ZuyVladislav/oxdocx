@@ -33,7 +33,7 @@ COPY crates/oxdocx-wasm ./crates/oxdocx-wasm
 
 # 3. Build pure Rust OxDocx v2.0 release CLI binary (~14 MB ELF, zero Typst)
 ENV RUSTFLAGS="-D warnings"
-RUN cargo build --release --locked -p oxdocx --bin oxdocx \
+RUN cargo build --release --locked --no-default-features --features cli -p oxdocx --bin oxdocx \
     && chmod 0555 target/release/oxdocx \
     && ldd target/release/oxdocx \
     && ls -lh target/release/oxdocx
@@ -44,7 +44,7 @@ RUN cargo build --release --locked -p oxdocx --bin oxdocx \
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime-distroless
 
 LABEL org.opencontainers.image.title="oxdocx" \
-      org.opencontainers.image.version="2.0.0" \
+      org.opencontainers.image.version="2.0.1" \
       org.opencontainers.image.description="Pure Rust headless DOCX (OOXML) to PDF / PDF/A-2b direct layout engine (distroless, 512 MiB RO)" \
       org.opencontainers.image.source="https://github.com/ZuyVladislav/oxdocx" \
       org.opencontainers.image.licenses="Apache-2.0"
@@ -73,7 +73,7 @@ CMD ["--help"]
 FROM debian:bookworm-slim AS runtime-slim
 
 LABEL org.opencontainers.image.title="oxdocx" \
-      org.opencontainers.image.version="2.0.0" \
+      org.opencontainers.image.version="2.0.1" \
       org.opencontainers.image.description="Pure Rust headless DOCX (OOXML) to PDF / PDF/A-2b direct layout engine (debian-slim, 512 MiB RO)" \
       org.opencontainers.image.source="https://github.com/ZuyVladislav/oxdocx" \
       org.opencontainers.image.licenses="Apache-2.0"

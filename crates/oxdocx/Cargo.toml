@@ -1,6 +1,6 @@
 [package]
 name = "oxdocx"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "High-fidelity native headless DOCX (OOXML) to PDF and PDF/A-2b layout engine in pure Rust"
@@ -19,8 +19,9 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [features]
-default = ["cli"]
+default = ["cli", "bundled-fonts"]
 cli = []
+bundled-fonts = []
 
 [dependencies]
 base64 = "0.22.1"

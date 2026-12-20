@@ -5647,3 +5647,173 @@ fn floating_table_tblpxspec_right_with_jc_right_compat11_preserves_pair_and_flow
         "paired floating tables must not push main body flow excessively downward: ry={ry:.1}, ly={ly:.1}, body_y={by:.1}"
     );
 }
+
+#[test]
+fn table_cell_vanished_empty_paragraph_collapses_height_without_collapsing_vanished_only_cell() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tblPr><w:tblW w:w="9000" w:type="dxa"/></w:tblPr>
+      <w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid>
+      <w:tr>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="9000" w:type="dxa"/></w:tcPr>
+          <w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>TOP_CELL_LINE</w:t></w:r></w:p>
+          <w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="480" w:lineRule="auto"/><w:rPr><w:vanish/></w:rPr></w:pPr><w:r><w:rPr><w:vanish/></w:rPr></w:r></w:p>
+          <w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>BOTTOM_CELL_LINE</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="9000" w:type="dxa"/></w:tcPr>
+          <w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:rPr><w:vanish/></w:rPr></w:pPr><w:r><w:rPr><w:vanish/></w:rPr></w:r></w:p>
+        </w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="9000" w:type="dxa"/></w:tcPr>
+          <w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>AFTER_VANISHED_ROW</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[("word/document.xml", doc_xml)]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let pag = paginate_document(&ir, &mut pool, &mut mb);
+
+    let find_y = |needle: &str| -> f64 {
+        pag.pages[0]
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawCmd::TextSegment { baseline_y, seg, .. } if seg.text.contains(needle) => {
+                    Some(*baseline_y)
+                }
+                _ => None,
+            })
+            .expect(needle)
+    };
+    let y_top = find_y("TOP_CELL_LINE");
+    let y_bot = find_y("BOTTOM_CELL_LINE");
+    let y_after = find_y("AFTER_VANISHED_ROW");
+
+    // Vanished empty paragraph with double spacing (~27pt) between TOP and BOTTOM must collapse to 0pt.
+    assert!(
+        (y_bot - y_top) < 18.0,
+        "vanished empty paragraph inside non-empty cell must collapse to 0pt, got gap={:.2}pt",
+        y_bot - y_top
+    );
+    // Row 2 has only a vanished paragraph, so it must still keep single-line row height (>8pt).
+    assert!(
+        (y_after - y_bot) > 20.0,
+        "cell containing only a vanished paragraph must preserve non-zero row height, got {:.2}pt",
+        y_after - y_bot
+    );
+}
+
+#[test]
+fn floating_table_square_wrap_preserves_preceding_paragraph_space_after() {
+    let make_doc = |with_float: bool| {
+        let float_xml = if with_float {
+            r#"<w:tbl>
+      <w:tblPr>
+        <w:tblpPr w:leftFromText="180" w:rightFromText="180" w:vertAnchor="text" w:horzAnchor="margin" w:tblpXSpec="right" w:tblpY="0"/>
+        <w:tblW w:w="2800" w:type="dxa"/>
+      </w:tblPr>
+      <w:tblGrid><w:gridCol w:w="2800"/></w:tblGrid>
+      <w:tr><w:tc><w:tcPr><w:tcW w:w="2800" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>SIDE_FLOAT</w:t></w:r></w:p></w:tc></w:tr>
+    </w:tbl>"#
+        } else {
+            ""
+        };
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:spacing w:before="0" w:after="240" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>BEFORE_FLOAT</w:t></w:r></w:p>
+    {float_xml}
+    <w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>AFTER_FLOAT</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr>
+  </w:body>
+</w:document>"#
+        )
+    };
+
+    let measure_gap = |with_float: bool| -> f64 {
+        let bytes = build_test_docx(&[("word/document.xml", &make_doc(with_float))]);
+        let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+        let mut pool = FontPool::new(&ir.embedded_fonts);
+        let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+        let pag = paginate_document(&ir, &mut pool, &mut mb);
+        let find_y = |needle: &str| -> f64 {
+            pag.pages[0]
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    DrawCmd::TextSegment { baseline_y, seg, .. } if seg.text.contains(needle) => {
+                        Some(*baseline_y)
+                    }
+                    _ => None,
+                })
+                .expect(needle)
+        };
+        find_y("AFTER_FLOAT") - find_y("BEFORE_FLOAT")
+    };
+
+    let gap_plain = measure_gap(false);
+    let gap_with_float = measure_gap(true);
+    assert!(
+        (gap_with_float - gap_plain).abs() < 0.5,
+        "side-wrapped floating table must preserve preceding paragraph space_after: plain={gap_plain:.2}pt, with_float={gap_with_float:.2}pt"
+    );
+}
+
+#[test]
+fn font_availability_guard_rejects_text_without_fonts_and_bundled_fonts_cover_core_families() {
+    assert!(super::validate_font_availability(true, 0, false).is_err());
+    assert!(super::validate_font_availability(false, 0, false).is_ok());
+    assert!(super::validate_font_availability(true, 1, false).is_ok());
+    assert!(super::validate_font_availability(true, 0, true).is_ok());
+
+    let text_doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Hello</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let empty_doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p/>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let ir_text = extract_docx_bytes_to_ir(
+        &build_test_docx(&[("word/document.xml", text_doc)]),
+        &CompileOptions::default(),
+    )
+    .expect("ir_text");
+    let ir_empty = extract_docx_bytes_to_ir(
+        &build_test_docx(&[("word/document.xml", empty_doc)]),
+        &CompileOptions::default(),
+    )
+    .expect("ir_empty");
+    assert!(super::ir_has_visible_text(&ir_text));
+    assert!(!super::ir_has_visible_text(&ir_empty));
+
+    #[cfg(feature = "bundled-fonts")]
+    {
+        let pairs = crate::bundled_fonts::bundled_font_pairs();
+        assert_eq!(pairs.len(), 21, "bundled open-source fallback set must include 21 faces");
+        assert!(
+            pairs.iter().all(|(_, b)| !b.is_empty()),
+            "all bundled font buffers must be non-empty"
+        );
+    }
+}

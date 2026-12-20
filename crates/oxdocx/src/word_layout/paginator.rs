@@ -3481,10 +3481,10 @@ pub fn paginate_document(
                                 cur_y = cur_y.max(ex_b);
                                 at_col_top = false;
                                 col_region.record_y(cur_col_idx, cur_y);
+                                prev_meta = Some(meta.clone());
                             } else if fp.y_spec == Some(CellVAlign::Bottom) {
                                 col_region.record_y(cur_col_idx, ex_b.min(body_bottom_y));
                             }
-                            prev_meta = Some(meta.clone());
                             continue;
                         } else {
                             // MS Word page-anchored overheight floating table rule: when a
@@ -4164,10 +4164,18 @@ fn prepare_blocks<'a>(
     math_measurer: &mut dyn MathMeasurer,
     field_ctx: Option<FieldEvalContext>,
 ) -> Vec<PreparedBlock<'a>> {
+    let has_visible_nested = !is_nested
+        || blocks
+            .iter()
+            .any(|b| !matches!(b, BlockIR::Paragraph(p) if p.is_vanished));
     let mut out = Vec::with_capacity(blocks.len());
     for (b_idx, block) in blocks.iter().enumerate() {
         match block {
-            BlockIR::Paragraph(p) if p.is_vanished => continue,
+            BlockIR::Paragraph(p)
+                if p.is_vanished && (has_visible_nested || b_idx + 1 < blocks.len()) =>
+            {
+                continue
+            }
             BlockIR::Paragraph(p) => {
                 let lines = layout_paragraph_lines(p, avail_w, settings, pool, math_measurer, field_ctx);
                 let meta = BlockSpacingMeta {

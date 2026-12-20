@@ -1418,6 +1418,10 @@ fn lookup_in_index(
     None
 }
 
+pub(crate) fn has_any_indexed_fonts() -> bool {
+    with_active_file_index(|index| !index.is_empty())
+}
+
 fn with_active_file_index<R>(f: impl FnOnce(&FontIndex) -> R) -> R {
     let lock = FILE_INDEX_CACHE.get_or_init(|| RwLock::new(None));
     if let Ok(guard) = lock.read() {
@@ -1426,10 +1430,32 @@ fn with_active_file_index<R>(f: impl FnOnce(&FontIndex) -> R) -> R {
         }
     }
     // Build the index outside the write lock: FontIndex::scan uses rayon's global
-    // pool, while rayon workers (e.g. SharedTypstEnv::init_with_options) also call
-    // with_active_file_index -> read(). Holding write() across rayon work starves
-    // the pool and deadlocks under concurrent initialization.
-    let scanned = FontIndex::scan(&active_search_dirs());
+    // pool, while rayon workers also call with_active_file_index -> read().
+    // Holding write() across rayon work starves the pool and deadlocks under
+    // concurrent initialization.
+    #[allow(unused_mut)]
+    let mut scanned = FontIndex::scan(&active_search_dirs());
+    #[cfg(feature = "bundled-fonts")]
+    {
+        // When no explicit `--font-dir` was supplied, automatically register the
+        // built-in open-source fallback font bundle so minimal/headless containers
+        // without system fonts render full text and math out of the box.
+        if runtime_cfg().custom_font_dirs.is_empty() {
+            let pairs = crate::bundled_fonts::bundled_font_pairs();
+            let mem_lock = MEMORY_FONT_BYTES.get_or_init(|| RwLock::new(HashMap::new()));
+            if let Ok(mut g) = mem_lock.write() {
+                for (path, bytes) in pairs {
+                    g.entry(path.clone()).or_insert_with(|| Arc::clone(bytes));
+                }
+            }
+            let (bundled_idx, _) = FontIndex::from_memory_fonts(pairs);
+            if scanned.is_empty() {
+                scanned = bundled_idx;
+            } else {
+                scanned.merge_missing_from(bundled_idx);
+            }
+        }
+    }
     {
         let mut guard = lock.write().unwrap_or_else(|err| err.into_inner());
         if guard.is_none() {

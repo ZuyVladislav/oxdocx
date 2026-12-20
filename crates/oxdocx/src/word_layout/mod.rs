@@ -156,6 +156,85 @@ pub fn render_word_ir_to_pdf(
     render_word_ir_with_math_bank(ir, opts, math_bank, parse_s)
 }
 
+/// Returns `true` if `ir` contains any visible text, field result, list marker, or math expression
+/// that requires at least one usable font face to render.
+pub fn ir_has_visible_text(ir: &WordDocIR) -> bool {
+    fn blocks_have_text(blocks: &[ir::BlockIR]) -> bool {
+        blocks.iter().any(|b| match b {
+            ir::BlockIR::Paragraph(p) => {
+                p.list_marker.is_some()
+                    || p.inlines.iter().any(|inl| match inl {
+                        ir::InlineIR::Text(tr) => !tr.text.trim().is_empty(),
+                        ir::InlineIR::Field { fallback_text, .. } => {
+                            !fallback_text.trim().is_empty()
+                        }
+                        ir::InlineIR::FootnoteRef { mark_text, .. } => {
+                            !mark_text.trim().is_empty()
+                        }
+                        ir::InlineIR::Ruby(_)
+                        | ir::InlineIR::Math(_)
+                        | ir::InlineIR::MathFallback(_) => true,
+                        _ => false,
+                    })
+                    || p.anchored_textboxes
+                        .iter()
+                        .any(|tb| blocks_have_text(&tb.blocks))
+            }
+            ir::BlockIR::Table(t) => t
+                .rows
+                .iter()
+                .any(|r| r.cells.iter().any(|c| blocks_have_text(&c.blocks))),
+        })
+    }
+
+    ir.sections.iter().any(|sec| {
+        blocks_have_text(&sec.blocks)
+            || sec
+                .headers_footers
+                .default_header
+                .as_ref()
+                .is_some_and(|s| blocks_have_text(&s.blocks))
+            || sec
+                .headers_footers
+                .first_header
+                .as_ref()
+                .is_some_and(|s| blocks_have_text(&s.blocks))
+            || sec
+                .headers_footers
+                .even_header
+                .as_ref()
+                .is_some_and(|s| blocks_have_text(&s.blocks))
+            || sec
+                .headers_footers
+                .default_footer
+                .as_ref()
+                .is_some_and(|s| blocks_have_text(&s.blocks))
+            || sec
+                .headers_footers
+                .first_footer
+                .as_ref()
+                .is_some_and(|s| blocks_have_text(&s.blocks))
+            || sec
+                .headers_footers
+                .even_footer
+                .as_ref()
+                .is_some_and(|s| blocks_have_text(&s.blocks))
+    }) || ir.footnotes.values().any(|f| blocks_have_text(f))
+}
+
+pub(crate) fn validate_font_availability(
+    has_text: bool,
+    loaded_count: usize,
+    has_indexed: bool,
+) -> Result<(), String> {
+    if has_text && loaded_count == 0 && !has_indexed {
+        return Err(
+            "no_fonts_available: no usable fonts found to render document text; install open-source fonts (e.g. fonts-liberation) or pass --font-dir <PATH>".to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn render_word_ir_with_math_bank(
     ir: WordDocIR,
     opts: &CompileOptions,
@@ -165,7 +244,14 @@ fn render_word_ir_with_math_bank(
     let t1 = StageTimer::start();
     let mut pool = font_pool::FontPool::new(&ir.embedded_fonts);
     pool.set_font_table_fallbacks(&ir.font_table_fallbacks);
+    let has_text = ir_has_visible_text(&ir);
+    validate_font_availability(
+        has_text,
+        pool.loaded_count(),
+        crate::metrics::has_any_indexed_fonts(),
+    )?;
     let paginated = paginator::paginate_document(&ir, &mut pool, &mut math_bank);
+    validate_font_availability(has_text, pool.loaded_count(), false)?;
     let pages = paginated.pages.len();
     let pdf = render_krilla::render_paginated_to_pdf(&ir, &paginated, &pool, &math_bank, opts)?;
     let layout_s = t1.elapsed_secs();

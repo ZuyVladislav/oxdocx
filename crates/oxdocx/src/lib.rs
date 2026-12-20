@@ -5,6 +5,8 @@
 #![allow(dead_code, unused_imports)]
 
 mod bidi;
+#[cfg(feature = "bundled-fonts")]
+mod bundled_fonts;
 mod charts;
 mod embedded_fonts;
 mod fields;

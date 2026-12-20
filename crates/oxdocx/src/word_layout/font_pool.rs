@@ -341,6 +341,11 @@ impl FontPool {
         &self.fonts[id.0]
     }
 
+    #[inline]
+    pub fn loaded_count(&self) -> usize {
+        self.fonts.len()
+    }
+
     fn register_bytes(
         &mut self,
         bytes: Arc<Vec<u8>>,

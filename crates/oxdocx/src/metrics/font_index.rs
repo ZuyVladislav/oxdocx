@@ -522,6 +522,27 @@ impl FontIndex {
         Self::scan_direct(dirs)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.families.is_empty() && self.files.is_empty()
+    }
+
+    /// Merges missing families, filenames, and metadata from `other` without
+    /// overwriting any face already discovered in `self`.
+    pub fn merge_missing_from(&mut self, other: FontIndex) {
+        for (name, face) in other.files {
+            self.files.entry(name).or_insert(face);
+        }
+        for (key, m) in other.meta {
+            self.meta.entry(key).or_insert(m);
+        }
+        for (key, tf) in other.typst_families {
+            self.typst_families.entry(key).or_insert(tf);
+        }
+        for (fam, variants) in other.families {
+            self.families.entry(fam).or_insert(variants);
+        }
+    }
+
     pub fn from_memory_fonts(fonts: &[(PathBuf, std::sync::Arc<Vec<u8>>)]) -> (Self, usize) {
         let mut index = Self::default();
         let mut face_count = 0usize;

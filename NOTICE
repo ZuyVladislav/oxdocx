@@ -35,14 +35,20 @@ Third-Party Components and Modifications
      `unicode-bidi`, `hypher`, `zip`, `image`, `regex`, `rayon`, `time`,
      `base64` (MIT / Apache-2.0).
 
-4. Proprietary Fonts Notice
+4. Open-Source Fallback Fonts and Proprietary Fonts Notice
    - OxDocx does NOT bundle, distribute, or embed any proprietary Microsoft
      fonts (such as Times New Roman, Calibri, Cambria, or Arial).
+   - Standalone CLI binaries (built with the default `bundled-fonts` feature)
+     embed 21 open-source metric-compatible fonts from `web/fonts/` as a
+     zero-config fallback for headless containers without system fonts:
+     * Liberation Fonts 2 (`Liberation Serif`, `Liberation Sans`,
+       `Liberation Mono`) - SIL Open Font License 1.1 (OFL-1.1).
+     * `Carlito` (Google Crosextra) - SIL Open Font License 1.1 (OFL-1.1).
+     * `Caladea` (Google Crosextra) - Apache License 2.0.
+     * `New Computer Modern Math` - GUST Font License 1.0 (GFL-1.0).
    - Document-embedded fonts (`word/fontTable.xml` + `word/fonts/*.odttf`)
      provided inside input `.docx` archives are deobfuscated in memory per
      ECMA-376 Part 1 §17.8.1 solely for rendering that document.
-   - On Linux, macOS, WASM, and `--pure-rust` environments without proprietary
-     fonts, OxDocx automatically maps OOXML font families to open-source
-     metric-compatible fonts (`Liberation Serif/Sans/Mono`, `Carlito`,
-     `Caladea`, `STIX Two Math`, `DejaVu`, `Noto`) via `--font-dir` or system
-     font paths.
+   - When system fonts or `--font-dir` are supplied, installed/specified fonts
+     always take priority; if no usable fonts exist for a document containing
+     text, OxDocx exits with an explicit error rather than emitting a blank PDF.

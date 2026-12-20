@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "oxdocx"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64",
  "getrandom 0.2.17",
@@ -588,7 +588,7 @@ version = "0.1.0"
 
 [[package]]
 name = "oxdocx-wasm"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "js-sys",
  "oxdocx",
