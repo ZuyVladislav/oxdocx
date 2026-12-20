@@ -831,7 +831,7 @@ fn integer_value(value: f64) -> Option<String> {
 /// its `.rels` sidecar, if present) from the package / main-document
 /// relationships so all downstream readers resolve them uniformly.
 pub(crate) fn alias_canonical_parts(parts: &mut HashMap<String, Vec<u8>>) {
-    use crate::compiler::resolve_zip_target;
+    use crate::xml_util::resolve_zip_target;
 
     normalize_package_paths(parts);
     let find_target = |rels_path: &str, base_part: &str, suffix: &str, map: &HashMap<String, Vec<u8>>| {
@@ -953,7 +953,7 @@ fn relationship_source(path: &str) -> Option<String> {
 }
 
 fn normalize_package_paths(parts: &mut HashMap<String, Vec<u8>>) {
-    use crate::compiler::rels_path_for;
+    use crate::xml_util::rels_path_for;
 
     let names = unique_part_names(parts);
     let mut updated = Vec::new();
@@ -1000,7 +1000,7 @@ fn normalize_relationship_targets(
     parts: &HashMap<String, Vec<u8>>,
     names: &HashMap<String, Option<&str>>,
 ) -> Option<Vec<u8>> {
-    use crate::{compiler::resolve_zip_target, revisions::escape_xml};
+    use crate::{revisions::escape_xml, xml_util::resolve_zip_target};
 
     let xml = std::str::from_utf8(rels).ok()?;
     let document = Document::parse(xml).ok()?;
@@ -1083,7 +1083,7 @@ pub(crate) fn internal_relationship_target<'a, 'input>(
 }
 
 fn alias_part(parts: &mut HashMap<String, Vec<u8>>, source: &str, alias: &str) {
-    use crate::compiler::rels_path_for;
+    use crate::xml_util::rels_path_for;
 
     let Some(bytes) = parts.get(source).cloned() else {
         return;
@@ -1104,7 +1104,7 @@ fn alias_part(parts: &mut HashMap<String, Vec<u8>>, source: &str, alias: &str) {
 }
 
 fn rebase_internal_relationships(source: &str, rels: &[u8]) -> Option<Vec<u8>> {
-    use crate::{compiler::resolve_zip_target, revisions::escape_xml};
+    use crate::{revisions::escape_xml, xml_util::resolve_zip_target};
 
     let xml = std::str::from_utf8(rels).ok()?;
     let document = Document::parse(xml).ok()?;
@@ -1866,48 +1866,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn docx_compiler_resolves_strict_story_relationships() {
-        use std::io::{Cursor, Write};
-        use zip::{ZipWriter, write::SimpleFileOptions};
-
-        let rels_ns = format!("{STRICT_BASE}officeDocument/relationships");
-        let main = format!(
-            r#"<w:document xmlns:w="{STRICT_W_NS}" xmlns:r="{rels_ns}"><w:body>
-            <w:p><w:r><w:t>Strict body</w:t></w:r></w:p>
-            <w:sectPr><w:headerReference w:type="default" r:id="rId7"/>
-            <w:pgSz w:w="612pt" w:h="792pt"/></w:sectPr></w:body></w:document>"#,
-        );
-        let rels = format!(
-            r#"<Relationships xmlns="{PKG_REL_NS}"><Relationship Id="rId7" Type="{rels_ns}/header" Target="header1.xml"/></Relationships>"#,
-        );
-        let header = format!(
-            r#"<w:hdr xmlns:w="{STRICT_W_NS}"><w:p><w:r><w:t>Strict header</w:t></w:r></w:p></w:hdr>"#,
-        );
-        for directory in ["word", "stories"] {
-            let main_path = format!("{directory}/document.xml");
-            let package_rels = format!(
-                r#"<Relationships xmlns="{PKG_REL_NS}"><Relationship Id="main" Type="{rels_ns}/officeDocument" Target="{main_path}"/></Relationships>"#,
-            );
-            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-            for (path, xml) in [
-                ("_rels/.rels".to_owned(), package_rels.as_str()),
-                (main_path, main.as_str()),
-                (format!("{directory}/_rels/document.xml.rels"), rels.as_str()),
-                (format!("{directory}/header1.xml"), header.as_str()),
-            ] {
-                zip.start_file(path, SimpleFileOptions::default()).unwrap();
-                zip.write_all(xml.as_bytes()).unwrap();
-            }
-            let docx = zip.finish().unwrap().into_inner();
-            let source = crate::compile_docx_bytes_to_typst(&docx)
-                .unwrap()
-                .typst_source;
-            assert!(source.contains("Strict body"), "{directory}");
-            assert!(source.contains("Strict header"), "{directory}");
-            assert!(source.contains("612.00pt"), "{directory}");
-        }
-    }
 
     #[test]
     fn aliases_nonstandard_opc_parts_and_rels_sidecars() {
@@ -1968,19 +1926,16 @@ mod tests {
         assert_eq!(parts["word/footnotes.xml"], b"<footnotes/>");
         assert_eq!(parts["stories/_rels/main.xml.rels"], original_rels);
 
-        let main_rels = crate::compiler::parse_rels(&parts, "word/_rels/document.xml.rels");
+        let main_rels = crate::xml_util::parse_rels(&parts, "word/_rels/document.xml.rels");
         assert_eq!(main_rels["notes"], "/notes/story.xml");
         assert_eq!(main_rels["header"], "/stories/headers/title.xml");
-        let links = crate::compiler::parse_external_hyperlinks(&parts, "word/_rels/document.xml.rels");
-        assert_eq!(links["link"], "outside?x=1&y=2");
-        assert_eq!(links["legacyLink"], "https://example.test/x");
 
-        let notes_rels = crate::compiler::parse_rels(&parts, "word/_rels/footnotes.xml.rels");
+        let notes_rels = crate::xml_util::parse_rels(&parts, "word/_rels/footnotes.xml.rels");
         assert_eq!(notes_rels["image"], "/notes/media/a&b.png");
         assert_eq!(notes_rels["chart"], "/charts/chart.xml");
         assert_eq!(notes_rels["fragment"], "/notes/story.xml#note/a/../b");
         assert_eq!(notes_rels["asset"], "/notes/media/foo.png?src=x/y#view");
-        let entry = |uri| crate::compiler::resolve_zip_target("word/footnotes.xml", uri);
+        let entry = |uri| crate::xml_util::resolve_zip_target("word/footnotes.xml", uri);
         assert_eq!(entry(&notes_rels["asset"]), "notes/media/foo.png");
         assert_eq!(entry("#note"), "word/footnotes.xml");
         assert_eq!(entry("../media/foo%23bar.png#view"), "media/foo%23bar.png");
@@ -2170,51 +2125,10 @@ mod tests {
         assert_eq!(attr_w(pg_sz, "h"), Some("16838"));
     }
 
-    #[test]
-    fn resolves_mixed_case_and_escaped_zip_parts_through_the_compiler() {
-        use std::io::{Cursor, Write};
-        use zip::{ZipWriter, write::SimpleFileOptions};
-
-        let relations = format!("{STRICT_BASE}officeDocument/relationships");
-        let root = format!(
-            r#"<opc:Relationships xmlns:opc="{PKG_REL_NS}"><opc:Relationship Id="main" Type="{relations}/officeDocument" Target="/./word\document.xml"/></opc:Relationships>"#,
-        );
-        let main = format!(
-            r#"<document xmlns="{STRICT_W_NS}" xmlns:wml="{STRICT_W_NS}" xmlns:links="{relations}">
-              <body><p><r><t>Body with default namespace</t></r></p>
-                <sectPr><headerReference wml:type="default" links:id="header"/>
-                  <pgSz wml:w="8.5in" wml:h="11in"/></sectPr>
-              </body>
-            </document>"#,
-        );
-        let main_rels = format!(
-            r#"<Relationships xmlns="{PKG_REL_NS}"><Relationship Id="header" Type="{relations}/header" Target=".\stories\..\page%20header.xml"/></Relationships>"#,
-        );
-        let header = format!(
-            r#"<ns0:hdr xmlns:ns0="{STRICT_W_NS}"><ns0:p><ns0:r><ns0:t>Header from ZIP</ns0:t></ns0:r></ns0:p></ns0:hdr>"#,
-        );
-        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        for (path, xml) in [
-            ("_RELS/.RELS", root),
-            ("word/Document.XML", main),
-            ("word/_rels/document.xml.RELS", main_rels),
-            ("word/Page Header.XML", header),
-        ] {
-            zip.start_file(path, SimpleFileOptions::default()).unwrap();
-            zip.write_all(xml.as_bytes()).unwrap();
-        }
-        let docx = zip.finish().unwrap().into_inner();
-        let source = crate::compile_docx_bytes_to_typst(&docx)
-            .unwrap()
-            .typst_source;
-        assert!(source.contains("Body with default namespace"));
-        assert!(source.contains("Header from ZIP"));
-        assert!(source.contains("612.00pt"));
-    }
 
     #[test]
     fn normalizes_internal_targets_in_all_relationship_sidecars() {
-        use crate::compiler::{rels_path_for, resolve_zip_target};
+        use crate::xml_util::{rels_path_for, resolve_zip_target};
 
         let relation = format!("{STRICT_BASE}officeDocument/relationships/image");
         let mut parts = HashMap::from([

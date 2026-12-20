@@ -1,0 +1,8 @@
+[package]
+name = "oxdocx-metrics"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Zero-dependency numeric OpenType DCMM and RTL font metric tables for cross-platform DOCX layout"
+
+[dependencies]

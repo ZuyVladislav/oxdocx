@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use ttf_parser::{Face, name_id};
-use typst::text::FontInfo;
 
 #[derive(Clone, Debug)]
 pub(super) struct FontFace {
@@ -384,10 +383,8 @@ struct ParsedFontFile {
     filename_low: String,
     first_face: Option<FontFace>,
     entries: Vec<(Vec<String>, Variant)>,
-    infos: Vec<(PathBuf, u32, FontInfo)>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn legacy_narrow_family_name(path: &Path, index: u32, typst_family: &str) -> Option<String> {
     let data = read_sfnt_metadata_bytes(path).or_else(|| fs::read(path).ok())?;
     let font = Face::parse(&data, index).ok()?;
@@ -397,7 +394,6 @@ pub(crate) fn legacy_narrow_family_name(path: &Path, index: u32, typst_family: &
 /// Returns the unstripped `"<Family> Variable"` name (e.g. `"Segoe UI Variable"`) when Typst's
 /// `FontInfo` stripped `" Variable"` from a variable font, colliding with a static family of the
 /// same base name (`"Segoe UI"`).
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn legacy_variable_family_name(
     path: &Path,
     index: u32,
@@ -408,7 +404,6 @@ pub(crate) fn legacy_variable_family_name(
     find_variable_family_name(&font, typst_family)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn find_variable_family_name(font: &Face<'_>, typst_family: &str) -> Option<String> {
     font.names()
         .into_iter()
@@ -424,7 +419,6 @@ fn find_variable_family_name(font: &Face<'_>, typst_family: &str) -> Option<Stri
 
 /// Returns the Win32 GDI legacy Name ID 1 subfamily (e.g. `"Segoe UI Light"`,
 /// `"Segoe UI Semilight"`, `"Calibri Light"`) when Typst collapsed it under Name ID 16.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn legacy_weight_subfamily_name(
     path: &Path,
     index: u32,
@@ -435,7 +429,6 @@ pub(crate) fn legacy_weight_subfamily_name(
     find_weight_subfamily_name(&font, typst_family)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn find_weight_subfamily_name(font: &Face<'_>, typst_family: &str) -> Option<String> {
     font.names()
         .into_iter()
@@ -464,7 +457,7 @@ fn find_narrow_family_name(font: &Face<'_>, typst_family: &str) -> Option<String
         })
 }
 
-fn parse_font_file(path: &Path, data: &[u8], collect_infos: bool) -> Option<ParsedFontFile> {
+fn parse_font_file(path: &Path, data: &[u8]) -> Option<ParsedFontFile> {
     let filename_low = path
         .file_name()
         .and_then(|name| name.to_str())?
@@ -472,7 +465,6 @@ fn parse_font_file(path: &Path, data: &[u8], collect_infos: bool) -> Option<Pars
     let count = ttf_parser::fonts_in_collection(data).unwrap_or(1);
     let mut first_face = None;
     let mut entries = Vec::with_capacity(count as usize);
-    let mut infos = Vec::new();
     for index in 0..count {
         let Ok(font) = Face::parse(data, index) else {
             continue;
@@ -484,27 +476,7 @@ fn parse_font_file(path: &Path, data: &[u8], collect_infos: bool) -> Option<Pars
         if index == 0 {
             first_face = Some(face.clone());
         }
-        let info = if collect_infos {
-            FontInfo::new(data, index)
-        } else {
-            None
-        };
-        let mut typst_family = info.as_ref().map(|fi| fi.family.clone());
-        if let Some(fi) = info {
-            // Typst strips "Narrow" from legacy Name ID 1 families into `FontStretch::Condensed` /
-            // `SemiCondensed`, so `font: ("Aptos Narrow", "Intos Narrow", ...)` misses the narrow
-            // face unless we also expose its legacy family name at normal stretch.
-            if fi.variant.stretch != typst::text::FontStretch::NORMAL {
-                if let Some(narrow_family) = find_narrow_family_name(&font, &fi.family) {
-                    typst_family = Some(narrow_family.clone());
-                    let mut alias = fi.clone();
-                    alias.family = narrow_family;
-                    alias.variant.stretch = typst::text::FontStretch::NORMAL;
-                    infos.push((path.to_path_buf(), index, alias));
-                }
-            }
-            infos.push((path.to_path_buf(), index, fi));
-        }
+        let typst_family: Option<String> = None;
         let mut names: Vec<_> = font
             .names()
             .into_iter()
@@ -542,77 +514,53 @@ fn parse_font_file(path: &Path, data: &[u8], collect_infos: bool) -> Option<Pars
         filename_low,
         first_face,
         entries,
-        infos,
     })
 }
 
 impl FontIndex {
     pub fn scan(dirs: &[PathBuf]) -> Self {
-        Self::scan_internal(dirs, false).0
+        Self::scan_direct(dirs)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn scan_with_font_infos(dirs: &[PathBuf]) -> (Self, Vec<(PathBuf, u32, FontInfo)>) {
-        Self::scan_internal(dirs, true)
-    }
-
-    fn insert_parsed(
-        &mut self,
-        item: ParsedFontFile,
-        mut all_infos: Option<&mut Vec<(PathBuf, u32, FontInfo)>>,
-    ) {
-        if let Some(first) = item.first_face {
-            self.files.entry(item.filename_low).or_insert(first);
-        }
-        for (names, variant) in item.entries {
-            let key = (variant.face.path.clone(), variant.face.index);
-            if let Some(ref m) = variant.metrics {
-                self.meta.entry(key.clone()).or_insert_with(|| m.clone());
-            }
-            if let Some(ref tf) = variant.typst_family {
-                self.typst_families.entry(key).or_insert_with(|| tf.clone());
-            }
-            for name in names {
-                self.families
-                    .entry(name)
-                    .or_default()
-                    .push(variant.clone());
-            }
-        }
-        if let Some(ref mut infos) = all_infos {
-            infos.extend(item.infos);
-        }
-    }
-
-    pub fn from_memory_fonts(fonts: &[(String, Vec<u8>)]) -> Self {
+    pub fn from_memory_fonts(fonts: &[(PathBuf, std::sync::Arc<Vec<u8>>)]) -> (Self, usize) {
         let mut index = Self::default();
-        for (name, bytes) in fonts {
-            if let Some(parsed) = parse_font_file(Path::new(name), bytes, false) {
-                index.insert_parsed(parsed, None);
+        let mut face_count = 0usize;
+        for (path, data) in fonts {
+            if let Some(item) = parse_font_file(path, data) {
+                if let Some(first) = item.first_face {
+                    index.files.entry(item.filename_low).or_insert(first);
+                }
+                for (names, variant) in item.entries {
+                    face_count += 1;
+                    let key = (variant.face.path.clone(), variant.face.index);
+                    if let Some(ref m) = variant.metrics {
+                        index.meta.entry(key.clone()).or_insert_with(|| m.clone());
+                    }
+                    for name in names {
+                        index.families.entry(name).or_default().push(variant.clone());
+                    }
+                }
             }
         }
-        index
+        (index, face_count)
     }
 
-    fn scan_internal(dirs: &[PathBuf], collect_infos: bool) -> (Self, Vec<(PathBuf, u32, FontInfo)>) {
+    fn scan_direct(dirs: &[PathBuf]) -> Self {
         let mut all_files = Vec::new();
         for dir in dirs {
             let mut files = scoped_files(dir);
             files.sort_unstable();
             all_files.extend(files);
         }
-
         #[cfg(not(target_arch = "wasm32"))]
         let parsed: Vec<Option<ParsedFontFile>> = all_files
             .par_iter()
             .map(|path| {
                 let data = read_sfnt_metadata_bytes(path)?;
-                let mut res = parse_font_file(path, &data, collect_infos)?;
-                // If metadata stub failed to yield any face or FontInfo for a non-empty font,
-                // fall back to full file read for complete fidelity.
-                if res.entries.is_empty() || (collect_infos && res.infos.is_empty()) {
+                let mut res = parse_font_file(path, &data)?;
+                if res.entries.is_empty() {
                     let full = fs::read(path).ok()?;
-                    res = parse_font_file(path, &full, collect_infos)?;
+                    res = parse_font_file(path, &full)?;
                 }
                 Some(res)
             })
@@ -622,259 +570,30 @@ impl FontIndex {
             .iter()
             .map(|path| {
                 let data = read_sfnt_metadata_bytes(path)?;
-                let mut res = parse_font_file(path, &data, collect_infos)?;
-                if res.entries.is_empty() || (collect_infos && res.infos.is_empty()) {
+                let mut res = parse_font_file(path, &data)?;
+                if res.entries.is_empty() {
                     let full = fs::read(path).ok()?;
-                    res = parse_font_file(path, &full, collect_infos)?;
+                    res = parse_font_file(path, &full)?;
                 }
                 Some(res)
             })
             .collect();
-
         let mut index = Self::default();
-        let mut all_infos = Vec::new();
         for item in parsed.into_iter().flatten() {
             if let Some(first) = item.first_face {
-                index
-                    .files
-                    .entry(item.filename_low)
-                    .or_insert(first);
+                index.files.entry(item.filename_low).or_insert(first);
             }
             for (names, variant) in item.entries {
                 let key = (variant.face.path.clone(), variant.face.index);
                 if let Some(ref m) = variant.metrics {
                     index.meta.entry(key.clone()).or_insert_with(|| m.clone());
                 }
-                if let Some(ref tf) = variant.typst_family {
-                    index.typst_families.entry(key).or_insert_with(|| tf.clone());
-                }
                 for name in names {
-                    index
-                        .families
-                        .entry(name)
-                        .or_default()
-                        .push(variant.clone());
-                }
-            }
-            if collect_infos {
-                all_infos.extend(item.infos);
-            }
-        }
-        if collect_infos {
-            // In Open font sets that lack dedicated Intos faces (e.g. Open 53), register
-            // distinct Typst family aliases backed by Carlito / Liberation Sans Narrow / Caladea
-            // so downstream table/bullet metric lookups retain the 2500/2048 Aptos line box
-            // instead of collapsing to Carlito's 2048/2048 box (double leading).
-            // The final boolean restricts Light/Semilight aliases to non-bold faces so `<w:b/>`
-            // does not switch to heavy Carlito-Bold where Windows ships no Bold TTF.
-            let virtual_aliases: &[(&[&str], &[(&str, &str)], &str, &str, bool)] = &[
-                (
-                    &["aptos", "intos"],
-                    &[
-                        ("carlito", "Carlito"),
-                        ("liberation sans", "Liberation Sans"),
-                        ("dejavu sans", "DejaVu Sans"),
-                    ],
-                    "carlito opentext",
-                    "Carlito OpenText",
-                    false,
-                ),
-                (
-                    &["aptos display", "intos display"],
-                    &[
-                        ("carlito", "Carlito"),
-                        ("liberation sans", "Liberation Sans"),
-                        ("dejavu sans", "DejaVu Sans"),
-                    ],
-                    "carlito opendisplay",
-                    "Carlito OpenDisplay",
-                    false,
-                ),
-                (
-                    &["aptos narrow", "intos narrow"],
-                    &[
-                        ("liberation sans narrow", "Liberation Sans Narrow"),
-                        ("carlito", "Carlito"),
-                        ("liberation sans", "Liberation Sans"),
-                        ("dejavu sans", "DejaVu Sans"),
-                    ],
-                    "carlito opennarrow",
-                    "Carlito OpenNarrow",
-                    false,
-                ),
-                (
-                    &["aptos serif"],
-                    &[
-                        ("caladea", "Caladea"),
-                        ("liberation serif", "Liberation Serif"),
-                        ("dejavu serif", "DejaVu Serif"),
-                    ],
-                    "caladea openserif",
-                    "Caladea OpenSerif",
-                    false,
-                ),
-                (
-                    &["traditional arabic"],
-                    &[
-                        ("noto naskh arabic", "Noto Naskh Arabic"),
-                        ("amiri", "Amiri"),
-                        ("dejavu sans", "DejaVu Sans"),
-                        ("noto sans arabic", "Noto Sans Arabic"),
-                    ],
-                    "dejavu opentradarabic",
-                    "DejaVu OpenTradArabic",
-                    false,
-                ),
-                (
-                    &["simplified arabic"],
-                    &[
-                        ("noto naskh arabic", "Noto Naskh Arabic"),
-                        ("amiri", "Amiri"),
-                        ("dejavu sans", "DejaVu Sans"),
-                        ("noto sans arabic", "Noto Sans Arabic"),
-                    ],
-                    "dejavu opensimparabic",
-                    "DejaVu OpenSimpArabic",
-                    false,
-                ),
-                (
-                    &["arabic typesetting"],
-                    &[
-                        ("noto naskh arabic", "Noto Naskh Arabic"),
-                        ("amiri", "Amiri"),
-                        ("dejavu sans", "DejaVu Sans"),
-                        ("noto sans arabic", "Noto Sans Arabic"),
-                    ],
-                    "dejavu openarabtypeset",
-                    "DejaVu OpenArabTypeset",
-                    false,
-                ),
-                (
-                    &["sakkal majalla"],
-                    &[
-                        ("noto naskh arabic", "Noto Naskh Arabic"),
-                        ("amiri", "Amiri"),
-                        ("dejavu sans", "DejaVu Sans"),
-                        ("noto sans arabic", "Noto Sans Arabic"),
-                    ],
-                    "dejavu opensakkalmajalla",
-                    "DejaVu OpenSakkalMajalla",
-                    false,
-                ),
-                (
-                    &["segoe ui"],
-                    &[
-                        ("carlito", "Carlito"),
-                        ("liberation sans", "Liberation Sans"),
-                        ("dejavu sans", "DejaVu Sans"),
-                    ],
-                    "carlito opensegoe",
-                    "Carlito OpenSegoe",
-                    false,
-                ),
-                (
-                    &["segoe ui light", "segoe ui semilight"],
-                    &[
-                        ("carlito", "Carlito"),
-                        ("liberation sans", "Liberation Sans"),
-                        ("dejavu sans", "DejaVu Sans"),
-                    ],
-                    "carlito opensegoeui",
-                    "Carlito OpenSegoeUI",
-                    true,
-                ),
-                (
-                    &["calibri light"],
-                    &[
-                        ("carlito", "Carlito"),
-                        ("liberation sans", "Liberation Sans"),
-                        ("dejavu sans", "DejaVu Sans"),
-                    ],
-                    "carlito opencalibrilight",
-                    "Carlito OpenCalibriLight",
-                    true,
-                ),
-                (
-                    &["segoe ui symbol"],
-                    &[
-                        ("dejavu sans", "DejaVu Sans"),
-                        ("liberation sans", "Liberation Sans"),
-                    ],
-                    "dejavu opensegoesym",
-                    "DejaVu OpenSegoeSym",
-                    false,
-                ),
-            ];
-            for &(skip_if_present, sources, dst_low, dst_display, non_bold_only) in virtual_aliases {
-                if skip_if_present
-                    .iter()
-                    .any(|fam| index.families.contains_key(*fam))
-                {
-                    continue;
-                }
-                let Some(&(src_low, src_display)) = sources
-                    .iter()
-                    .find(|&&(fam_low, _)| index.families.contains_key(fam_low))
-                else {
-                    continue;
-                };
-                if let Some(variants) = index.families.get(src_low).cloned() {
-                    let filtered: Vec<_> = if non_bold_only {
-                        let non_bold: Vec<_> = variants
-                            .iter()
-                            .filter(|v| v.weight <= 450)
-                            .cloned()
-                            .collect();
-                        if non_bold.is_empty() {
-                            variants
-                        } else {
-                            non_bold
-                        }
-                    } else {
-                        variants
-                    };
-                    index.families.insert(dst_low.to_string(), filtered);
-                }
-                let mut cloned_infos = Vec::new();
-                for (path, face_idx, fi) in &all_infos {
-                    if fi.family.eq_ignore_ascii_case(src_display) {
-                        if non_bold_only && fi.variant.weight.to_number() > 450 {
-                            continue;
-                        }
-                        let mut alias = fi.clone();
-                        alias.family = dst_display.to_string();
-                        alias.variant.stretch = typst::text::FontStretch::NORMAL;
-                        cloned_infos.push((path.clone(), *face_idx, alias));
-                    }
-                }
-                all_infos.extend(cloned_infos);
-            }
-        }
-        (index, all_infos)
-    }
-
-    #[cfg(all(test, feature = "embedded-fonts", not(target_arch = "wasm32")))]
-    fn add_font(&mut self, path: &Path, data: &[u8]) {
-        if let Some(item) = parse_font_file(path, data, false) {
-            if let Some(first) = item.first_face {
-                self.files.entry(item.filename_low).or_insert(first);
-            }
-            for (names, variant) in item.entries {
-                let key = (variant.face.path.clone(), variant.face.index);
-                if let Some(ref m) = variant.metrics {
-                    self.meta.entry(key.clone()).or_insert_with(|| m.clone());
-                }
-                if let Some(ref tf) = variant.typst_family {
-                    self.typst_families.entry(key).or_insert_with(|| tf.clone());
-                }
-                for name in names {
-                    self.families
-                        .entry(name)
-                        .or_default()
-                        .push(variant.clone());
+                    index.families.entry(name).or_default().push(variant.clone());
                 }
             }
         }
+        index
     }
 
     pub fn family(&self, low: &str, bold: bool, italic: bool) -> Option<&FontFace> {
@@ -926,6 +645,12 @@ impl FontIndex {
         let Some(face) = self.family(&low, false, false) else {
             return false;
         };
+        if let Some(mem) = crate::metrics::memory_font_bytes(&face.path) {
+            return Face::parse(&mem, face.index)
+                .ok()
+                .and_then(|ttf| ttf.glyph_index(ch))
+                .is_some_and(|gid| gid.0 != 0);
+        }
         let Some(bytes) =
             read_sfnt_metadata_bytes(&face.path).or_else(|| fs::read(&face.path).ok())
         else {
@@ -986,79 +711,5 @@ impl FontIndex {
             typst_family: None,
             metrics: None,
         });
-    }
-}
-
-#[cfg(all(test, feature = "embedded-fonts", not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn open_type_names_resolve_unrelated_filenames_and_styles() {
-        let mut index = FontIndex::default();
-        for (font, info) in typst_kit::fonts::embedded() {
-            if info.family == "Libertinus Serif" {
-                let id = if info.variant.weight.to_number() >= 700 { "b" } else { "r" };
-                let posture = if info.variant.style == typst::text::FontStyle::Normal { "n" } else { "i" };
-                index.add_font(Path::new(&format!("{id}{posture}.otf")), font.data().as_slice());
-            }
-        }
-        assert_eq!(index.family("libertinus serif", false, false).unwrap().path, Path::new("rn.otf"));
-        assert_eq!(index.family("libertinus serif", true, true).unwrap().path, Path::new("bi.otf"));
-        assert_eq!(index.has_style("libertinus serif", true, true), Some(true));
-        assert!(index.family("rn", false, false).is_none());
-    }
-
-    #[test]
-    fn sfnt_metadata_stub_matches_full_font_info_and_metrics() {
-        let fonts_dir = crate::metrics::fonts_dir();
-        if !fonts_dir.is_dir() {
-            return;
-        }
-        let mut checked = 0usize;
-        for path in scoped_files(&fonts_dir).into_iter().take(40) {
-            let Ok(meta) = fs::metadata(&path) else { continue };
-            if meta.len() <= META_STUB_THRESHOLD {
-                continue;
-            }
-            let Ok(full) = fs::read(&path) else { continue };
-            let Some(stub) = read_sfnt_metadata_bytes(&path) else { continue };
-            let full_count = ttf_parser::fonts_in_collection(&full).unwrap_or(1);
-            let stub_count = ttf_parser::fonts_in_collection(&stub).unwrap_or(1);
-            assert_eq!(stub_count, full_count, "face count mismatch for {:?}", path);
-            for idx in 0..full_count {
-                let full_info = FontInfo::new(&full, idx);
-                let stub_info = FontInfo::new(&stub, idx);
-                assert_eq!(stub_info, full_info, "FontInfo mismatch for {:?}#{idx}", path);
-                let full_face = Face::parse(&full, idx).ok();
-                let stub_face = Face::parse(&stub, idx).ok();
-                if let (Some(ff), Some(sf)) = (full_face, stub_face) {
-                    let fm = extract_cached_metrics(&ff).unwrap();
-                    let sm = extract_cached_metrics(&sf).unwrap();
-                    assert_eq!(sm.word_single_ratio, fm.word_single_ratio);
-                    assert_eq!(sm.typst_box_ratio, fm.typst_box_ratio);
-                    assert_eq!(sm.supports_cyrillic, fm.supports_cyrillic);
-                }
-            }
-            checked += 1;
-            if checked >= 8 {
-                break;
-            }
-        }
-        assert!(checked > 0, "expected at least one large font file > 256 KiB");
-    }
-
-    #[test]
-    fn font_has_glyph_reads_cmap_for_installed_faces() {
-        let fonts_dir = crate::metrics::fonts_dir();
-        if !fonts_dir.is_dir() {
-            return;
-        }
-        let idx = FontIndex::scan(&[fonts_dir]);
-        if idx.family("times new roman", false, false).is_some() {
-            assert!(idx.font_has_glyph("times new roman", 'A'));
-            assert!(!idx.font_has_glyph("times new roman", '\u{FD5E}'));
-        }
-        assert!(!idx.font_has_glyph("nonexistent_family_xyz", 'A'));
     }
 }

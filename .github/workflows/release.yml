@@ -7,8 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v2.0.0)"
         required: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -17,6 +21,7 @@ jobs:
   build-binaries:
     name: Build ${{ matrix.asset_target }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -65,6 +70,7 @@ jobs:
           STAGE="oxdocx-${TAG}-${{ matrix.asset_target }}"
           mkdir -p "${STAGE}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${STAGE}/"
+          chmod 0755 "${STAGE}/${{ matrix.bin }}"
           cp LICENSE NOTICE README.md "${STAGE}/"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
       - name: Package archive (Windows)
@@ -88,6 +94,7 @@ jobs:
     name: Publish GitHub Release
     needs: build-binaries
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
         with:

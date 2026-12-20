@@ -3,8 +3,7 @@
 
 Exposes the local `oxdocx` CLI binary to AI agents over JSON-RPC 2.0 stdio transport:
   - oxdocx_convert_pdf: convert a DOCX file to PDF / PDF/A-2b (with optional Track Changes & Comments)
-  - oxdocx_batch_convert: convert multiple DOCX files in one warmed FontStore process
-  - oxdocx_emit_typst: export DOCX to editable or exact Typst source + media assets
+  - oxdocx_batch_convert: convert multiple DOCX files in one warmed FontIndex process
   - oxdocx_version: report installed OxDocx binary path and version
 
 Environment variables:
@@ -23,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "oxdocx-mcp"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "2.0.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 VALID_REVISIONS = {"accept", "reject", "markup", "markup-format"}
@@ -179,36 +178,6 @@ def handle_batch_convert(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def handle_emit_typst(params: dict[str, Any]) -> dict[str, Any]:
-    input_path = str(params.get("input_path", "")).strip()
-    output_typ = str(params.get("output_typ_path", "")).strip()
-    if not input_path or not output_typ:
-        raise ValueError("input_path and output_typ_path are required")
-    if not Path(input_path).is_file():
-        raise ValueError(f"Input DOCX not found: {input_path}")
-
-    flag = "--emit-typ-clean" if params.get("clean", True) else "--emit-typ"
-    args = ["--metrics-json", flag, output_typ]
-    append_common_flags(args, params)
-    args.append(input_path)
-
-    rc, stdout, stderr = run_oxdocx(args)
-    parsed = parse_json_output(stdout)
-    if parsed is not None:
-        parsed["exit_code"] = rc
-        parsed["typst_path"] = output_typ
-        if stderr:
-            parsed["stderr"] = stderr
-        return parsed
-    return {
-        "ok": rc == 0,
-        "exit_code": rc,
-        "typst_path": output_typ,
-        "stdout": stdout,
-        "error": stderr or (None if rc == 0 else f"oxdocx exited with code {rc}"),
-    }
-
-
 def handle_version(_params: dict[str, Any]) -> dict[str, Any]:
     binary = resolve_binary()
     rc, stdout, stderr = run_oxdocx(["--version"], timeout=15.0)
@@ -278,7 +247,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "oxdocx_batch_convert",
         "description": (
-            "Convert multiple .docx files to PDF in a single process with a shared warmed FontStore "
+            "Convert multiple .docx files to PDF in a single process with a shared warmed FontIndex "
             "and memory-bounded parallel waves."
         ),
         "inputSchema": {
@@ -315,33 +284,6 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "oxdocx_emit_typst",
-        "description": (
-            "Convert a .docx file into a standalone Typst (.typ) source file and extracted media assets."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "input_path": {"type": "string", "description": "Path to input .docx."},
-                "output_typ_path": {"type": "string", "description": "Destination .typ file path."},
-                "clean": {
-                    "type": "boolean",
-                    "description": "Emit clean human-editable Typst (true) or exact layout Typst (false).",
-                    "default": True,
-                },
-                "revisions": {
-                    "type": "string",
-                    "enum": ["accept", "reject", "markup", "markup-format"],
-                },
-                "comments": {
-                    "type": "string",
-                    "enum": ["hide", "inline", "endnotes", "margin"],
-                },
-            },
-            "required": ["input_path", "output_typ_path"],
-        },
-    },
-    {
         "name": "oxdocx_version",
         "description": "Check the installed OxDocx CLI binary path and version.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -351,7 +293,6 @@ TOOLS: list[dict[str, Any]] = [
 HANDLERS = {
     "oxdocx_convert_pdf": handle_convert_pdf,
     "oxdocx_batch_convert": handle_batch_convert,
-    "oxdocx_emit_typst": handle_emit_typst,
     "oxdocx_version": handle_version,
 }
 

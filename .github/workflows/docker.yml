@@ -7,14 +7,19 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Image tag (e.g. v1.0.0)"
+        description: "Image tag (e.g. v2.0.0)"
         required: true
-        default: "v1.0.0"
+        default: "v2.0.0"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   publish-docker:
-    name: Build & Push GHCR Images (slim + distroless)
+    name: Build & Push GHCR Images (distroless + slim)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
@@ -33,20 +38,7 @@ jobs:
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-      - name: Build and push slim image (~199 MB)
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: runtime-slim
-          push: true
-          provenance: false
-          sbom: false
-          tags: |
-            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
-            ${{ steps.meta.outputs.image }}:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Build and push distroless image (~140 MB)
+      - name: Build and push distroless image (~68 MB)
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -57,4 +49,17 @@ jobs:
           tags: |
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}-distroless
             ${{ steps.meta.outputs.image }}:distroless
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Build and push slim image (~120 MB)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime-slim
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.image }}:latest
           cache-from: type=gha

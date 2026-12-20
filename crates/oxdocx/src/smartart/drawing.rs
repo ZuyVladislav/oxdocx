@@ -821,7 +821,6 @@ mod tests {
         let (_, image) = svg.split_once("data:image/svg+xml;base64,").unwrap();
         let payload = STANDARD.decode(image.split('"').next().unwrap()).unwrap();
         assert!(String::from_utf8(payload).unwrap().contains("<line "));
-        assert!(typst::visualize::SvgImage::new(typst::foundations::Bytes::new(svg.into_bytes())).is_ok());
     }
 
     #[test]

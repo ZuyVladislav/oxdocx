@@ -40,18 +40,28 @@ pub(super) fn balance_leading_spaces(code: &str, available_width: f64) -> Option
     })
 }
 
-/// A leading right-aligned label and left-aligned title form fixed fields on a
-/// hanging first line. Only use this layout with an authored pair of plain tabs.
+/// A leading right-aligned label and left-aligned title (or implicit hanging
+/// indent tab stop) form fixed fields on a hanging first line.
 pub(super) fn hanging_tab_width(
     paragraph: Node,
     tabs: &[crate::styles::TabStop],
     first_x: f64,
+    hanging_stop_pt: Option<f64>,
 ) -> Option<f64> {
-    let [right, left, ..] = tabs else { return None };
-    if right.val != "right" || left.val != "left" || right.pos_pt <= first_x
-        || left.pos_pt <= right.pos_pt
-        || [right, left].iter().any(|stop| !matches!(stop.leader.as_str(), "" | "none"))
+    let right = tabs.first()?;
+    if right.val != "right"
+        || right.pos_pt <= first_x
+        || !matches!(right.leader.as_str(), "" | "none")
     {
+        return None;
+    }
+    let explicit_left = tabs.get(1).filter(|stop| {
+        stop.val == "left"
+            && stop.pos_pt > right.pos_pt
+            && matches!(stop.leader.as_str(), "" | "none")
+    });
+    let right_inside_hanging = hanging_stop_pt.is_some_and(|stop| right.pos_pt < stop - 0.05);
+    if explicit_left.is_none() && !right_inside_hanging {
         return None;
     }
 
@@ -61,6 +71,9 @@ pub(super) fn hanging_tab_width(
             || is_w(node, "proofErr")
         {
             continue;
+        }
+        if tabs_seen == 2 && right_inside_hanging {
+            return Some(right.pos_pt - first_x);
         }
         if !is_w(node, "r") {
             return None;
@@ -74,15 +87,17 @@ pub(super) fn hanging_tab_width(
                     if text.trim().is_empty() {
                         continue;
                     }
-                    return text.chars().any(east_asian_scalar)
+                    return (right_inside_hanging || text.chars().any(east_asian_scalar))
                         .then_some(right.pos_pt - first_x);
                 }
                 if tabs_seen != 1 || !text.chars().all(|ch| {
-                    ch.is_ascii_alphanumeric() || east_asian_scalar(ch)
-                        || matches!(ch, ' ' | '.' | '(' | ')' | '-')
+                    ch.is_alphanumeric() || east_asian_scalar(ch)
+                        || matches!(ch, ' ' | '\u{00a0}' | '.' | '(' | ')' | '-' | '[' | ']')
                 }) {
                     return None;
                 }
+            } else if tabs_seen == 2 && right_inside_hanging && !is_w(child, "rPr") {
+                return Some(right.pos_pt - first_x);
             } else if !is_w(child, "rPr") && !is_w(child, "lastRenderedPageBreak") {
                 return None;
             }

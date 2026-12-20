@@ -6,7 +6,7 @@ members = [
 ]
 exclude = [
     "vendor/krilla",
-    "vendor/typst-layout",
+    "vendor/oxdocx-metrics",
 ]
 
 [profile.release]
@@ -24,4 +24,3 @@ strip = false
 
 [patch.crates-io]
 krilla = { path = "vendor/krilla" }
-typst-layout = { path = "vendor/typst-layout" }

@@ -8,8 +8,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -18,8 +18,9 @@ env:
 
 jobs:
   test-linux:
-    name: Linux Tests (default + no-default-features)
+    name: Linux Tests (pure Rust direct layout)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install open-source fonts
@@ -29,20 +30,29 @@ jobs:
             fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea fonts-dejavu-core
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Verify zero Typst/comemo dependencies
+        run: |
+          if cargo tree -p oxdocx --locked | grep -iE 'typst|comemo'; then
+            echo "ERROR: typst/comemo dependency leaked into oxdocx"
+            exit 1
+          fi
       - name: Test oxdocx (default features)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test -p oxdocx --locked
-      - name: Test oxdocx (--no-default-features, zero bundled fonts)
+      - name: Test oxdocx (--no-default-features library)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test -p oxdocx --lib --no-default-features --locked
-      - name: Test vendored typst-layout patches
-        run: cargo test --manifest-path vendor/typst-layout/Cargo.toml --lib
+      - name: Test vendored oxdocx-metrics
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --manifest-path vendor/oxdocx-metrics/Cargo.toml --lib
 
   test-windows:
     name: Windows Tests
     runs-on: windows-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -55,6 +65,7 @@ jobs:
   test-macos:
     name: macOS Check & CLI Tests
     runs-on: macos-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -69,6 +80,7 @@ jobs:
   check-wasm:
     name: WebAssembly Check (wasm32-unknown-unknown)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -76,23 +88,35 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Check oxdocx-wasm
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo check --target wasm32-unknown-unknown -p oxdocx-wasm --locked
 
   docker-smoke:
-    name: Docker Build & 512m RO Smoke Test
+    name: Docker Distroless Build & 512m RO Smoke Test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Build slim image
-        run: docker build --target runtime-slim -t oxdocx:ci .
+      - uses: docker/setup-buildx-action@v3
+      - name: Build distroless image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime-distroless
+          load: true
+          tags: oxdocx:ci-distroless
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
       - name: Check image size & 512m read-only execution
         run: |
-          docker images oxdocx:ci --format "Image size: {{.Size}}"
-          docker run --rm --read-only --network=none --memory=512m oxdocx:ci --version
+          docker images oxdocx:ci-distroless --format "Image size: {{.Size}}"
+          docker run --rm --read-only --network=none --memory=512m oxdocx:ci-distroless --version
 
   mcp-smoke:
     name: MCP Server Smoke Test
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Verify MCP JSON-RPC initialize and tools/list
@@ -113,6 +137,6 @@ jobs:
           lines = [json.loads(line) for line in proc.stdout.strip().splitlines()]
           assert lines[0]["result"]["serverInfo"]["name"] == "oxdocx-mcp"
           names = {t["name"] for t in lines[1]["result"]["tools"]}
-          assert {"oxdocx_convert_pdf", "oxdocx_batch_convert", "oxdocx_emit_typst", "oxdocx_version"} <= names
+          assert {"oxdocx_convert_pdf", "oxdocx_batch_convert", "oxdocx_version"} <= names
           print("MCP smoke test OK:", sorted(names))
           PY

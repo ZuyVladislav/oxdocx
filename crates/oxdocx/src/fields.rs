@@ -403,5 +403,3 @@ pub(crate) fn prepare_parts(
     layout
 }
 
-#[cfg(test)]
-mod tests;

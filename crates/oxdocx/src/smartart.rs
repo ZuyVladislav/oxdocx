@@ -1,6 +1,6 @@
 //! SmartArt rendering from the saved Office layout or the diagram data model.
 
-use crate::compiler::{parse_rels, rels_path_for, resolve_zip_target};
+use crate::xml_util::{parse_rels, rels_path_for, resolve_zip_target};
 use crate::revisions::escape_xml;
 use crate::styles::Theme;
 use crate::xml_util::{A_NS, DGM_NS as DGM, R_NS, WP_NS, attr_ns, attr_w, child_ns, child_w, desc_ns, is_ns, is_w, onoff};

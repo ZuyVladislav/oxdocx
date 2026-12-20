@@ -216,6 +216,22 @@ impl Theme {
         }
         def
     }
+
+    pub(crate) fn resolve_minor_east_asia_for_lang(&self, lang: Option<&str>) -> Option<&str> {
+        // ECMA-376 §17.15.1.88: `<w:themeFontLang w:eastAsia="..."/>` governs `minorEastAsia`
+        // theme font resolution across the document regardless of per-run `<w:lang>` tags.
+        if let Some(script) = self.ea_script.as_deref() {
+            if let Some(face) = self.minor_ea.get(&script.to_ascii_lowercase()) {
+                return Some(face.as_str());
+            }
+        }
+        if let Some(script) = lang.and_then(Self::ea_script_for_lang) {
+            if let Some(face) = self.minor_ea.get(&script.to_ascii_lowercase()) {
+                return Some(face.as_str());
+            }
+        }
+        self.minor_ea_default.as_deref()
+    }
 }
 
 pub(crate) fn document_rel_part_path(
@@ -223,7 +239,7 @@ pub(crate) fn document_rel_part_path(
     rel_suffix: &str,
     fallback: &str,
 ) -> Option<String> {
-    use crate::compiler::{rels_path_for, resolve_zip_target};
+    use crate::xml_util::{rels_path_for, resolve_zip_target};
     use crate::xml_util::{PKG_REL_NS, R_NS, STRICT_BASE};
 
     const MAIN: &str = "word/document.xml";
@@ -499,7 +515,9 @@ pub struct RPr {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    pub double_underline: bool,
     pub strike: bool,
+    pub double_strike: bool,
     pub caps: bool,
     pub small_caps: bool,
     pub vanish: bool,
@@ -508,6 +526,8 @@ pub struct RPr {
     pub highlight: Option<String>,
     pub bg: Option<String>,
     pub tracking_pt: f64,
+    /// True when `expands_japanese_grid_tracking` already doubled `tracking_pt`.
+    pub grid_tracking_doubled: bool,
     pub position_pt: f64,
     pub kern_pt: f64,
     pub(crate) ligatures: Ligatures,
@@ -529,7 +549,9 @@ pub struct RPrPatch {
     pub bold: Option<bool>,
     pub italic: Option<bool>,
     pub underline: Option<bool>,
+    pub double_underline: Option<bool>,
     pub strike: Option<bool>,
+    pub double_strike: Option<bool>,
     pub caps: Option<bool>,
     pub small_caps: Option<bool>,
     pub vanish: Option<bool>,
@@ -605,7 +627,7 @@ fn resolve_east_asia_face(font: &str, is_para_style: bool, theme: &Theme) -> Str
     if theme.ea_script.as_deref() == Some("Hang")
         && crate::metrics::is_pure_rust()
         && trimmed.chars().any(|ch| matches!(ch, '\u{ac00}'..='\u{d7a3}'))
-        && typst_layout::lookup_vertical_metrics(trimmed, false, false).is_none()
+        && !crate::metrics::has_profile_vertical_metrics(trimmed)
         && !crate::metrics::has_exact_font(trimmed)
         && crate::metrics::has_exact_font("Noto Sans KR")
     {
@@ -699,8 +721,31 @@ impl RPrPatch {
                     _ => latin,
                 }
             };
-            let ascii_direct = attr_w(rf, "ascii").filter(|s| !s.is_empty());
-            let hansi_direct = attr_w(rf, "hAnsi").filter(|s| !s.is_empty());
+            let no_font_table = theme.declared_fonts.is_none();
+            let ascii_direct = attr_w(rf, "ascii")
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    if no_font_table
+                        && raw.contains(',')
+                        && (raw.trim_start().starts_with('"') || raw.trim_start().starts_with('\''))
+                    {
+                        "Cambria"
+                    } else {
+                        raw
+                    }
+                });
+            let hansi_direct = attr_w(rf, "hAnsi")
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    if no_font_table
+                        && raw.contains(',')
+                        && (raw.trim_start().starts_with('"') || raw.trim_start().starts_with('\''))
+                    {
+                        "Cambria"
+                    } else {
+                        raw
+                    }
+                });
             let ascii_theme = attr_w(rf, "asciiTheme").map(resolve_latin_theme);
             let hansi_theme = attr_w(rf, "hAnsiTheme").map(resolve_latin_theme);
             // Resolve the two Latin slots separately at every cascade level.
@@ -802,11 +847,17 @@ impl RPrPatch {
             p.italic = Some(onoff(Some(it), false));
         }
         // Word inherits the underline style when w:u has no w:val.
-        p.underline = last_child_w(node, "u")
-            .and_then(|u| attr_w(u, "val"))
-            .map(|value| !matches!(value.to_ascii_lowercase().as_str(), "none" | "0" | "false"));
+        if let Some(u_val) = last_child_w(node, "u").and_then(|u| attr_w(u, "val")) {
+            let lower = u_val.to_ascii_lowercase();
+            let active = !matches!(lower.as_str(), "none" | "0" | "false");
+            p.underline = Some(active);
+            p.double_underline = Some(active && lower == "double");
+        }
         if let Some(st) = last_child_w(node, "strike") {
             p.strike = Some(onoff(Some(st), false));
+        }
+        if let Some(ds) = last_child_w(node, "dstrike") {
+            p.double_strike = Some(onoff(Some(ds), false));
         }
         if let Some(c) = last_child_w(node, "caps") {
             p.caps = Some(onoff(Some(c), false));
@@ -917,8 +968,14 @@ impl RPrPatch {
         if let Some(v) = self.underline {
             base.underline = v;
         }
+        if let Some(v) = self.double_underline {
+            base.double_underline = v;
+        }
         if let Some(v) = self.strike {
             base.strike = v;
+        }
+        if let Some(v) = self.double_strike {
+            base.double_strike = v;
         }
         if let Some(v) = self.caps {
             base.caps = v;
@@ -996,7 +1053,9 @@ impl RPr {
             && self.bold == other.bold
             && self.italic == other.italic
             && self.underline == other.underline
+            && self.double_underline == other.double_underline
             && self.strike == other.strike
+            && self.double_strike == other.double_strike
             && self.caps == other.caps
             && self.small_caps == other.small_caps
             && self.vanish == other.vanish
@@ -1050,9 +1109,9 @@ impl RPr {
                 self.font = font.clone();
             }
         }
-        if let Some(size) = self.complex.size_pt {
-            self.size_pt = size;
-        }
+        // ECMA-376 §17.3.2.39: complex-script runs default to 10pt when no w:szCs
+        // is set anywhere in the style hierarchy, rather than inheriting Latin w:sz.
+        self.size_pt = self.complex.size_pt.unwrap_or(10.0);
         self.bold = self.complex.bold.unwrap_or(false);
         self.italic = self.complex.italic.unwrap_or(false);
     }
@@ -1115,8 +1174,12 @@ pub struct PPr {
     pub contextual_spacing: bool,
     pub suppress_hyphens: bool,
     pub snap_to_grid: bool,
+    pub adjust_right_ind: Option<bool>,
+    pub auto_space_de: bool,
+    pub auto_space_dn: bool,
     pub word_wrap: bool,
     pub overflow_punct: bool,
+    pub text_alignment: Option<String>,
     pub outline_lvl: Option<i64>,
     pub tabs: HashMap<i64, TabStop>,
     pub bg: Option<String>,
@@ -1340,8 +1403,12 @@ pub struct PPrPatch {
     pub contextual_spacing: Option<bool>,
     pub suppress_hyphens: Option<bool>,
     pub snap_to_grid: Option<bool>,
+    pub adjust_right_ind: Option<bool>,
+    pub auto_space_de: Option<bool>,
+    pub auto_space_dn: Option<bool>,
     pub word_wrap: Option<bool>,
     pub overflow_punct: Option<bool>,
+    pub text_alignment: Option<String>,
     pub outline_lvl: Option<i64>,
     pub tab_ops: Vec<(i64, Option<TabStop>)>,
     pub bg: Option<Option<String>>,
@@ -1501,11 +1568,19 @@ impl PPrPatch {
             p.suppress_hyphens = Some(onoff(Some(el), false));
         }
         p.snap_to_grid = last_child_w(node, "snapToGrid").map(|el| onoff(Some(el), true));
+        p.adjust_right_ind = last_child_w(node, "adjustRightInd").map(|el| onoff(Some(el), true));
+        p.auto_space_de = last_child_w(node, "autoSpaceDE").map(|el| onoff(Some(el), true));
+        p.auto_space_dn = last_child_w(node, "autoSpaceDN").map(|el| onoff(Some(el), true));
         if let Some(el) = last_child_w(node, "wordWrap") {
             p.word_wrap = onoff(Some(el), true).into();
         }
         if let Some(op) = last_child_w(node, "overflowPunct") {
             p.overflow_punct = Some(onoff(Some(op), true));
+        }
+        if let Some(ta) = last_child_w(node, "textAlignment") {
+            if let Some(val) = attr_w(ta, "val") {
+                p.text_alignment = Some(val.to_string());
+            }
         }
         if let Some(ol) = last_child_w(node, "outlineLvl") {
             p.outline_lvl = int_attr(Some(ol), "val");
@@ -1680,6 +1755,15 @@ impl PPrPatch {
         if let Some(v) = self.snap_to_grid {
             base.snap_to_grid = v;
         }
+        if let Some(v) = self.adjust_right_ind {
+            base.adjust_right_ind = Some(v);
+        }
+        if let Some(v) = self.auto_space_de {
+            base.auto_space_de = v;
+        }
+        if let Some(v) = self.auto_space_dn {
+            base.auto_space_dn = v;
+        }
         if let Some(v) = self.word_wrap {
             base.word_wrap = v;
         }
@@ -1688,6 +1772,9 @@ impl PPrPatch {
         }
         if let Some(v) = self.overflow_punct {
             base.overflow_punct = v;
+        }
+        if let Some(ref v) = self.text_alignment {
+            base.text_alignment = Some(v.clone());
         }
         if let Some(v) = self.outline_lvl {
             base.outline_lvl = Some(v);
@@ -1886,7 +1973,7 @@ impl StyleResolver {
         r
     }
 
-    fn is_balance_east_asia_spaces(&self) -> bool {
+    pub(crate) fn is_balance_east_asia_spaces(&self) -> bool {
         self.settings.balance_single_byte_double_byte_width
             && self.settings.theme_east_asia_language.as_deref().is_some_and(|lang| {
                 lang.len() >= 2 && lang[..2].eq_ignore_ascii_case("zh")
@@ -2111,8 +2198,17 @@ impl StyleResolver {
             if let Some(rn) = child_w(dd, "rPrDefault").and_then(|n| child_w(n, "rPr")) {
                 self.doc_rpr = Some(RPrPatch::from_node(rn, &self.theme));
             }
-            if let Some(pn) = child_w(dd, "pPrDefault").and_then(|n| child_w(n, "pPr")) {
-                self.doc_ppr = Some(PPrPatch::from_node(pn, &self.theme));
+            if let Some(pprd) = child_w(dd, "pPrDefault") {
+                if let Some(pn) = child_w(pprd, "pPr") {
+                    self.doc_ppr = Some(PPrPatch::from_node(pn, &self.theme));
+                }
+            } else if package {
+                self.doc_ppr = Some(PPrPatch {
+                    space_after_pt: Some(8.0),
+                    line_val: Some(276.0),
+                    line_rule: Some("auto".to_owned()),
+                    ..Default::default()
+                });
             }
         } else if package {
             self.use_template_defaults(parts);
@@ -2339,7 +2435,9 @@ impl StyleResolver {
             bold: false,
             italic: false,
             underline: false,
+            double_underline: false,
             strike: false,
+            double_strike: false,
             caps: false,
             small_caps: false,
             vanish: false,
@@ -2348,6 +2446,7 @@ impl StyleResolver {
             highlight: None,
             bg: None,
             tracking_pt: 0.0,
+            grid_tracking_doubled: false,
             position_pt: 0.0,
             kern_pt: 0.0,
             ligatures: Ligatures::default(),
@@ -2413,8 +2512,12 @@ impl StyleResolver {
             contextual_spacing: false,
             suppress_hyphens: false,
             snap_to_grid: true,
+            adjust_right_ind: None,
+            auto_space_de: true,
+            auto_space_dn: true,
             word_wrap: true,
             overflow_punct: true,
+            text_alignment: None,
             outline_lvl: None,
             tabs: HashMap::new(),
             bg: None,
@@ -2530,14 +2633,13 @@ impl StyleResolver {
         // Preserve the requested ID for outline and field consumers even when the
         // style part omits it. Formatting falls back to the default paragraph style.
         let formatting_style = style_id.as_deref().and_then(|id| {
-            if self.styles_by_id.get(id).is_some_and(|style| style.kind == StyleKind::Paragraph) {
-                Some(id)
-            } else if p_el.ancestors().any(|node| is_w(node, "hdr") || is_w(node, "ftr")) {
-                // An undefined style in a running story must preserve the existing
-                // line-box geometry used to reserve the page's text area.
-                None
-            } else {
-                self.default_p_style.as_deref()
+            match self.styles_by_id.get(id) {
+                Some(style) if style.kind == StyleKind::Paragraph => Some(id),
+                // An undefined style in a running story preserves the docDefaults
+                // line-box geometry used to reserve the page's text area, while a
+                // mismatched character/table style falls back to the default paragraph style.
+                None if p_el.ancestors().any(|node| is_w(node, "hdr") || is_w(node, "ftr")) => None,
+                _ => self.default_p_style.as_deref(),
             }
         });
         let has_cnf = table_cnf.map(|m| !m.is_empty()).unwrap_or(false);
@@ -2569,7 +2671,11 @@ impl StyleResolver {
         // Merge duplicate `<w:pPr>` children in document order so later elements
         // override earlier ones (matching MS Word recovery of producer-duplicated pPr).
         for (pn, patch) in pprs {
-            if patch.num_id.is_some() && patch.num_id != res.num_id {
+            let changes_list_level = (patch.num_id.is_some() && patch.num_id != res.num_id)
+                || (patch.num_ilvl.is_some()
+                    && patch.num_ilvl != Some(res.num_ilvl)
+                    && patch.num_id.or(res.num_id).is_some_and(|id| id > 0));
+            if changes_list_level {
                 res.style_ind_left = false;
                 res.style_ind_right = false;
                 res.style_ind_fh = false;
@@ -2708,7 +2814,11 @@ impl StyleResolver {
         }
         for pst in self.style_chain(style_id) {
             if let Some(ref pp) = pst.ppr {
-                if pp.num_id.is_some() && pp.num_id != res.num_id {
+                let changes_list_level = (pp.num_id.is_some() && pp.num_id != res.num_id)
+                    || (pp.num_ilvl.is_some()
+                        && pp.num_ilvl != Some(res.num_ilvl)
+                        && pp.num_id.or(res.num_id).is_some_and(|id| id > 0));
+                if changes_list_level {
                     res.style_ind_left = false;
                     res.style_ind_right = false;
                     res.style_ind_fh = false;
@@ -2960,6 +3070,7 @@ impl StyleResolver {
             // Word applies the expansion at both edges of an East Asian grid character.
             // The section pitch is added separately when the run is laid out.
             res.tracking_pt *= 2.0;
+            res.grid_tracking_doubled = true;
         }
         res
     }
@@ -5027,5 +5138,26 @@ mod tests {
         assert_eq!(body.align, "right");
         assert!(!body.rpr.bold);
         assert_eq!(body.rpr.color.as_deref(), Some("#222222"));
+    }
+
+    #[test]
+    fn quoted_css_font_stack_without_font_table_falls_back_to_cambria() {
+        let p_xml = format!(
+            r#"<w:p {W_NS_DECL}><w:r><w:rPr><w:rFonts w:ascii="&quot;Open Sans&quot;, sans-serif" w:hAnsi="&quot;Open Sans&quot;, sans-serif"/></w:rPr><w:t>Hello</w:t></w:r></w:p>"#
+        );
+        let doc = Document::parse(&p_xml).unwrap();
+        let run = doc.root_element().first_element_child().unwrap();
+
+        let no_ft = StyleResolver::new(&HashMap::new());
+        assert_eq!(no_ft.resolve_run(run, &no_ft.base_rpr()).font, "Cambria");
+
+        let with_ft = StyleResolver::new(&HashMap::from([(
+            "word/fontTable.xml".into(),
+            format!(r#"<w:fonts {W_NS_DECL}><w:font w:name="Arial"/></w:fonts>"#).into_bytes(),
+        )]));
+        assert_eq!(
+            with_ft.resolve_run(run, &with_ft.base_rpr()).font,
+            "\"Open Sans\", sans-serif"
+        );
     }
 }

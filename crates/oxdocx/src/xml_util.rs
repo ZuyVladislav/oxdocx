@@ -262,6 +262,75 @@ pub(crate) fn in_selected_alternate_content(node: Node) -> bool {
     })
 }
 
+fn normalize_posix(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+pub(crate) fn resolve_zip_target(base_part: &str, target: &str) -> String {
+    let target = target.split(['?', '#']).next().unwrap_or_default();
+    if target.is_empty() {
+        return base_part.to_owned();
+    }
+    if let Some(stripped) = target.strip_prefix('/') {
+        return normalize_posix(stripped);
+    }
+    let base_dir = base_part.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    if base_dir.is_empty() {
+        normalize_posix(target)
+    } else {
+        normalize_posix(&format!("{base_dir}/{target}"))
+    }
+}
+
+pub(crate) fn rels_path_for(part_path: &str) -> String {
+    if let Some((d, b)) = part_path.rsplit_once('/') {
+        format!("{d}/_rels/{b}.rels")
+    } else {
+        format!("_rels/{part_path}.rels")
+    }
+}
+
+pub(crate) fn parse_rels(
+    parts: &std::collections::HashMap<String, Vec<u8>>,
+    rels_path: &str,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Some(raw) = parts.get(rels_path) else {
+        return out;
+    };
+    let Ok(txt) = std::str::from_utf8(raw) else {
+        return out;
+    };
+    let Ok(doc) = roxmltree::Document::parse(txt.trim_start_matches('\u{FEFF}')) else {
+        return out;
+    };
+    for rel in doc
+        .root_element()
+        .children()
+        .filter(|c| is_ns(*c, PKG_REL_NS, "Relationship"))
+    {
+        let rid = rel.attribute("Id");
+        let target = rel.attribute("Target");
+        let mode = rel.attribute("TargetMode").unwrap_or("").to_ascii_lowercase();
+        if let (Some(id), Some(t)) = (rid, target) {
+            if !id.is_empty() && !t.is_empty() && mode != "external" {
+                out.insert(id.to_string(), t.to_string());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod compatibility_tests {
     use super::*;

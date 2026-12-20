@@ -100,12 +100,7 @@ fn to_cjk_counting(n: i64, traditional_myriad: bool) -> String {
     if n <= 0 {
         return n.to_string();
     }
-    let pattern = "一"
-        .parse::<typst::model::NumberingPattern>()
-        .expect("valid Chinese counting symbol");
-    let mut label = pattern
-        .apply(None, &[n as u64])
-        .map_or_else(|_| n.to_string(), |value| value.to_string());
+    let mut label = to_cjk_counting_native(n as u64);
     // MS-OI29500, ST_NumberFormat: between ten thousand and one
     // hundred thousand Word omits the bridging zero after the myriad.
     if (10_000..100_000).contains(&n) {
@@ -115,6 +110,62 @@ fn to_cjk_counting(n: i64, traditional_myriad: bool) -> String {
         label = label.replace('万', "萬");
     }
     label
+}
+
+fn to_cjk_counting_native(n: u64) -> String {
+    const DIGITS: [char; 10] = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+    const SMALL: [&str; 4] = ["", "十", "百", "千"];
+    const GROUPS: [&str; 3] = ["", "万", "亿"];
+    if n == 0 {
+        return "零".to_string();
+    }
+    fn four_digits(v: u64, is_top: bool) -> String {
+        let mut s = String::new();
+        let mut zero_pending = false;
+        for pos in (0..4).rev() {
+            let d = ((v / 10u64.pow(pos)) % 10) as usize;
+            if d == 0 {
+                if !s.is_empty() {
+                    zero_pending = true;
+                }
+            } else {
+                if zero_pending {
+                    s.push('零');
+                    zero_pending = false;
+                }
+                if !(is_top && pos == 1 && d == 1 && s.is_empty()) {
+                    s.push(DIGITS[d]);
+                }
+                s.push_str(SMALL[pos as usize]);
+            }
+        }
+        s
+    }
+    let mut rem = n;
+    let mut chunks = Vec::new();
+    while rem > 0 {
+        chunks.push(rem % 10_000);
+        rem /= 10_000;
+    }
+    let mut out = String::new();
+    let mut need_zero = false;
+    for (idx, &v) in chunks.iter().enumerate().rev() {
+        if v == 0 {
+            if !out.is_empty() {
+                need_zero = true;
+            }
+            continue;
+        }
+        if !out.is_empty() && (need_zero || v < 1000) {
+            out.push('零');
+        }
+        need_zero = false;
+        out.push_str(&four_digits(v, idx + 1 == chunks.len()));
+        if idx < GROUPS.len() {
+            out.push_str(GROUPS[idx]);
+        }
+    }
+    out
 }
 
 fn to_fullwidth_decimal(n: i64) -> String {
@@ -735,8 +786,27 @@ impl NumberingEngine {
             .p_mark_rpr
             .clone()
             .unwrap_or_else(|| p_props.rpr.clone());
+        let mark_rev_deco = p_props.p_mark_rpr.as_ref().and_then(|m| {
+            let has_rev_deco = m.strike || m.double_strike || m.underline || m.double_underline;
+            (has_rev_deco && m.color.is_some()).then(|| {
+                (
+                    m.color.clone(),
+                    m.strike,
+                    m.double_strike,
+                    m.underline,
+                    m.double_underline,
+                )
+            })
+        });
         if let Some(ref rp) = lvl.rpr_patch {
             rp.apply(&mut lvl_rpr);
+            if let Some((col, st, dst, u, du)) = mark_rev_deco {
+                lvl_rpr.color = col;
+                lvl_rpr.strike |= st;
+                lvl_rpr.double_strike |= dst;
+                lvl_rpr.underline |= u;
+                lvl_rpr.double_underline |= du;
+            }
             // When a list level overrides complex-script run properties (cs font,
             // szCs, bCs, iCs) on an RTL paragraph or RTL numbering format, reflect
             // those overrides onto the primary marker fields resolved earlier for
@@ -1389,5 +1459,18 @@ mod tests {
         let lbl2 = eng.next_label(&p2).unwrap();
         assert_eq!(lbl2.text, "o");
         assert!(lbl2.rpr.bold);
+    }
+
+    #[test]
+    fn cjk_counting_formats_standard_and_myriad_numbers() {
+        assert_eq!(to_cjk_counting(1, false), "一");
+        assert_eq!(to_cjk_counting(10, false), "十");
+        assert_eq!(to_cjk_counting(11, false), "十一");
+        assert_eq!(to_cjk_counting(25, false), "二十五");
+        assert_eq!(to_cjk_counting(100, false), "一百");
+        assert_eq!(to_cjk_counting(105, false), "一百零五");
+        assert_eq!(to_cjk_counting(1020, false), "一千零二十");
+        assert_eq!(to_cjk_counting(10_005, false), "一万五");
+        assert_eq!(to_cjk_counting(10_005, true), "一萬五");
     }
 }

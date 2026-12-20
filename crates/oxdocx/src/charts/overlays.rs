@@ -2,7 +2,7 @@
 
 use super::appearance::font_width;
 use super::xml_escape;
-use crate::compiler::resolve_zip_target;
+use crate::xml_util::resolve_zip_target;
 use crate::styles::Theme;
 use crate::xml_util::{
     A_NS, C_NS, CDR_NS, PKG_REL_NS as RELS_NS, R_NS, attr_ns, child_ns, is_ns,

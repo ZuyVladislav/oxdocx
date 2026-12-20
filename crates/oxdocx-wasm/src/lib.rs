@@ -1,15 +1,17 @@
-//! Browser WebAssembly entrypoint for OxDocx.
+//! Browser WebAssembly entrypoint for OxDocx v2 (pure Rust Direct Layout).
 //! Converts `.docx` bytes directly into PDF bytes inside a Web Worker with
 //! zero network uploads and zero proprietary fonts.
 
 use std::cell::RefCell;
 
 use js_sys::{Array, Uint8Array};
-use oxdocx::{CommentsMode, CompileOptions, PdfStandardMode, RevisionsMode, SharedTypstEnv};
+use oxdocx::{
+    CommentsMode, CompileOptions, DirectLayoutEngine, EnvOptions, PdfStandardMode, RevisionsMode,
+};
 use wasm_bindgen::prelude::*;
 
 thread_local! {
-    static ENGINE: RefCell<Option<SharedTypstEnv>> = const { RefCell::new(None) };
+    static ENGINE: RefCell<Option<DirectLayoutEngine>> = const { RefCell::new(None) };
     static PENDING_FONTS: RefCell<Vec<(String, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -21,14 +23,15 @@ pub fn register_font(filename: &str, bytes: &[u8]) {
     });
 }
 
-/// Initializes the in-memory OxDocx engine from all registered font buffers.
+/// Initializes the in-memory OxDocx v2 engine from all registered font buffers.
 /// Returns the number of indexed font faces.
 #[wasm_bindgen]
 pub fn init_engine() -> Result<usize, JsValue> {
     let fonts = PENDING_FONTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-    let (env, face_count) = SharedTypstEnv::init_from_memory_fonts(fonts);
+    let face_count = oxdocx::configure_memory_fonts(fonts);
+    let engine = DirectLayoutEngine::new_in_memory();
     ENGINE.with(|cell| {
-        *cell.borrow_mut() = Some(env);
+        *cell.borrow_mut() = Some(engine);
     });
     Ok(face_count)
 }
@@ -74,28 +77,21 @@ pub fn convert_docx_to_pdf(
         eval_fields,
     };
 
-    let compiled = oxdocx::DocxToTypstCompiler::from_docx_bytes(docx_bytes)
-        .and_then(|c| c.compile_with_options(&opts))
-        .map_err(|e| JsValue::from_str(&e))?;
-
-    let (pdf, pages) = ENGINE.with(|cell| {
+    let rendered = ENGINE.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let env = borrow.get_or_insert_with(|| SharedTypstEnv::init_from_memory_fonts(Vec::new()).0);
-        env.compile_to_pdf_for_docx_bytes(
-            docx_bytes,
-            compiled.typst_source,
-            compiled.virtual_files,
-            &compiled.embedded_fonts,
-            compiled.compat_mode,
-            compiled.hyph_zone_pt,
-            opts.is_pdf_a(),
-        )
+        let engine = borrow.get_or_insert_with(|| {
+            DirectLayoutEngine::new(EnvOptions {
+                pure_rust: true,
+                ..EnvOptions::default()
+            })
+        });
+        engine.compile_docx_bytes_to_pdf(docx_bytes, &opts)
     })
     .map_err(|e| JsValue::from_str(&e))?;
 
     let result = Array::new();
-    result.push(&Uint8Array::from(pdf.as_slice()));
-    result.push(&JsValue::from_f64(pages as f64));
+    result.push(&Uint8Array::from(rendered.pdf.as_slice()));
+    result.push(&JsValue::from_f64(rendered.pages as f64));
     Ok(result)
 }
 

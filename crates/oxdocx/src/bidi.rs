@@ -3,17 +3,14 @@ use std::{borrow::Cow, collections::HashMap};
 use roxmltree::Node;
 use unicode_bidi::{BidiClass, bidi_class};
 
-use crate::compiler::typst_str;
-use crate::metrics::{
-    get_font_metrics, has_exact_font, is_pure_rust, normalize_font_name, typst_font_expr,
-};
+use crate::metrics::{has_exact_font, is_pure_rust};
 use crate::styles::{RPr, StyleResolver};
 use crate::xml_util::{attr_w, child_w, int_attr, is_w, onoff};
 
-#[path = "../../../vendor/typst-layout/src/inline/rtl_face.rs"]
-mod rtl_face;
+use oxdocx_metrics::rtl_face;
 
 pub(crate) mod complex_theme;
+pub(crate) mod kashida;
 pub(crate) mod native_faces;
 
 pub(crate) fn line_metrics(family: &str, bold: bool) -> Option<(f64, f64)> {
@@ -42,86 +39,6 @@ pub(crate) fn uses_portable_arabic_edges(family: &str) -> bool {
 
 /// Keep the requested family visible to the shaper when it is unavailable.
 /// The font book resolves the remaining names from the current environment.
-pub(crate) fn complex_font_expr(family: &str) -> Option<String> {
-    let family = requested_family(family);
-    let lower = family.to_ascii_lowercase();
-    let fallbacks: &[&str] = match lower.as_str() {
-        "traditional arabic" if crate::metrics::doc_prefers_noto_arabic() => &[
-            "Noto Naskh Arabic",
-            "Amiri",
-            "Noto Sans Arabic",
-            "DejaVu Sans",
-            "Liberation Serif",
-        ],
-        "simplified arabic" | "traditional arabic" | "arabic typesetting" | "sakkal majalla" => {
-            if is_pure_rust() {
-                // Prefer static Naskh/Amiri faces when installed, then static DejaVu Sans
-                // (4 static weights, single-glyph presentation forms, compatible hhea box)
-                // ahead of variable Noto Sans Arabic (tall 2.11em box and decomposed marks).
-                &[
-                    "Noto Naskh Arabic",
-                    "Amiri",
-                    "DejaVu Sans",
-                    "Noto Sans Arabic",
-                    "Liberation Serif",
-                ]
-            } else {
-                &[
-                    "Times New Roman",
-                    "Noto Naskh Arabic",
-                    "Amiri",
-                    "Noto Sans Arabic",
-                    "DejaVu Sans",
-                ]
-            }
-        }
-        "david" => &[
-            "David Libre",
-            "Liberation Serif",
-            "Noto Serif Hebrew",
-            "Noto Sans Hebrew",
-            "DejaVu Sans",
-        ],
-        "frankruehl" | "frank ruehl" => &[
-            "Frank Ruhl Hofshi",
-            "Frank Ruehl CLM",
-            "Noto Serif Hebrew",
-            "Liberation Serif",
-            "Noto Sans Hebrew",
-            "DejaVu Sans",
-        ],
-        "miriam" => &[
-            "Miriam Libre",
-            "Miriam CLM",
-            "Noto Sans Hebrew",
-            "Liberation Sans",
-            "DejaVu Sans",
-        ],
-        "narkisim" => &[
-            "Noto Serif Hebrew",
-            "Liberation Serif",
-            "Noto Sans Hebrew",
-            "DejaVu Sans",
-        ],
-        _ => return None,
-    };
-    if has_exact_font(family) {
-        return None;
-    }
-    let mut names = vec![typst_str(family)];
-    for fallback in fallbacks {
-        let available = has_exact_font(fallback);
-        let name = if available {
-            typst_str(&normalize_font_name(Some(fallback)))
-        } else {
-            typst_str(fallback)
-        };
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    Some(format!("({})", names.join(", ")))
-}
 
 pub(crate) fn empty_cell_mark_size(p: Node, props: &crate::styles::PPr) -> Option<f64> {
     if !p.parent().is_some_and(|parent| is_w(parent, "tc")) {
@@ -303,10 +220,11 @@ pub(crate) struct RubyRun {
 pub(crate) struct Ruby {
     pub(crate) base: Vec<RubyRun>,
     pub(crate) guide: Vec<RubyRun>,
-    alignment: &'static str,
-    distribute: Option<bool>,
-    raise_pt: Option<f64>,
-    language: Option<String>,
+    pub(crate) alignment: &'static str,
+    pub(crate) distribute: Option<bool>,
+    pub(crate) raise_pt: Option<f64>,
+    #[allow(dead_code)]
+    pub(crate) language: Option<String>,
 }
 
 impl Ruby {
@@ -397,86 +315,9 @@ impl Ruby {
         width(&self.base).max(width(&self.guide))
     }
 
-    pub(crate) fn to_typst(&self, quote: impl Fn(&str) -> String) -> String {
-        let render = |runs: &[RubyRun]| {
-            let mut code = String::new();
-            for run in runs {
-                let rpr = &run.style;
-                let font = rpr.east_asia_font.as_deref().unwrap_or(&rpr.font);
-                let font_expr = typst_font_expr(Some(font), rpr.bold, rpr.italic);
-                let mut opts = vec![format!("font: {font_expr}, size: {:.2}pt", rpr.size_pt)];
-                if let Some(lang) = self.language.as_deref() {
-                    opts.push(format!("lang: {}", quote(lang)));
-                }
-                if rpr.bold {
-                    opts.push("weight: \"bold\"".into());
-                }
-                if rpr.italic {
-                    opts.push("style: \"italic\"".into());
-                }
-                if let Some(color) = rpr.color.as_deref() {
-                    opts.push(format!("fill: rgb({})", quote(color)));
-                }
-                let styled = format!("#text({}, {})", opts.join(", "), quote(&run.text));
-                if rpr.underline {
-                    code.push_str(&format!("#underline[{styled}]"));
-                } else {
-                    code.push_str(&styled);
-                }
-            }
-            code
-        };
-        let base = render(&self.base);
-        let guide = render(&self.guide);
-        let (base_top, base_bottom) = text_edges(&self.base);
-        let (_, guide_bottom) = text_edges(&self.guide);
-        let separation = self.raise_pt.unwrap_or(base_top + guide_bottom + 0.5);
-        let leading = (separation - base_top - guide_bottom).max(0.0);
-        let align = self.alignment;
-        let distribute = if let Some(margins) = self.distribute {
-            // Typst tracking applies between adjacent glyph clusters. For
-            // distributeSpace, reserve one extra tracking gap at the edges.
-            let count: usize = self.guide.iter().map(|r| r.text.chars().count()).sum();
-            let divisions = if margins {
-                count
-            } else {
-                count.saturating_sub(1)
-            };
-            if divisions == 0 {
-                String::new()
-            } else {
-                format!(
-                    "let _track = (_w - measure(_guide).width) / {divisions}; \
-                     _guide = text(tracking: _track, _guide); "
-                )
-            }
-        } else {
-            String::new()
-        };
-        format!(
-            "#context {{ let _base = [{base}]; let _guide = [{guide}]; \
-             let _w = calc.max(measure(_base).width, measure(_guide).width); {distribute}\
-             box(width: _w, baseline: (at: bottom, shift: {base_bottom:.3}pt), \
-             stack(dir: ttb, spacing: {leading:.3}pt, \
-             align({align}, _guide), align({align}, _base))) }}"
-        )
-    }
 }
 
-fn text_edges(runs: &[RubyRun]) -> (f64, f64) {
-    runs.iter().fold((0.0f64, 0.0f64), |(top, bottom), run| {
-        let rpr = &run.style;
-        let font = rpr.east_asia_font.as_deref().unwrap_or(&rpr.font);
-        let metrics = get_font_metrics(Some(font), rpr.bold, rpr.italic);
-        (
-            top.max(metrics.ascent_ratio * rpr.size_pt),
-            bottom.max(metrics.descent_ratio * rpr.size_pt),
-        )
-    })
-}
 
-#[cfg(test)]
-mod tests;
 
 #[cfg(test)]
 mod nsm_tests {

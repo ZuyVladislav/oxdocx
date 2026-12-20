@@ -1,9 +1,5 @@
-//! OxDocx CLI: native headless DOCX (OOXML) -> Typst -> PDF / PDF/A-2b / Typst bundle.
-use oxdocx::{
-    CommentsMode, CompileOptions, CompiledDocx, EnvOptions, OxDocxEngine, PdfStandardMode,
-    RevisionsMode, compile_docx_to_clean_typst_with_options, compile_docx_to_typst_with_options,
-    write_typst_bundle,
-};
+//! OxDocx CLI: pure Rust headless DOCX (OOXML) to PDF & PDF/A-2b direct layout engine.
+use oxdocx::{CommentsMode, CompileOptions, EnvOptions, OxDocxEngine, PdfStandardMode, RevisionsMode};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -16,10 +12,7 @@ enum CliAction {
     Version,
     Single {
         input: PathBuf,
-        output: Option<PathBuf>,
-        keep_typ: Option<PathBuf>,
-        emit_typ: Option<PathBuf>,
-        emit_typ_clean: Option<PathBuf>,
+        output: PathBuf,
         opts: CliOptions,
     },
     Batch {
@@ -65,8 +58,7 @@ struct JobResult {
     pages: usize,
     elapsed_s: f64,
     parse_s: f64,
-    typst_s: f64,
-    emitted_media: usize,
+    layout_s: f64,
     warnings: Vec<String>,
     error: Option<String>,
 }
@@ -104,168 +96,94 @@ fn job_to_json(r: &JobResult, pure_rust: bool, pdf_a: bool) -> String {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     format!(
-        "{{\"ok\":{},\"input\":\"{}\",\"output\":\"{}\",\"pages\":{},\"elapsed_s\":{:.4},\"parse_s\":{:.4},\"typst_s\":{:.4},\"pure_rust\":{},\"pdf_a\":{},\"emitted_media\":{},\"warnings\":[{}],\"error\":{}}}",
+        "{{\"ok\":{},\"input\":\"{}\",\"output\":\"{}\",\"pages\":{},\"elapsed_s\":{:.4},\"parse_s\":{:.4},\"layout_s\":{:.4},\"pure_rust\":{},\"pdf_a\":{},\"warnings\":[{}],\"error\":{}}}",
         r.ok,
         json_escape(&r.input.to_string_lossy()),
         json_escape(&out_str),
         r.pages,
         r.elapsed_s,
         r.parse_s,
-        r.typst_s,
+        r.layout_s,
         pure_rust,
         pdf_a,
-        r.emitted_media,
         warns,
         err
     )
 }
 
-struct ParsedJob {
-    input: PathBuf,
-    output: PathBuf,
-    parse_s: f64,
-    compiled: Result<CompiledDocx, String>,
-}
-
-fn parse_one(
+fn run_one(
+    engine: &OxDocxEngine,
     input: &Path,
     output: &Path,
-    keep_typ: Option<&Path>,
-    opts: &CompileOptions,
-) -> ParsedJob {
-    let t0 = Instant::now();
-    let compiled = compile_docx_to_typst_with_options(input, opts);
-    let parse_s = t0.elapsed().as_secs_f64();
-    if let (Ok(c), Some(kt)) = (&compiled, keep_typ) {
-        if let Some(parent) = kt.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-        }
-        let _ = std::fs::write(kt, &c.typst_source);
-    }
-    ParsedJob {
-        input: input.to_path_buf(),
-        output: output.to_path_buf(),
-        parse_s,
-        compiled,
-    }
-}
-
-fn render_parsed(engine: &OxDocxEngine, job: ParsedJob, c_opts: &CompileOptions) -> JobResult {
-    let compiled = match job.compiled {
-        Ok(c) => c,
-        Err(e) => {
-            return JobResult {
-                ok: false,
-                input: job.input,
-                output: Some(job.output),
-                pages: 0,
-                elapsed_s: job.parse_s,
-                parse_s: job.parse_s,
-                typst_s: 0.0,
-                emitted_media: 0,
-                warnings: Vec::new(),
-                error: Some(e),
-            };
-        }
-    };
-    let warnings = compiled.warnings;
-    let t1 = Instant::now();
-    match engine.env().compile_to_pdf_for_docx(
-        &job.input,
-        compiled.typst_source,
-        compiled.virtual_files,
-        &compiled.embedded_fonts,
-        compiled.compat_mode,
-        compiled.hyph_zone_pt,
-        c_opts.is_pdf_a(),
-    ) {
-        Ok((pdf, pages)) => {
-            let typst_s = t1.elapsed().as_secs_f64();
-            let elapsed_s = job.parse_s + typst_s;
-            if let Some(parent) = job.output.parent() {
+    c_opts: &CompileOptions,
+) -> JobResult {
+    match engine.compile_docx_to_pdf(input, c_opts) {
+        Ok(out) => {
+            let elapsed_s = out.parse_s + out.layout_s;
+            if let Some(parent) = output.parent() {
                 if !parent.as_os_str().is_empty() {
                     let _ = std::fs::create_dir_all(parent);
                 }
             }
-            if let Err(e) = std::fs::write(&job.output, &pdf) {
+            if let Err(e) = std::fs::write(output, &out.pdf) {
                 return JobResult {
                     ok: false,
-                    input: job.input,
-                    output: Some(job.output),
-                    pages,
+                    input: input.to_path_buf(),
+                    output: Some(output.to_path_buf()),
+                    pages: out.pages,
                     elapsed_s,
-                    parse_s: job.parse_s,
-                    typst_s,
-                    emitted_media: 0,
-                    warnings,
+                    parse_s: out.parse_s,
+                    layout_s: out.layout_s,
+                    warnings: out.warnings,
                     error: Some(format!("write_pdf_failed:{e}")),
                 };
             }
             JobResult {
                 ok: true,
-                input: job.input,
-                output: Some(job.output),
-                pages,
+                input: input.to_path_buf(),
+                output: Some(output.to_path_buf()),
+                pages: out.pages,
                 elapsed_s,
-                parse_s: job.parse_s,
-                typst_s,
-                emitted_media: 0,
-                warnings,
+                parse_s: out.parse_s,
+                layout_s: out.layout_s,
+                warnings: out.warnings,
                 error: None,
             }
         }
         Err(e) => JobResult {
             ok: false,
-            input: job.input,
-            output: Some(job.output),
+            input: input.to_path_buf(),
+            output: Some(output.to_path_buf()),
             pages: 0,
-            elapsed_s: job.parse_s,
-            parse_s: job.parse_s,
-            typst_s: 0.0,
-            emitted_media: 0,
+            elapsed_s: 0.0,
+            parse_s: 0.0,
+            layout_s: 0.0,
             warnings: Vec::new(),
             error: Some(e),
         },
     }
 }
 
-fn run_one_batch(
-    engine: &OxDocxEngine,
-    input: &Path,
-    output: &Path,
-    c_opts: &CompileOptions,
-) -> JobResult {
-    let parsed = parse_one(input, output, None, c_opts);
-    render_parsed(engine, parsed, c_opts)
-}
-
 fn usage_text() -> String {
     format!(
-        "OxDocx {PKG_VERSION} - Native headless DOCX to PDF/Typst layout engine\n\
+        "OxDocx {PKG_VERSION} - Pure Rust headless DOCX to PDF & PDF/A-2b layout engine\n\
 \n\
 USAGE:\n\
   oxdocx [OPTIONS] <input.docx> <output.pdf>\n\
-  oxdocx --emit-typ <out.typ> [OPTIONS] <input.docx> [<output.pdf>]\n\
-  oxdocx --emit-typ-clean <out.typ> [OPTIONS] <input.docx> [<output.pdf>]\n\
   oxdocx --batch [--parallel] [OPTIONS] <in1.docx>=<out1.pdf> [<in2.docx>=<out2.pdf> ...]\n\
 \n\
 OPTIONS:\n\
   -h, --help                     Show this help message and exit\n\
   -V, --version                  Show version and exit\n\
   --font-dir <PATH>              Add font directory (repeatable; highest priority)\n\
-  --pure-rust                    Disable Win32 GDI/GDI+ and Windows CloudFonts (portable mode)\n\
+  --pure-rust                    Disable OS proprietary font APIs (portable open-font mode)\n\
   --gdi-metrics <MODE>           Glyph advance mode: off | quant | tnr | all\n\
   --pdf-a                        Export archival PDF/A-2b (ISO 19005-2)\n\
   --revisions <MODE>             accept | reject | markup | markup-format (default: accept)\n\
   --comments <MODE>              hide | inline | endnotes | margin (default: hide)\n\
   --eval-fields                  Refresh supported dynamic fields with cached results\n\
-  --emit-typ <PATH>              Export compilable Typst source + extracted media assets\n\
-  --emit-typ-clean <PATH>        Export clean human-editable Typst source + media assets\n\
-  --keep-typ <PATH>              Save intermediate Typst source only (single-file mode)\n\
   --metrics-json                 Emit structured JSON metrics to stdout\n\
-  --batch                        Convert multiple <in.docx>=<out.pdf> pairs with shared FontStore\n\
+  --batch                        Convert multiple <in.docx>=<out.pdf> pairs with shared FontIndex\n\
   --parallel                     Enable multi-threaded batch conversion (requires --batch)\n\
   --max-memory-mb <MB>           Memory budget in MiB (overrides Linux cgroup auto-detection)\n\
   --jobs <N>                     Max concurrent worker threads and batch wave width\n\
@@ -283,9 +201,6 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
     let mut is_batch = false;
     let mut parallel = false;
-    let mut keep_typ: Option<PathBuf> = None;
-    let mut emit_typ: Option<PathBuf> = None;
-    let mut emit_typ_clean: Option<PathBuf> = None;
     let mut opts = CliOptions::default();
     let mut positionals: Vec<String> = Vec::new();
 
@@ -305,6 +220,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--pure-rust" => {
                 opts.pure_rust = true;
+                i += 1;
+            }
+            "--direct-layout" => {
+                // Direct layout is the sole engine in OxDocx v2; accept flag as a no-op.
                 i += 1;
             }
             "--pdf-a" => {
@@ -348,27 +267,6 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 opts.gdi_mode = Some(mode);
                 i += 2;
             }
-            "--keep-typ" => {
-                if i + 1 >= args.len() {
-                    return Err("missing value for --keep-typ".to_string());
-                }
-                keep_typ = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--emit-typ" => {
-                if i + 1 >= args.len() {
-                    return Err("missing value for --emit-typ".to_string());
-                }
-                emit_typ = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--emit-typ-clean" => {
-                if i + 1 >= args.len() {
-                    return Err("missing value for --emit-typ-clean".to_string());
-                }
-                emit_typ_clean = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
             "--max-memory-mb" => {
                 let raw = args
                     .get(i + 1)
@@ -399,30 +297,6 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                     ));
                 }
                 opts.gdi_mode = Some(mode);
-                i += 1;
-            }
-            s if s.starts_with("--keep-typ=") => {
-                let val = &s["--keep-typ=".len()..];
-                if val.is_empty() {
-                    return Err("empty value for --keep-typ=".to_string());
-                }
-                keep_typ = Some(PathBuf::from(val));
-                i += 1;
-            }
-            s if s.starts_with("--emit-typ=") => {
-                let val = &s["--emit-typ=".len()..];
-                if val.is_empty() {
-                    return Err("empty value for --emit-typ=".to_string());
-                }
-                emit_typ = Some(PathBuf::from(val));
-                i += 1;
-            }
-            s if s.starts_with("--emit-typ-clean=") => {
-                let val = &s["--emit-typ-clean=".len()..];
-                if val.is_empty() {
-                    return Err("empty value for --emit-typ-clean=".to_string());
-                }
-                emit_typ_clean = Some(PathBuf::from(val));
                 i += 1;
             }
             s if s.starts_with("--revisions=") => {
@@ -458,9 +332,6 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     if is_batch {
-        if emit_typ.is_some() || emit_typ_clean.is_some() || keep_typ.is_some() {
-            return Err("--emit-typ/--emit-typ-clean/--keep-typ are supported only in single-file mode".to_string());
-        }
         if positionals.is_empty() {
             return Err("no <input.docx>=<output.pdf> pairs specified for --batch".to_string());
         }
@@ -484,17 +355,6 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     if parallel {
         return Err("--parallel requires --batch".to_string());
     }
-    let has_emit = emit_typ.is_some() || emit_typ_clean.is_some();
-    if has_emit && positionals.len() == 1 {
-        return Ok(CliAction::Single {
-            input: PathBuf::from(&positionals[0]),
-            output: None,
-            keep_typ,
-            emit_typ,
-            emit_typ_clean,
-            opts,
-        });
-    }
     if positionals.len() != 2 {
         return Err(format!(
             "expected <input.docx> <output.pdf>, got {} positional argument(s)",
@@ -503,10 +363,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
     Ok(CliAction::Single {
         input: PathBuf::from(&positionals[0]),
-        output: Some(PathBuf::from(&positionals[1])),
-        keep_typ,
-        emit_typ,
-        emit_typ_clean,
+        output: PathBuf::from(&positionals[1]),
         opts,
     })
 }
@@ -537,15 +394,12 @@ const LOW_MEMORY_LIMIT_MB: u64 = 768;
 const LOW_MEMORY_WAVE_BUDGET_BYTES: u64 = 2_000_000;
 const LOW_MEMORY_SMALL_DOC_BYTES: u64 = 256 * 1024;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const CGROUP_UNLIMITED_THRESHOLD_BYTES: u64 = 1u64 << 50; // ~1 PiB
+const CGROUP_UNLIMITED_THRESHOLD_BYTES: u64 = 1u64 << 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BatchWavePolicy {
     wave_budget_bytes: u64,
     max_per_wave: usize,
-    /// When `Some(limit)`, any document with weight `>= limit` runs solo in its
-    /// own wave, while smaller documents (`< limit`) may share waves up to
-    /// `max_per_wave` and `wave_budget_bytes`.
     solo_threshold_bytes: Option<u64>,
 }
 
@@ -559,8 +413,6 @@ fn is_non_raster_media_entry(name: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
-/// Estimates document memory weight (`xml_bytes + 4 * raster_media_bytes`) directly
-/// from the ZIP Central Directory without decompressing any entries.
 fn estimate_docx_memory_weight(path: &Path) -> u64 {
     if let Ok(f) = std::fs::File::open(path) {
         if let Ok(mut z) = zip::ZipArchive::new(f) {
@@ -652,12 +504,10 @@ fn detect_cgroup_memory_limit_bytes() -> Option<u64> {
         }
     };
 
-    // cgroup v2 root (typical inside containers with cgroup namespace).
     if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
         consider(parse_cgroup_v2_memory_max(&raw));
     }
 
-    // Walk nested cgroup v2 hierarchy up to root (systemd slices / non-namespaced containers).
     let proc_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
     if let Some(ref cg) = proc_cgroup
         && let Some(mut rel) = parse_proc_self_cgroup_path(cg, None)
@@ -674,12 +524,10 @@ fn detect_cgroup_memory_limit_bytes() -> Option<u64> {
         }
     }
 
-    // cgroup v1 root.
     if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
         consider(parse_cgroup_v1_memory_limit(&raw));
     }
 
-    // cgroup v1 nested hierarchy.
     if let Some(ref cg) = proc_cgroup
         && let Some(mut rel) = parse_proc_self_cgroup_path(cg, Some("memory"))
     {
@@ -752,8 +600,6 @@ fn configure_runtime_limits(effective_mem_mb: Option<u64>, cli_jobs: Option<usiz
         const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
         const M_ARENA_MAX: std::ffi::c_int = -8;
 
-        // Bound glibc arena fragmentation inside tight container limits unless the
-        // operator explicitly configured MALLOC_* environment variables.
         unsafe {
             if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
                 mallopt(M_MMAP_THRESHOLD, 131_072);
@@ -779,25 +625,18 @@ fn configure_runtime_limits(effective_mem_mb: Option<u64>, cli_jobs: Option<usiz
     }
 }
 
-fn evict_and_trim_heap() {
-    OxDocxEngine::evict_cache(0);
+fn trim_heap_after_wave() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        // Return free arena pages to the OS between documents / render waves.
         unsafe extern "C" {
             fn malloc_trim(pad: usize) -> std::ffi::c_int;
         }
-
-        // SAFETY: malloc_trim is thread-safe and takes no pointers.
         unsafe {
             malloc_trim(0);
         }
     }
 }
 
-/// Разбивает пакет задач на параллельные волны с ограниченным бюджетом памяти (`policy`),
-/// чтобы внутри волны потоки работали без блокировок `comemo::evict`, а на границе волн кэш
-/// полностью очищался и возвращал страницы памяти ОС.
 fn plan_memory_bounded_waves_with_policy(
     items: &[(usize, u64)],
     policy: BatchWavePolicy,
@@ -848,172 +687,6 @@ fn plan_memory_bounded_waves(
     )
 }
 
-fn run_single(
-    input: PathBuf,
-    output: Option<PathBuf>,
-    keep_typ: Option<PathBuf>,
-    emit_typ: Option<PathBuf>,
-    emit_typ_clean: Option<PathBuf>,
-    opts: &CliOptions,
-) -> JobResult {
-    let t_all = Instant::now();
-    let mut emitted_media = 0usize;
-    let mut warnings = Vec::new();
-    let c_opts = opts.compile_options();
-
-    // Configure font directories before compilation (even if PDF rendering is not requested).
-    if output.is_none() {
-        oxdocx::configure_fonts(opts.pure_rust, opts.font_dirs.clone());
-    }
-
-    // 1. Выгрузка чистого редактируемого Typst (--emit-typ-clean), если запрошена.
-    if let Some(ref clean_path) = emit_typ_clean {
-        match compile_docx_to_clean_typst_with_options(&input, &c_opts) {
-            Ok(clean_compiled) => match write_typst_bundle(clean_path, &clean_compiled) {
-                Ok(n) => {
-                    emitted_media += n;
-                    warnings.extend(clean_compiled.warnings);
-                }
-                Err(e) => {
-                    return JobResult {
-                        ok: false,
-                        input,
-                        output,
-                        pages: 0,
-                        elapsed_s: t_all.elapsed().as_secs_f64(),
-                        parse_s: t_all.elapsed().as_secs_f64(),
-                        typst_s: 0.0,
-                        emitted_media,
-                        warnings,
-                        error: Some(e),
-                    };
-                }
-            },
-            Err(e) => {
-                return JobResult {
-                    ok: false,
-                    input,
-                    output,
-                    pages: 0,
-                    elapsed_s: t_all.elapsed().as_secs_f64(),
-                    parse_s: t_all.elapsed().as_secs_f64(),
-                    typst_s: 0.0,
-                    emitted_media,
-                    warnings,
-                    error: Some(e),
-                };
-            }
-        }
-    }
-
-    // 2. Если не нужно ни PDF, ни точный --emit-typ / --keep-typ, завершаем сразу.
-    let need_exact = output.is_some() || emit_typ.is_some() || keep_typ.is_some();
-    if !need_exact {
-        let el = t_all.elapsed().as_secs_f64();
-        return JobResult {
-            ok: true,
-            input,
-            output,
-            pages: 0,
-            elapsed_s: el,
-            parse_s: el,
-            typst_s: 0.0,
-            emitted_media,
-            warnings,
-            error: None,
-        };
-    }
-
-    // 3. Initialize FontStore (when rendering PDF).
-    let engine = output.as_ref().map(|_| {
-        OxDocxEngine::new(EnvOptions {
-            font_dirs: opts.font_dirs.clone(),
-            pure_rust: opts.pure_rust,
-            gdi_mode: opts.gdi_mode.clone(),
-        })
-    });
-
-    let t0 = Instant::now();
-    let compiled = match compile_docx_to_typst_with_options(&input, &c_opts) {
-        Ok(c) => c,
-        Err(e) => {
-            return JobResult {
-                ok: false,
-                input,
-                output,
-                pages: 0,
-                elapsed_s: t_all.elapsed().as_secs_f64(),
-                parse_s: t0.elapsed().as_secs_f64(),
-                typst_s: 0.0,
-                emitted_media,
-                warnings,
-                error: Some(e),
-            };
-        }
-    };
-    let parse_s = t0.elapsed().as_secs_f64();
-
-    if let Some(ref kt) = keep_typ {
-        if let Some(parent) = kt.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-        }
-        let _ = std::fs::write(kt, &compiled.typst_source);
-    }
-
-    if let Some(ref et) = emit_typ {
-        match write_typst_bundle(et, &compiled) {
-            Ok(n) => emitted_media += n,
-            Err(e) => {
-                return JobResult {
-                    ok: false,
-                    input,
-                    output,
-                    pages: 0,
-                    elapsed_s: t_all.elapsed().as_secs_f64(),
-                    parse_s,
-                    typst_s: 0.0,
-                    emitted_media,
-                    warnings,
-                    error: Some(e),
-                };
-            }
-        }
-    }
-
-    let (Some(out_pdf_path), Some(eng)) = (output, engine) else {
-        warnings.extend(compiled.warnings);
-        return JobResult {
-            ok: true,
-            input,
-            output: None,
-            pages: 0,
-            elapsed_s: t_all.elapsed().as_secs_f64(),
-            parse_s,
-            typst_s: 0.0,
-            emitted_media,
-            warnings,
-            error: None,
-        };
-    };
-
-    let mut res = render_parsed(
-        &eng,
-        ParsedJob {
-            input,
-            output: out_pdf_path,
-            parse_s,
-            compiled: Ok(compiled),
-        },
-        &c_opts,
-    );
-    res.emitted_media = emitted_media;
-    warnings.extend(res.warnings);
-    res.warnings = warnings;
-    res
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let action = match parse_cli_args(&args) {
@@ -1036,8 +709,10 @@ fn main() {
             parallel,
             opts,
         } => {
-            let effective_mem_mb =
-                resolve_effective_memory_limit_mb(opts.max_memory_mb, detect_cgroup_memory_limit_bytes());
+            let effective_mem_mb = resolve_effective_memory_limit_mb(
+                opts.max_memory_mb,
+                detect_cgroup_memory_limit_bytes(),
+            );
             configure_runtime_limits(effective_mem_mb, opts.jobs);
 
             let t_all = Instant::now();
@@ -1048,59 +723,50 @@ fn main() {
                 pure_rust: opts.pure_rust,
                 gdi_mode: opts.gdi_mode,
             };
-            let (engine, sized_opt) = if parallel {
-                let (eng, sized) = rayon::join(
-                    || OxDocxEngine::new(env_opts),
-                    || {
-                        pairs
-                            .par_iter()
-                            .enumerate()
-                            .map(|(idx, (inp, _))| (idx, estimate_docx_memory_weight(inp)))
-                            .collect::<Vec<(usize, u64)>>()
-                    },
-                );
-                (eng, Some(sized))
-            } else {
-                (OxDocxEngine::new(env_opts), None)
-            };
+            let engine = OxDocxEngine::new(env_opts);
             let init_s = t_init.elapsed().as_secs_f64();
 
             let results: Vec<JobResult> = if parallel {
-                // Memory weight accounts for both document XML and raster media; tight container
-                // limits (<= 768 MiB) automatically isolate heavy docs and bound wave concurrency.
                 const GNU_LINUX: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
                 let policy = compute_batch_wave_policy(effective_mem_mb, opts.jobs, GNU_LINUX);
-                let sized = sized_opt.unwrap_or_default();
-                let waves = plan_memory_bounded_waves_with_policy(&sized, policy);
-
-                let mut indexed_results: Vec<(usize, JobResult)> = Vec::with_capacity(pairs.len());
-                for (wi, wave) in waves.iter().enumerate() {
-                    // Run parse + render together per document in LPT order inside each
-                    // wave so heavy documents do not stall worker threads on a parse barrier.
-                    let wave_res: Vec<(usize, JobResult)> = wave
+                if effective_mem_mb.is_some_and(|mb| mb <= LOW_MEMORY_LIMIT_MB) {
+                    let sized: Vec<(usize, u64)> = pairs
                         .par_iter()
-                        .map(|&idx| {
-                            let (ref inp, ref out_p) = pairs[idx];
-                            let job = parse_one(inp, out_p, None, &c_opts);
-                            (idx, render_parsed(&engine, job, &c_opts))
-                        })
+                        .enumerate()
+                        .map(|(idx, (inp, _))| (idx, estimate_docx_memory_weight(inp)))
                         .collect();
-                    indexed_results.extend(wave_res);
-                    if wi + 1 < waves.len() {
-                        evict_and_trim_heap();
+                    let waves = plan_memory_bounded_waves_with_policy(&sized, policy);
+                    let mut indexed: Vec<(usize, JobResult)> = Vec::with_capacity(pairs.len());
+                    for (wi, wave) in waves.iter().enumerate() {
+                        let wave_res: Vec<(usize, JobResult)> = wave
+                            .par_iter()
+                            .map(|&idx| {
+                                let (ref inp, ref out_p) = pairs[idx];
+                                (idx, run_one(&engine, inp, out_p, &c_opts))
+                            })
+                            .collect();
+                        indexed.extend(wave_res);
+                        if wi + 1 < waves.len() {
+                            trim_heap_after_wave();
+                        }
                     }
+                    indexed.sort_by_key(|(idx, _)| *idx);
+                    indexed.into_iter().map(|(_, r)| r).collect()
+                } else {
+                    pairs
+                        .par_iter()
+                        .map(|(inp, out_p)| run_one(&engine, inp, out_p, &c_opts))
+                        .collect()
                 }
-                indexed_results.sort_by_key(|(idx, _)| *idx);
-                indexed_results.into_iter().map(|(_, r)| r).collect()
             } else {
                 let n = pairs.len();
                 pairs
                     .iter()
                     .enumerate()
-                    .map(|(idx, (i, o))| {
-                        let r = run_one_batch(&engine, i, o, &c_opts);
+                    .map(|(idx, (inp, out_p))| {
+                        let r = run_one(&engine, inp, out_p, &c_opts);
                         if idx + 1 < n {
-                            evict_and_trim_heap();
+                            trim_heap_after_wave();
                         }
                         r
                     })
@@ -1145,8 +811,8 @@ fn main() {
                         .unwrap_or_default();
                     if r.ok {
                         println!(
-                            "OK   {:.3}s (parse {:.3}s + typst {:.3}s, {}p) | {}",
-                            r.elapsed_s, r.parse_s, r.typst_s, r.pages, out_disp
+                            "OK   {:.3}s (parse {:.3}s + layout {:.3}s, {}p) | {}",
+                            r.elapsed_s, r.parse_s, r.layout_s, r.pages, out_disp
                         );
                     } else {
                         eprintln!(
@@ -1178,38 +844,31 @@ fn main() {
         CliAction::Single {
             input,
             output,
-            keep_typ,
-            emit_typ,
-            emit_typ_clean,
             opts,
         } => {
-            let effective_mem_mb =
-                resolve_effective_memory_limit_mb(opts.max_memory_mb, detect_cgroup_memory_limit_bytes());
+            let effective_mem_mb = resolve_effective_memory_limit_mb(
+                opts.max_memory_mb,
+                detect_cgroup_memory_limit_bytes(),
+            );
             configure_runtime_limits(effective_mem_mb, opts.jobs);
-            let res = run_single(input, output, keep_typ, emit_typ.clone(), emit_typ_clean.clone(), &opts);
+            let c_opts = opts.compile_options();
+            let engine = OxDocxEngine::new(EnvOptions {
+                font_dirs: opts.font_dirs.clone(),
+                pure_rust: opts.pure_rust,
+                gdi_mode: opts.gdi_mode.clone(),
+            });
+            let res = run_one(&engine, &input, &output, &c_opts);
             if opts.metrics_json {
                 println!("{}", job_to_json(&res, opts.pure_rust, opts.pdf_a));
             } else if res.ok {
-                if let Some(ref out_p) = res.output {
-                    println!(
-                        "OK {:.3}s (parse {:.3}s + typst {:.3}s, {}p, media={}) -> {}",
-                        res.elapsed_s,
-                        res.parse_s,
-                        res.typst_s,
-                        res.pages,
-                        res.emitted_media,
-                        out_p.display()
-                    );
-                } else {
-                    let emitted = emit_typ
-                        .or(emit_typ_clean)
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default();
-                    println!(
-                        "OK {:.3}s (emit Typst, media={}) -> {}",
-                        res.elapsed_s, res.emitted_media, emitted
-                    );
-                }
+                println!(
+                    "OK {:.3}s (parse {:.3}s + layout {:.3}s, {}p) -> {}",
+                    res.elapsed_s,
+                    res.parse_s,
+                    res.layout_s,
+                    res.pages,
+                    output.display()
+                );
             } else {
                 eprintln!(
                     "FAIL {:.3}s -> {}",
@@ -1250,7 +909,14 @@ mod cli_tests {
 
     #[test]
     fn cli_parses_review_modes() {
-        let args = sv(&["--batch", "--parallel", "--revisions=reject", "--comments", "endnotes", "a.docx=a.pdf"]);
+        let args = sv(&[
+            "--batch",
+            "--parallel",
+            "--revisions=reject",
+            "--comments",
+            "endnotes",
+            "a.docx=a.pdf",
+        ]);
         let CliAction::Batch { opts, .. } = parse_cli_args(&args).unwrap() else {
             panic!("batch expected");
         };
@@ -1263,7 +929,10 @@ mod cli_tests {
             panic!("single conversion expected");
         };
         assert_eq!(opts.compile_options().comments, CommentsMode::Margin);
-        assert_eq!("markup-format".parse::<RevisionsMode>().unwrap(), RevisionsMode::MarkupWithFormatting);
+        assert_eq!(
+            "markup-format".parse::<RevisionsMode>().unwrap(),
+            RevisionsMode::MarkupWithFormatting
+        );
         assert!(parse_cli_args(&sv(&["--comments=invalid", "a.docx", "a.pdf"])).is_err());
         assert!(parse_cli_args(&sv(&["--revisions"])).is_err());
     }
@@ -1281,6 +950,7 @@ mod cli_tests {
     fn cli_parses_single_with_all_public_flags() {
         let act = parse_cli_args(&sv(&[
             "--pure-rust",
+            "--direct-layout",
             "--pdf-a",
             "--font-dir",
             "/usr/share/fonts/liberation",
@@ -1288,23 +958,15 @@ mod cli_tests {
             "--gdi-metrics",
             "quant",
             "--metrics-json",
-            "--emit-typ",
-            "bundle/out.typ",
-            "--emit-typ-clean=bundle/clean.typ",
             "in.docx",
             "out.pdf",
-            "--keep-typ",
-            "out.typ",
         ]))
         .unwrap();
         assert_eq!(
             act,
             CliAction::Single {
                 input: PathBuf::from("in.docx"),
-                output: Some(PathBuf::from("out.pdf")),
-                keep_typ: Some(PathBuf::from("out.typ")),
-                emit_typ: Some(PathBuf::from("bundle/out.typ")),
-                emit_typ_clean: Some(PathBuf::from("bundle/clean.typ")),
+                output: PathBuf::from("out.pdf"),
                 opts: CliOptions {
                     font_dirs: vec![
                         PathBuf::from("/usr/share/fonts/liberation"),
@@ -1316,35 +978,6 @@ mod cli_tests {
                     pdf_a: true,
                     ..CliOptions::default()
                 },
-            }
-        );
-    }
-
-    #[test]
-    fn cli_allows_emit_typ_without_pdf_output() {
-        let act = parse_cli_args(&sv(&["--emit-typ", "out.typ", "in.docx"])).unwrap();
-        assert_eq!(
-            act,
-            CliAction::Single {
-                input: PathBuf::from("in.docx"),
-                output: None,
-                keep_typ: None,
-                emit_typ: Some(PathBuf::from("out.typ")),
-                emit_typ_clean: None,
-                opts: CliOptions::default(),
-            }
-        );
-
-        let act2 = parse_cli_args(&sv(&["--emit-typ-clean=clean.typ", "in.docx"])).unwrap();
-        assert_eq!(
-            act2,
-            CliAction::Single {
-                input: PathBuf::from("in.docx"),
-                output: None,
-                keep_typ: None,
-                emit_typ: None,
-                emit_typ_clean: Some(PathBuf::from("clean.typ")),
-                opts: CliOptions::default(),
             }
         );
     }
@@ -1379,7 +1012,6 @@ mod cli_tests {
         assert!(parse_cli_args(&sv(&["--unknown-flag", "a.docx", "a.pdf"])).is_err());
         assert!(parse_cli_args(&sv(&["--gdi-metrics", "bogus", "a.docx", "a.pdf"])).is_err());
         assert!(parse_cli_args(&sv(&["--parallel", "a.docx", "a.pdf"])).is_err());
-        assert!(parse_cli_args(&sv(&["--batch", "--emit-typ", "x.typ", "a.docx=a.pdf"])).is_err());
         assert!(parse_cli_args(&sv(&["--batch", "no_equals_sign"])).is_err());
         assert!(parse_cli_args(&sv(&["only_one_arg.docx"])).is_err());
     }
@@ -1420,7 +1052,7 @@ mod cli_tests {
     #[test]
     fn estimate_docx_memory_weight_falls_back_cleanly_on_missing_file() {
         assert_eq!(
-            estimate_docx_memory_weight(Path::new("nonexistent_directcore_probe_999.docx")),
+            estimate_docx_memory_weight(Path::new("nonexistent_oxdocx_probe_999.docx")),
             0
         );
     }
@@ -1431,7 +1063,7 @@ mod cli_tests {
         use zip::write::SimpleFileOptions;
 
         let tmp = std::env::temp_dir().join(format!(
-            "directcore_mem_weight_test_{}.docx",
+            "oxdocx_mem_weight_test_{}.docx",
             std::process::id()
         ));
         {
@@ -1446,7 +1078,6 @@ mod cli_tests {
             z.write_all(&vec![b'z'; 40_000]).unwrap();
             z.finish().unwrap();
         }
-        // Expected: 10_000 + 4 * 50_000 = 210_000 (SVG ignored).
         assert_eq!(estimate_docx_memory_weight(&tmp), 210_000);
         let _ = std::fs::remove_file(&tmp);
     }
@@ -1495,11 +1126,11 @@ mod cli_tests {
         assert_eq!(p512.solo_threshold_bytes, Some(256 * 1024));
 
         let items = vec![
-            (0, 20_000_000), // heavy media doc -> solo
-            (1, 500_000),    // >= 256 KB -> solo
-            (2, 120_000),    // small
-            (3, 80_000),     // small
-            (4, 40_000),     // small
+            (0, 20_000_000),
+            (1, 500_000),
+            (2, 120_000),
+            (3, 80_000),
+            (4, 40_000),
         ];
         let waves = plan_memory_bounded_waves_with_policy(&items, p512);
         assert_eq!(waves, vec![vec![0], vec![1], vec![2, 3], vec![4]]);

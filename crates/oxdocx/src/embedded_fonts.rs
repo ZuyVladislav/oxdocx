@@ -1,5 +1,5 @@
 //! Извлечение и деобфускация встроенных шрифтов OOXML (ECMA-376 Part 1 §17.8.1).
-use crate::compiler::{rels_path_for, resolve_zip_target};
+use crate::xml_util::{rels_path_for, resolve_zip_target};
 use crate::xml_util::{attr_ns, attr_w, is_ns, is_w, PKG_REL_NS, R_NS, STRICT_BASE, STRICT_W_NS};
 use roxmltree::{Document, Node};
 use std::collections::HashMap;
@@ -120,6 +120,12 @@ pub(crate) fn font_table_theme_serif_alternates(
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("roman"));
             if !is_roman {
                 return None;
+            }
+            // HTML-exported CSS font stacks (e.g. `"Open Sans", sans-serif`) cannot match
+            // any OS font literally; when declared as `roman` without `<w:altName>` under a
+            // Cambria theme, Word falls back to Cambria instead of generic Arial/TNR.
+            if declared.contains(',') {
+                return Some((declared.to_lowercase(), "Cambria".to_owned()));
             }
             // Require strictly Latin-1 `csb0 == 0x1` and pure Latin `usb0` (bits 0..=1 only)
             // so Arabic/Thai/Devanagari/CJK or broad pan-Unicode faces are excluded.

@@ -1,6 +1,6 @@
 ---
 name: oxdocx
-description: Convert Microsoft Word .docx files to high-fidelity PDF, archival PDF/A-2b, or clean Typst using the headless Rust OxDocx engine (CLI, Docker 512m RO, or MCP). Supports OMML equations, complex tables, RTL/BiDi, CJK, Track Changes, and margin comments with zero Microsoft fonts or Office/LibreOffice dependencies.
+description: Convert Microsoft Word .docx files to high-fidelity PDF or archival PDF/A-2b using the pure Rust OxDocx v2 direct layout engine (CLI, Docker ~68 MB distroless 512m RO, or MCP). Supports native OMML equations, complex tables, RTL/BiDi, CJK, Track Changes, and margin comments with zero Microsoft fonts, zero Typst, and zero Office/LibreOffice dependencies.
 ---
 
 # OxDocx
@@ -33,7 +33,7 @@ Render Track Changes and Word-style margin comment callout cards (All Markup):
 oxdocx --revisions markup --comments margin input.docx review.pdf
 ```
 
-Batch convert a directory in parallel with a single warmed font store and machine-readable metrics:
+Batch convert a directory in parallel with a single warmed font index and machine-readable metrics:
 
 ```bash
 oxdocx --batch --parallel --metrics-json \
@@ -42,13 +42,7 @@ oxdocx --batch --parallel --metrics-json \
   c.docx=c.pdf
 ```
 
-Export clean human-editable Typst source + extracted media assets:
-
-```bash
-oxdocx --emit-typ-clean output.typ input.docx
-```
-
-## Hardened Docker Container (512 MiB, Read-Only, No Network)
+## Hardened Docker Container (~68 MB Distroless, 512 MiB, Read-Only, No Network)
 
 ```bash
 docker run --rm --read-only --network=none --memory=512m \
@@ -63,7 +57,6 @@ When an MCP client is available, connect `mcp/server.py` (zero external Python d
 
 - `oxdocx_convert_pdf` for single-file conversion and review rendering
 - `oxdocx_batch_convert` for multi-file batches
-- `oxdocx_emit_typst` to inspect or edit intermediate Typst markup
 - `oxdocx_version` to confirm binary availability
 
 ## Important Flags
@@ -72,4 +65,4 @@ When an MCP client is available, connect `mcp/server.py` (zero external Python d
 - `--comments <hide|inline|endnotes|margin>` (default: `hide`)
 - `--eval-fields`: refresh supported dynamic fields (`PAGE`, `NUMPAGES`, `DATE`, etc.)
 - `--max-memory-mb <MB>` / `--jobs <N>`: bound peak RSS and concurrency in containers
-- `--metrics-json`: emit single-line JSON with `ok`, `pages`, `elapsed_s`, `parse_s`, `typst_s`, `warnings`, `error`
+- `--metrics-json`: emit single-line JSON with `ok`, `pages`, `elapsed_s`, `parse_s`, `layout_s`, `warnings`, `error`

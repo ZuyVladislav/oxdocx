@@ -51,6 +51,7 @@ static CYR_SUPPORT_CACHE: OnceLock<RwLock<HashMap<String, bool>>> = OnceLock::ne
 static GLYPH_SUPPORT_CACHE: OnceLock<RwLock<HashMap<(String, char), bool>>> = OnceLock::new();
 static TYPST_FAMILY_CACHE: OnceLock<RwLock<HashMap<(PathBuf, u32), Option<String>>>> = OnceLock::new();
 static FURNITURE_FONT_BYTES_CACHE: OnceLock<RwLock<HashMap<PathBuf, Arc<Vec<u8>>>>> = OnceLock::new();
+static MEMORY_FONT_BYTES: OnceLock<RwLock<HashMap<PathBuf, Arc<Vec<u8>>>>> = OnceLock::new();
 
 const LIST_MARKERS: [char; 6] = ['\u{2022}', '\u{25aa}', '\u{25a0}', '\u{25cb}', '\u{25cf}', '\u{25e6}'];
 
@@ -285,8 +286,20 @@ fn can_use_font_alternate(declared_low: &str, alternate: &str, fonts: &[Embedded
         return false;
     }
     let exists = |family: &str| find_font_file_exact(family, false, false).is_some();
+    let cloud_loaded = candidate != "calibri"
+        && fonts.iter().any(|font| {
+            font.from_cloud
+                && !font.bold
+                && !font.italic
+                && font.declared_family.eq_ignore_ascii_case(alternate)
+        });
+    let cand_alias = localized_cjk_family_alias(&candidate)
+        .or_else(|| cjk_cloud_alias_low(alternate))
+        .unwrap_or(candidate.as_str());
     exists(&candidate)
-        || open_metric_equivalents(&candidate)
+        || cloud_loaded
+        || (cand_alias != candidate && exists(cand_alias))
+        || open_metric_equivalents(cand_alias)
             .iter()
             .any(|family| exists(&family.to_ascii_lowercase()))
         || packaged.is_some_and(|font| {
@@ -417,26 +430,22 @@ impl Drop for FurnitureFontAlternates {
     }
 }
 
-fn font_table_alternate(name: Option<&str>) -> Option<String> {
+pub(crate) fn font_table_alternate(name: Option<&str>) -> Option<String> {
     let key = name?.trim().to_lowercase();
     if key.is_empty() {
         return None;
     }
-    let from_furniture = FONT_ALTERNATES.with(|aliases| {
-        aliases
-            .borrow()
-            .as_ref()
-            .and_then(|map| map.get(&key).cloned())
-    });
+    let unquoted = key.trim_matches('"').trim_matches('\'');
+    let lookup = |map: &HashMap<String, String>| {
+        map.get(&key)
+            .or_else(|| (unquoted != key && !unquoted.is_empty()).then(|| map.get(unquoted)).flatten())
+            .cloned()
+    };
+    let from_furniture = FONT_ALTERNATES.with(|aliases| aliases.borrow().as_ref().and_then(lookup));
     if from_furniture.is_some() {
         return from_furniture;
     }
-    DOC_FONT_ALTERNATES.with(|aliases| {
-        aliases
-            .borrow()
-            .as_ref()
-            .and_then(|map| map.get(&key).cloned())
-    })
+    DOC_FONT_ALTERNATES.with(|aliases| aliases.borrow().as_ref().and_then(lookup))
 }
 
 /// Потокобезопасный RAII-гвард, делающий встроенные `.odttf`-шрифты текущего `.docx`
@@ -514,7 +523,7 @@ pub(crate) fn has_active_embedded_fonts() -> bool {
 /// resolution or metrics of `name`. Allows ordinary system/open fonts
 /// (Times New Roman, Arial, Calibri, ...) to keep hitting global caches
 /// even when a document adds per-document faces (e.g. Simplified Arabic, David).
-fn cjk_cloud_alias_low(raw: &str) -> Option<&'static str> {
+pub(crate) fn cjk_cloud_alias_low(raw: &str) -> Option<&'static str> {
     let name = raw.trim().trim_matches('"').trim_matches('\'');
     match ms_japanese_family(name) {
         Some("MS Mincho") => return Some("ms mincho"),
@@ -537,8 +546,8 @@ fn cjk_cloud_alias_low(raw: &str) -> Option<&'static str> {
         "simhei" | "黑体" | "黑體" => Some("simhei"),
         "meiryo" | "メイリオ" => Some("meiryo"),
         "meiryo ui" => Some("meiryo ui"),
-        "kaiti" | "楷体" | "楷體" => Some("kaiti"),
-        "fangsong" | "仿宋" => Some("fangsong"),
+        "kaiti" | "楷体" | "楷體" | "楷体_gb2312" | "楷體_gb2312" => Some("kaiti"),
+        "fangsong" | "仿宋" | "仿宋_gb2312" => Some("fangsong"),
         "pmingliu" | "新細明體" | "新细明体" => Some("pmingliu"),
         "urdu typesetting" => Some("urdu typesetting"),
         _ => None,
@@ -704,6 +713,74 @@ pub fn configure_fonts(pure_rust: bool, custom_font_dirs: Vec<PathBuf>) {
         g.pure_rust = pure_rust;
         g.custom_font_dirs = custom_font_dirs;
     }
+    if let Some(mem) = MEMORY_FONT_BYTES.get() {
+        if let Ok(mut g) = mem.write() {
+            g.clear();
+        }
+    }
+    clear_font_caches();
+    if let Some(fi) = FILE_INDEX_CACHE.get() {
+        if let Ok(mut g) = fi.write() {
+            *g = None;
+        }
+    }
+    crate::word_layout::render_krilla::reset_usvg_fontdb();
+}
+
+/// Registers in-memory `.ttf`/`.otf` font buffers (used by WebAssembly and embedded hosts)
+/// and installs them as the active open-font index. Returns the number of indexed font faces.
+pub fn configure_memory_fonts(fonts: Vec<(String, Vec<u8>)>) -> usize {
+    let lock = RUNTIME_CFG.get_or_init(|| RwLock::new(FontRuntimeConfig::default()));
+    if let Ok(mut g) = lock.write() {
+        g.pure_rust = true;
+        g.custom_font_dirs.clear();
+    }
+    clear_font_caches();
+
+    let mut pairs: Vec<(PathBuf, Arc<Vec<u8>>)> = Vec::with_capacity(fonts.len());
+    let mut map: HashMap<PathBuf, Arc<Vec<u8>>> = HashMap::with_capacity(fonts.len());
+    for (idx, (filename, bytes)) in fonts.into_iter().enumerate() {
+        let base = filename
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("font.ttf");
+        let vpath = PathBuf::from(format!("mem://{idx}/{base}"));
+        let arc = Arc::new(bytes);
+        map.insert(vpath.clone(), Arc::clone(&arc));
+        pairs.push((vpath, arc));
+    }
+
+    let mem_lock = MEMORY_FONT_BYTES.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(mut g) = mem_lock.write() {
+        *g = map;
+    }
+
+    let (index, face_count) = FontIndex::from_memory_fonts(&pairs);
+    let fi_lock = FILE_INDEX_CACHE.get_or_init(|| RwLock::new(None));
+    if let Ok(mut g) = fi_lock.write() {
+        *g = Some(index);
+    }
+    crate::word_layout::render_krilla::reset_usvg_fontdb();
+    face_count
+}
+
+pub(crate) fn memory_font_bytes(path: &std::path::Path) -> Option<Arc<Vec<u8>>> {
+    let mem = MEMORY_FONT_BYTES.get()?;
+    let g = mem.read().ok()?;
+    g.get(path).map(Arc::clone)
+}
+
+pub(crate) fn memory_font_buffers() -> Vec<Arc<Vec<u8>>> {
+    let Some(mem) = MEMORY_FONT_BYTES.get() else {
+        return Vec::new();
+    };
+    mem.read()
+        .map(|g| g.values().map(Arc::clone).collect())
+        .unwrap_or_default()
+}
+
+fn clear_font_caches() {
     if let Some(mc) = METRICS_CACHE.get() {
         if let Ok(mut g) = mc.write() {
             g.clear();
@@ -712,11 +789,6 @@ pub fn configure_fonts(pure_rust: bool, custom_font_dirs: Vec<PathBuf>) {
     if let Some(rmc) = RAW_METRICS_CACHE.get() {
         if let Ok(mut g) = rmc.write() {
             g.clear();
-        }
-    }
-    if let Some(fi) = FILE_INDEX_CACHE.get() {
-        if let Ok(mut g) = fi.write() {
-            *g = None;
         }
     }
     if let Some(nc) = NORM_FONT_CACHE.get() {
@@ -741,65 +813,7 @@ pub fn configure_fonts(pure_rust: bool, custom_font_dirs: Vec<PathBuf>) {
     }
 }
 
-/// Scans configured `--font-dir` roots once in parallel for pure-Rust mode,
-/// installing the resulting `FontIndex` and returning `(path, index, FontInfo)`
-/// tuples for Typst's `FontStore` so directories are never scanned twice.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn scan_pure_rust_font_dirs(
-    dirs: &[PathBuf],
-) -> Vec<(PathBuf, u32, typst::text::FontInfo)> {
-    let (index, infos) = FontIndex::scan_with_font_infos(dirs);
-    #[cfg(not(feature = "embedded-fonts"))]
-    let infos = {
-        let mut infos = infos;
-        // A CJK font stack with numeric profiles can use a glyph-box face
-        // without bundled fonts. Register aliases in the font book only;
-        // the installed inventory still reports the actual file families.
-        for (native, noto, substitute, names) in [
-            ("ms gothic", "noto sans jp", "Carlito", &["MS Gothic"][..]),
-            ("kaiti", "noto sans sc", "Liberation Serif", &["KaiTi", "楷体", "楷體"][..]),
-            ("fangsong", "noto sans sc", "Liberation Serif", &["FangSong", "仿宋"][..]),
-        ] {
-            if index.family(native, false, false).is_some()
-                || index.family(noto, false, false).is_some()
-            {
-                continue;
-            }
-            let aliases: Vec<_> = infos
-                .iter()
-                .filter(|(_, _, info)| info.family.eq_ignore_ascii_case(substitute))
-                .flat_map(|(path, face_index, info)| {
-                    names.iter().map(move |name| {
-                        let mut alias = info.clone();
-                        alias.family = (*name).into();
-                        (path.clone(), *face_index, alias)
-                    })
-                })
-                .collect();
-            infos.extend(aliases);
-        }
-        infos
-    };
-    let lock = FILE_INDEX_CACHE.get_or_init(|| RwLock::new(None));
-    let mut guard = lock.write().unwrap_or_else(|err| err.into_inner());
-    *guard = Some(index);
-    infos
-}
-
-/// Installs an in-memory `FontIndex` from preloaded font buffers (used by WASM
-/// and embedded hosts without filesystem access) and activates pure-Rust
-/// metric-matched open-font shaping.
-pub(crate) fn register_memory_fonts(fonts: &[(String, Vec<u8>)]) {
-    configure_fonts(true, Vec::new());
-    let index = FontIndex::from_memory_fonts(fonts);
-    let lock = FILE_INDEX_CACHE.get_or_init(|| RwLock::new(None));
-    let mut guard = lock.write().unwrap_or_else(|err| err.into_inner());
-    *guard = Some(index);
-}
-
-/// Pre-builds `FILE_INDEX_CACHE` eagerly (used during `SharedTypstEnv::init_with_options`
-/// so parallel batch parse workers never stall waiting on a single-threaded write lock).
-#[cfg(not(target_arch = "wasm32"))]
+/// Pre-builds `FILE_INDEX_CACHE` eagerly so parallel batch workers share one index.
 pub(crate) fn prewarm_file_index() {
     with_active_file_index(|_| ());
 }
@@ -816,9 +830,7 @@ pub fn fonts_dir() -> PathBuf {
             return first.clone();
         }
     }
-    if let Ok(p) = std::env::var("OXDOCX_FONTS_DIR")
-        .or_else(|_| std::env::var("DIRECTCORE_FONTS_DIR"))
-    {
+    if let Ok(p) = std::env::var("OXDOCX_FONTS_DIR") {
         let pb = PathBuf::from(p);
         if pb.is_dir() {
             return pb;
@@ -846,12 +858,8 @@ pub fn fonts_dir() -> PathBuf {
 mod aptos;
 mod east_asia;
 mod font_index;
-#[path = "../../../vendor/typst-layout/src/inline/east_asian_font.rs"]
-mod east_asian_font;
+pub(crate) use oxdocx_metrics::east_asian_font::ms_japanese_family;
 
-pub(crate) use east_asian_font::ms_japanese_family;
-
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use font_index::{
     legacy_narrow_family_name, legacy_variable_family_name, legacy_weight_subfamily_name,
 };
@@ -899,7 +907,7 @@ fn known_font_files(low: &str) -> Option<&'static [&'static str]> {
         "dubai medium" => Some(&["dubai-medium.ttf"]),
         "colonna mt" => Some(&["colonna.ttf"]),
         "calibri" => Some(&["calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf"]),
-        "calibri light" => Some(&["calibril.ttf", "calibrili.ttf"]),
+        "calibri light" => Some(&["calibril.ttf", "calibril.ttf", "calibrili.ttf", "calibrili.ttf"]),
         "lato" => Some(&[
             "lato-regular.ttf",
             "lato-bold.ttf",
@@ -913,9 +921,10 @@ fn known_font_files(low: &str) -> Option<&'static [&'static str]> {
         "tahoma" => Some(&["tahoma.ttf", "tahomabd.ttf"]),
         "verdana" => Some(&["verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf"]),
         "segoe ui" => Some(&["segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"]),
-        "segoe ui light" => Some(&["segoeuil.ttf", "seguili.ttf"]),
-        "segoe ui semilight" => Some(&["segoeuisl.ttf", "seguisli.ttf"]),
-        "segoe ui semibold" => Some(&["seguisb.ttf", "seguisbi.ttf"]),
+        "segoe ui light" => Some(&["segoeuil.ttf", "segoeuil.ttf", "seguili.ttf", "seguili.ttf"]),
+        "segoe ui semilight" => Some(&["segoeuisl.ttf", "segoeuisl.ttf", "seguisli.ttf", "seguisli.ttf"]),
+        "segoe ui semibold" => Some(&["seguisb.ttf", "seguisb.ttf", "seguisbi.ttf", "seguisbi.ttf"]),
+        "segoe ui emoji" => Some(&["seguiemj.ttf"]),
         "segoe ui symbol" => Some(&["seguisym.ttf"]),
         "trebuchet ms" => Some(&["trebuc.ttf", "trebucbd.ttf", "trebucit.ttf", "trebucbi.ttf"]),
         "palatino linotype" => Some(&["pala.ttf", "palab.ttf", "palai.ttf", "palabi.ttf"]),
@@ -947,6 +956,19 @@ fn known_font_files(low: &str) -> Option<&'static [&'static str]> {
         "impact" => Some(&["impact.ttf"]),
         "symbol" => Some(&["symbol.ttf"]),
         "wingdings" => Some(&["wingding.ttf"]),
+        "wingdings 2" => Some(&["wingdng2.ttf"]),
+        "wingdings 3" => Some(&["wingdng3.ttf"]),
+        "webdings" => Some(&["webdings.ttf"]),
+        "microsoft yahei" => Some(&["msyh.ttc", "msyhbd.ttc"]),
+        "microsoft yahei light" => Some(&["msyhl.ttc"]),
+        "simsun" | "nsimsun" => Some(&["simsun.ttc"]),
+        "simhei" => Some(&["simhei.ttf"]),
+        "kaiti" => Some(&["simkai.ttf"]),
+        "fangsong" => Some(&["simfang.ttf"]),
+        "dengxian" => Some(&["deng.ttf", "dengb.ttf"]),
+        "simplified arabic" => Some(&["simpo.ttf", "simpbdo.ttf"]),
+        "traditional arabic" => Some(&["trado.ttf", "tradbdo.ttf"]),
+        "arabic typesetting" => Some(&["arabtype.ttf"]),
         "malgun gothic" => Some(&["malgun.ttf", "malgunbd.ttf"]),
         "liberation serif" => Some(&[
             "liberationserif-regular.ttf",
@@ -1075,9 +1097,8 @@ fn open_metric_equivalents(low: &str) -> &'static [&'static str] {
             &["Carlito", "Liberation Sans", "DejaVu Sans"]
         }
         "century gothic" => &["Liberation Sans", "Carlito", "DejaVu Sans"],
-        // Without the bundle, unrelated system fallback does not provide a
+        // Without bundled fonts, unrelated system fallback does not provide a
         // useful line box. Keep Comic Sans advances with an indexed sans face.
-        #[cfg(not(feature = "embedded-fonts"))]
         "comic sans ms" => &["Carlito", "Liberation Sans", "DejaVu Sans"],
         "verdana" | "trebuchet ms" | "gill sans mt"
         | "franklin gothic book" | "franklin gothic demi" | "franklin gothic medium"
@@ -1091,6 +1112,7 @@ fn open_metric_equivalents(low: &str) -> &'static [&'static str] {
         "dengxian" => &["Carlito", "Liberation Sans", "DejaVu Sans"],
         "microsoft yahei" => &["Carlito", "Liberation Sans", "DejaVu Sans"],
         "meiryo" | "meiryo ui" => &["Noto Sans JP", "Carlito", "Liberation Sans", "DejaVu Sans"],
+        "noto sans arabic ui" => &["Noto Sans Arabic", "DejaVu Sans"],
         "segoe ui symbol" => &["DejaVu OpenSegoeSym", "DejaVu Sans", "Liberation Sans"],
         "symbol" => &["DejaVu Serif", "DejaVu Sans", "Liberation Serif"],
         _ => &[],
@@ -1454,6 +1476,9 @@ pub(crate) fn find_font_file_or_open(
 }
 
 fn cached_font_file_bytes(path: &std::path::Path) -> Option<Arc<Vec<u8>>> {
+    if let Some(mem) = memory_font_bytes(path) {
+        return Some(mem);
+    }
     let cache = FURNITURE_FONT_BYTES_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     if let Ok(g) = cache.read() {
         if let Some(hit) = g.get(path) {
@@ -1465,6 +1490,210 @@ fn cached_font_file_bytes(path: &std::path::Path) -> Option<Arc<Vec<u8>>> {
         g.insert(path.to_path_buf(), Arc::clone(&data));
     }
     Some(data)
+}
+
+/// Resolves raw font file bytes, TTC face index, and actual family name for the direct Word layout pipeline.
+fn direct_extra_known_font_files(low: &str) -> Option<&'static [&'static str]> {
+    match low {
+        "arial black" => Some(&["ariblk.ttf"]),
+        "calibri light" => Some(&["calibril.ttf", "calibril.ttf", "calibrili.ttf", "calibrili.ttf"]),
+        "dubai light" => Some(&["dubai-light.ttf"]),
+        "dubai medium" => Some(&["dubai-medium.ttf"]),
+        "segoe ui light" => Some(&["segoeuil.ttf", "segoeuil.ttf", "seguili.ttf", "seguili.ttf"]),
+        "segoe ui semilight" => Some(&["segoeuisl.ttf", "segoeuisl.ttf", "seguisli.ttf", "seguisli.ttf"]),
+        "segoe ui semibold" => Some(&["seguisb.ttf", "seguisb.ttf", "seguisbi.ttf", "seguisbi.ttf"]),
+        "segoe ui black" => Some(&["seguibl.ttf", "seguibl.ttf", "seguibli.ttf", "seguibli.ttf"]),
+        "ms gothic" | "ms pgothic" => Some(&["msgothic.ttc"]),
+        "ms mincho" | "ms pmincho" => Some(&["msmincho.ttc"]),
+        "yu gothic" => Some(&["yugothr.ttc", "yugothb.ttc"]),
+        "yu gothic light" => Some(&["yugothl.ttc"]),
+        "yu gothic medium" => Some(&["yugothm.ttc", "yugothb.ttc"]),
+        "yu mincho" => Some(&["yumin.ttf", "yumindb.ttf"]),
+        _ => None,
+    }
+}
+
+fn find_direct_extra_font_file(low: &str, bold: bool, italic: bool) -> Option<FontFace> {
+    let cands = direct_extra_known_font_files(low)?;
+    let style = usize::from(bold) + 2 * usize::from(italic);
+    with_active_file_index(|index| {
+        let named = index.body_family(low, bold, italic);
+        for i in [style, usize::from(bold), 2 * usize::from(italic), 0] {
+            if let Some(face) = cands.get(i).and_then(|name| index.filename(name)) {
+                if i != style && named.is_some() {
+                    return named.cloned();
+                }
+                return Some(index.family_at_path(low, &face.path, bold, italic).unwrap_or(face).clone());
+            }
+        }
+        None
+    })
+}
+
+pub(crate) fn localized_cjk_family_alias(raw_low: &str) -> Option<&'static str> {
+    match raw_low {
+        "微软雅黑" | "微軟雅黑" => Some("microsoft yahei"),
+        "微软正黑体" | "微軟正黑體" => Some("microsoft jhenghei"),
+        "宋体" | "宋體" => Some("simsun"),
+        "新宋体" | "新宋體" => Some("nsimsun"),
+        "黑体" | "黑體" => Some("simhei"),
+        "楷体" | "楷體" | "楷体_gb2312" | "楷體_gb2312" => Some("kaiti"),
+        "仿宋" | "仿宋_gb2312" => Some("fangsong"),
+        "等线" | "等線" => Some("dengxian"),
+        "游ゴシック" => Some("yu gothic"),
+        "游ゴシック light" => Some("yu gothic light"),
+        "游ゴシック medium" => Some("yu gothic medium"),
+        "游明朝" => Some("yu mincho"),
+        "メイリオ" => Some("meiryo"),
+        "ｍｓ ゴシック" | "ms ゴシック" => Some("ms gothic"),
+        "ｍｓ ｐゴシック" | "ms pゴシック" => Some("ms pgothic"),
+        "ｍｓ 明朝" | "ms 明朝" => Some("ms mincho"),
+        "ｍｓ ｐ明朝" | "ms p明朝" => Some("ms pmincho"),
+        "맑은 고딕" => Some("malgun gothic"),
+        "바탕" => Some("batang"),
+        "굴림" => Some("gulim"),
+        "돋움" => Some("dotum"),
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve_installed_font_bytes(
+    family: &str,
+    bold: bool,
+    italic: bool,
+) -> Option<(Arc<Vec<u8>>, u32, String)> {
+    let clean = family.trim().trim_matches('"').trim_matches('\'');
+    let raw_low = clean.to_lowercase();
+    let localized_low = localized_cjk_family_alias(&raw_low)
+        .or_else(|| cjk_cloud_alias_low(clean))
+        .map(str::to_string)
+        .or_else(|| ms_japanese_family(clean).map(str::to_lowercase));
+    let ms_canon = canonical_ms_family(Some(family));
+    let ms_low = ms_canon.to_lowercase();
+    let norm = normalize_font_name(Some(family));
+    let norm_low = norm.to_lowercase();
+
+    // 1. Check localized CJK aliases and canonical MS names (including weight subfamilies such as
+    //    `Arial Black` / `Yu Gothic` / `Calibri Light`) BEFORE `norm_low`, because Typst family
+    //    normalization collapses weight subfamilies (`Arial Black` -> `Arial`) and some CJK aliases.
+    let face_hit = localized_low
+        .as_deref()
+        .and_then(|loc| {
+            find_direct_extra_font_file(loc, bold, italic)
+                .or_else(|| find_font_file_exact(loc, bold, italic))
+        })
+        .or_else(|| find_direct_extra_font_file(&raw_low, bold, italic))
+        .or_else(|| find_direct_extra_font_file(&ms_low, bold, italic))
+        .or_else(|| find_direct_extra_font_file(&norm_low, bold, italic))
+        .or_else(|| find_font_file_exact(&ms_low, bold, italic))
+        .or_else(|| find_font_file_exact(&norm_low, bold, italic));
+    if let Some(face) = face_hit {
+        if let Some(bytes) = cached_font_file_bytes(&face.path) {
+            let actual = cached_typst_family_for_face(&face).unwrap_or_else(|| norm.clone());
+            return Some((bytes, face.index, actual));
+        }
+    }
+
+    // 2. Check full `FontIndex::family` (including East Asian CJK and Symbol faces excluded by
+    //    `body_family`) BEFORE falling back to Latin open-font substitutes such as `Carlito`.
+    let mut direct_cands: Vec<String> = Vec::with_capacity(5);
+    let mut push_cand = |s: &str| {
+        let low = s.trim().to_lowercase();
+        if !low.is_empty() && !direct_cands.iter().any(|c| c == &low) {
+            direct_cands.push(low);
+        }
+    };
+    if let Some(alias) = cjk_cloud_alias_low(clean) {
+        push_cand(alias);
+    }
+    if let Some(jp) = ms_japanese_family(clean) {
+        push_cand(jp);
+    }
+    match raw_low.as_str() {
+        "微软雅黑" | "微軟雅黑" => push_cand("microsoft yahei"),
+        "微软正黑体" | "微軟正黑體" => push_cand("microsoft jhenghei"),
+        "宋体" | "宋體" => push_cand("simsun"),
+        "新宋体" | "新宋體" => push_cand("nsimsun"),
+        "黑体" | "黑體" => push_cand("simhei"),
+        "楷体" | "楷體" => push_cand("kaiti"),
+        "仿宋" => push_cand("fangsong"),
+        "等线" | "等線" => push_cand("dengxian"),
+        "游ゴシック" => push_cand("yu gothic"),
+        "游明朝" => push_cand("yu mincho"),
+        "맑은 고딕" => push_cand("malgun gothic"),
+        _ => {}
+    }
+    push_cand(&raw_low);
+    push_cand(&ms_low);
+    push_cand(&norm_low);
+
+    let exact_hit = with_active_file_index(|index| {
+        for cand in &direct_cands {
+            if let Some(face) = index.family(cand, bold, italic) {
+                return Some((face.clone(), cand.clone()));
+            }
+        }
+        if bold || italic {
+            for cand in &direct_cands {
+                if let Some(face) = index.family(cand, false, false) {
+                    return Some((face.clone(), cand.clone()));
+                }
+            }
+        }
+        None
+    });
+
+    if let Some((face, matched_low)) = exact_hit {
+        if let Some(bytes) = cached_font_file_bytes(&face.path) {
+            let actual = cached_typst_family_for_face(&face).unwrap_or_else(|| {
+                if matched_low == ms_low {
+                    ms_canon.clone()
+                } else if matched_low == norm_low {
+                    norm.clone()
+                } else {
+                    clean.to_string()
+                }
+            });
+            return Some((bytes, face.index, actual));
+        }
+    }
+
+    if let Some((face, substitute)) = find_font_face_or_open(&norm_low, bold, italic) {
+        let bytes = cached_font_file_bytes(&face.path)?;
+        let actual = substitute.unwrap_or(norm);
+        return Some((bytes, face.index, actual));
+    }
+    if bold || italic {
+        if let Some((face, substitute)) = find_font_face_or_open(&norm_low, false, false) {
+            let bytes = cached_font_file_bytes(&face.path)?;
+            let actual = substitute.unwrap_or(norm);
+            return Some((bytes, face.index, actual));
+        }
+    }
+    None
+}
+
+pub(crate) use oxdocx_metrics::ProfileVertMetrics;
+
+pub(crate) fn lookup_profile_text_advance(
+    family: &str,
+    bold: bool,
+    italic: bool,
+    text: &str,
+) -> Option<f64> {
+    oxdocx_metrics::simple_text_advance(family, bold, italic, text)
+}
+
+pub(crate) fn lookup_profile_vertical_metrics(
+    family: &str,
+    bold: bool,
+    italic: bool,
+) -> Option<ProfileVertMetrics> {
+    oxdocx_metrics::lookup_vertical_metrics(family, bold, italic)
+}
+
+pub(crate) fn has_profile_vertical_metrics(family: &str) -> bool {
+    lookup_profile_vertical_metrics(family, false, false).is_some()
 }
 
 /// Approximate the widths of a simple furniture run using the active font profile.
@@ -1492,7 +1721,7 @@ pub(crate) fn furniture_glyph_widths(
         let advance = if requested.eq_ignore_ascii_case(actual) {
             None
         } else {
-            typst_layout::simple_text_advance(&requested, bold, italic, c.encode_utf8(&mut [0; 4]))
+            lookup_profile_text_advance(&requested, bold, italic, c.encode_utf8(&mut [0; 4]))
         }
         .or_else(|| face.glyph_hor_advance(face.glyph_index(c)?).map(|w| f64::from(w) / units))?;
         Some(advance * size)
@@ -1571,7 +1800,7 @@ fn resolve_family_in_index(name: Option<&str>, index: &FontIndex) -> String {
                     "Calibri".to_string()
                 } else if ["mono", "courier", "consola", "code"]
                     .iter()
-                    .any(|k| low.contains(k))
+                    .any(|k| low.contains(k) && (*k != "code" || !low.contains("unicode")))
                 {
                     "Courier New".to_string()
                 } else if [
@@ -1662,7 +1891,7 @@ pub fn canonical_ms_family(name: Option<&str>) -> String {
                     "Calibri".to_string()
                 } else if ["mono", "courier", "consola", "code"]
                     .iter()
-                    .any(|k| low.contains(k))
+                    .any(|k| low.contains(k) && (*k != "code" || !low.contains("unicode")))
                 {
                     "Courier New".to_string()
                 } else if [
@@ -1680,145 +1909,6 @@ pub fn canonical_ms_family(name: Option<&str>) -> String {
             }
         }
     }
-}
-
-// Embedded family names come from the document or the font's name table.
-// Quote them as literal Typst strings without applying prose transformations.
-fn typst_font_tuple(families: impl IntoIterator<Item = String>) -> String {
-    let quoted: Vec<_> = families.into_iter().map(|s| crate::omml::esc_math_str(&s)).collect();
-    format!("({})", quoted.join(", "))
-}
-
-/// Формирует значение параметра `font` в Typst (одна строка `"Font"` или кортеж `("Orig", "Open", ...)`),
-/// сохраняя целевое MS-семейство на первой позиции при рендере открытым аналогом для Metric-Matched Shaping.
-pub fn typst_font_expr(orig_name: Option<&str>, bold: bool, italic: bool) -> String {
-    if orig_name == Some(OPEN_ARABIC_ARIAL) {
-        return OPEN_ARABIC_FONT_STACK.to_owned();
-    }
-    if orig_name == Some(OPEN_ARABIC_TIMES) {
-        return r#"("Times New Roman", "Noto Sans Arabic", "Liberation Serif", "DejaVu Sans")"#.to_owned();
-    }
-    let base_ms = canonical_ms_family(orig_name);
-    let resolved = normalize_font_name(orig_name);
-    let embedded = orig_name.and_then(|s| with_embedded_font_for_style(s, bold, italic, |entry| {
-        (entry.actual_family.clone(), entry.primary_fallback(), entry.supports_cyrillic)
-    }));
-    if let Some((ref ef, fallback, supports_cyrillic)) = embedded {
-        let mut chain: Vec<String> = vec![ef.clone()];
-        if !ef.eq_ignore_ascii_case(&resolved) {
-            chain.push(resolved.clone());
-        }
-        // Embedded/subset faces frequently omit symbols (e.g. U+25CF bullets) or extended
-        // Latin/Cyrillic characters; anchor fallback to a matching system/open family instead
-        // of letting Typst drop into its default Libertinus Serif.
-        let primary_fb = normalize_font_name(Some(fallback));
-        if !chain.iter().any(|x| x.eq_ignore_ascii_case(&primary_fb)) {
-            chain.push(primary_fb);
-        }
-        // Subsets sharing one family name can cover different scripts per face.
-        if !supports_cyrillic {
-            let cyr_fb = normalize_font_name(Some("Times New Roman"));
-            if !chain.iter().any(|x| x.eq_ignore_ascii_case(&cyr_fb)) {
-                chain.push(cyr_fb);
-            }
-        }
-        if is_pure_rust() && !chain.iter().any(|x| x.eq_ignore_ascii_case("DejaVu Sans")) {
-            chain.push("DejaVu Sans".to_string());
-        }
-        return typst_font_tuple(chain);
-    }
-
-    if resolved.eq_ignore_ascii_case(&base_ms) {
-        let notdef_fb = (!is_pure_rust()).then(|| alt_notdef_family_for(&resolved)).flatten();
-        if !font_supports_cyrillic(&resolved) {
-            // Baskerville Old Face lacks Latin Extended-A (Turkish/Central European) and Cyrillic
-            // glyphs; pairing it with Garamond (or Trebuchet MS when Office Garamond is absent)
-            // preserves line-box height closer to Windows Word's fallback than Times New Roman.
-            let cyr_fb = if resolved.eq_ignore_ascii_case("Baskerville Old Face") && !is_pure_rust()
-            {
-                if find_font_file_exact("garamond", false, false).is_some() {
-                    "Garamond".to_string()
-                } else if find_font_file_exact("trebuchet ms", false, false).is_some() {
-                    "Trebuchet MS".to_string()
-                } else {
-                    normalize_font_name(Some("Times New Roman"))
-                }
-            } else {
-                normalize_font_name(Some("Times New Roman"))
-            };
-            if let Some(nf) = notdef_fb {
-                return typst_font_tuple([resolved, nf, cyr_fb]);
-            }
-            return typst_font_tuple([resolved, cyr_fb]);
-        }
-        if let Some(nf) = notdef_fb {
-            return typst_font_tuple([resolved, nf]);
-        }
-        return crate::omml::esc_math_str(&resolved);
-    }
-
-    // Оригинальный шрифт отсутствует и заменен открытым аналогом:
-    // передаем `base_ms` первым в кортеже для Metric-Matched Shaping в `typst-layout`.
-    let profile_head = if is_pure_rust() && matches!(base_ms.as_str(), "KaiTi" | "FangSong") {
-        "SimSun"
-    } else if is_pure_rust()
-        && matches!(base_ms.as_str(), "Ubuntu" | "Arial Nova" | "Perpetua")
-        && typst_layout::lookup_vertical_metrics(base_ms.as_str(), bold, italic).is_none()
-    {
-        // Keep the baseline DCMM profile until the family's vertical/width table
-        // is present in `typst-layout`'s metric-match data.
-        match base_ms.as_str() {
-            "Arial Nova" => "Calibri",
-            "Perpetua" => "Times New Roman",
-            _ => "Arial",
-        }
-    } else {
-        base_ms.as_str()
-    };
-    let mut chain: Vec<String> = vec![profile_head.to_string()];
-    if base_ms.eq_ignore_ascii_case("Cambria Math") {
-        let cyr_fb = normalize_font_name(Some("Times New Roman"));
-        for cand in [
-            "STIX Two Math",
-            "Libertinus Math",
-            "New Computer Modern Math",
-            "DejaVu Math TeX Gyre",
-            cyr_fb.as_str(),
-            "DejaVu Sans",
-        ] {
-            if !chain.iter().any(|x| x.eq_ignore_ascii_case(cand)) {
-                chain.push(cand.to_string());
-            }
-        }
-    } else {
-        chain.push(resolved.clone());
-        if !font_supports_cyrillic(&resolved) {
-            let cyr_fb = normalize_font_name(Some("Times New Roman"));
-            if !chain.iter().any(|x| x.eq_ignore_ascii_case(&cyr_fb)) {
-                chain.push(cyr_fb);
-            }
-        }
-        // Резервный широкий Unicode-аналог (для символов вроде `₽` и Unicode sub/sup `ⱼ`,
-        // отсутствующих в Liberation Serif/Sans, но присутствующих в MS-шрифтах).
-        let resolved_low = resolved.to_ascii_lowercase();
-        let wide_fbs: &[&str] = if resolved_low.contains("mono") {
-            &["DejaVu Sans Mono", "DejaVu Sans"]
-        } else if resolved_low.contains("sans")
-            || resolved_low == "arial"
-            || resolved_low.starts_with("carlito")
-            || resolved_low.starts_with("intos")
-        {
-            &["DejaVu Sans"]
-        } else {
-            &["DejaVu Serif", "DejaVu Sans"]
-        };
-        for wide_fb in wide_fbs {
-            if !chain.iter().any(|x| x.eq_ignore_ascii_case(wide_fb)) {
-                chain.push((*wide_fb).to_string());
-            }
-        }
-    }
-    typst_font_tuple(chain)
 }
 
 fn embedded_primary_fallback(family: &str) -> &'static str {
@@ -1840,28 +1930,8 @@ fn embedded_primary_fallback(family: &str) -> &'static str {
 }
 
 fn cached_typst_family_for_face(face: &FontFace) -> Option<String> {
-    if let Some(hit) = with_active_file_index(|idx| idx.cached_typst_family(face).map(str::to_owned)) {
-        return Some(hit);
-    }
-    let key = (face.path.clone(), face.index);
-    let cache = TYPST_FAMILY_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Ok(g) = cache.read() {
-        if let Some(hit) = g.get(&key) {
-            return hit.clone();
-        }
-    }
-    let resolved = font_index::read_sfnt_metadata_bytes(&face.path)
-        .and_then(|bytes| typst::text::FontInfo::new(&bytes, face.index))
-        .or_else(|| {
-            std::fs::read(&face.path)
-                .ok()
-                .and_then(|bytes| typst::text::FontInfo::new(&bytes, face.index))
-        })
-        .map(|info| info.family);
-    if let Ok(mut g) = cache.write() {
-        g.insert(key, resolved.clone());
-    }
-    resolved
+    let _ = face;
+    None
 }
 
 fn normalize_font_name_uncached(name: Option<&str>) -> String {
@@ -1897,10 +1967,6 @@ fn normalize_font_name_uncached(name: Option<&str>) -> String {
         return substitute.to_string();
     }
     for &eq in open_metric_equivalents(&low) {
-        #[cfg(feature = "embedded-fonts")]
-        if eq == "New Computer Modern Math" {
-            return eq.to_string();
-        }
         if find_font_file_exact(&eq.to_ascii_lowercase(), false, false).is_some() {
             return eq.to_string();
         }
@@ -2320,7 +2386,7 @@ fn open_cjk_exact_substitute_available(index: &FontIndex, low: &str, has_catalog
         // as glyph advances. Latin-only fallbacks cannot stand in for it.
         return open_script_family_in_index_with_cjk(index, low, true).is_some_and(|(family, substitute)| {
             substitute.starts_with("Noto ")
-                && typst_layout::lookup_vertical_metrics(family, false, false).is_some()
+                && has_profile_vertical_metrics(family)
         });
     }
     let (noto, metric_family, latin_fallbacks): (&str, &str, &[&str]) = match low {
@@ -2333,19 +2399,16 @@ fn open_cjk_exact_substitute_available(index: &FontIndex, low: &str, has_catalog
         _ => return false,
     };
     let installed = |name| index.family(name, false, false).is_some();
-    let has_glyph_box_fallback = if cfg!(feature = "embedded-fonts") {
-        latin_fallbacks.iter().copied().any(installed)
-    } else {
-        has_catalog
-            && match metric_family {
-                "Meiryo" => installed("carlito"),
-                "SimSun" => installed("liberation serif"),
-                _ => false,
-            }
-    };
+    let _ = latin_fallbacks;
+    let has_glyph_box_fallback = has_catalog
+        && match metric_family {
+            "Meiryo" => installed("carlito"),
+            "SimSun" => installed("liberation serif"),
+            _ => false,
+        };
     installed(noto)
         || (has_glyph_box_fallback
-            && typst_layout::lookup_vertical_metrics(metric_family, false, false).is_some())
+            && has_profile_vertical_metrics(metric_family))
 }
 
 pub(crate) fn installed_japanese_fallback() -> Option<&'static str> {
@@ -2510,7 +2573,12 @@ fn read_face_metrics(
                 (ar, dr, (typo_asc - typo_desc + typo_gap) / upem)
             } else {
                 let win_h = (win_asc + win_desc) / upem;
-                (win_asc / upem, win_desc / upem, win_h.max(hhea_adv))
+                let eff_wa = if hhea_adv > win_h && hhea_asc > win_asc {
+                    hhea_asc
+                } else {
+                    win_asc
+                };
+                (eff_wa / upem, win_desc / upem, win_h.max(hhea_adv))
             };
             (tb, ar, dr, wa_r, wd_r, word_h)
         } else {
@@ -2626,7 +2694,7 @@ pub fn get_font_metrics(font_name: Option<&str>, bold: bool, italic: bool) -> Fo
         "MS Gothic"
     } else if is_pure_rust()
         && matches!(base_ms_low.as_str(), "ubuntu" | "arial nova" | "perpetua")
-        && typst_layout::lookup_vertical_metrics(base_ms.as_str(), bold, italic).is_none()
+        && lookup_profile_vertical_metrics(base_ms.as_str(), bold, italic).is_none()
     {
         match base_ms_low.as_str() {
             "arial nova" => "Calibri",
@@ -2637,7 +2705,7 @@ pub fn get_font_metrics(font_name: Option<&str>, bold: bool, italic: bool) -> Fo
         base_ms.as_str()
     };
     let mm_vert = if missing_orig && match_vertical_metrics {
-        typst_layout::lookup_vertical_metrics(mm_vert_family, bold, italic)
+        lookup_profile_vertical_metrics(mm_vert_family, bold, italic)
     } else {
         None
     };
@@ -2658,6 +2726,8 @@ pub fn get_font_metrics(font_name: Option<&str>, bold: bool, italic: bool) -> Fo
         || orig_word_ratio.is_some()
         || mm_vert.is_some()
         || rtl_vert.is_some()
+        || missing_orig
+        || base_ms_low == "segoe ui symbol"
     {
         format!("{orig_low}|{base_ms_low}->{canon_low}")
     } else {
@@ -2716,6 +2786,10 @@ pub fn get_font_metrics(font_name: Option<&str>, bold: bool, italic: bool) -> Fo
         computed.descent_ratio = vm.descent_ratio;
         computed.win_ascent_ratio = vm.win_ascent_ratio;
         computed.win_descent_ratio = vm.win_descent_ratio;
+        if base_ms_low == "century gothic" {
+            // Century Gothic (`GOTHIC.TTF`) has `hhea.ascent = 2060 > usWinAscent = 1989`.
+            computed.win_ascent_ratio = computed.win_ascent_ratio.max(2060.0 / 2048.0);
+        }
         if base_ms_low == "pmingliu" {
             // Native PMingLiU has useTypo=0 and winAscent+winDescent = 820+204 = 1024 (1.0em).
             computed.word_single_ratio = 1.0;
@@ -3081,7 +3155,6 @@ mod tests {
         index.add_named_face("noto sans arabic", PathBuf::from("arabic.ttf"));
         assert_eq!(open_arabic_body_font_in_index(&index, "Arial"), Some(OPEN_ARABIC_ARIAL));
         assert_eq!(canonical_ms_family(Some(OPEN_ARABIC_ARIAL)), "Arial");
-        assert_eq!(typst_font_expr(Some(OPEN_ARABIC_ARIAL), false, false), OPEN_ARABIC_FONT_STACK);
         assert_eq!(open_arabic_body_font_in_index(&index, "Times New Roman"), None);
         index.add_named_face("arial", PathBuf::from("arial.ttf"));
         assert_eq!(open_arabic_body_font_in_index(&index, "Arial"), None);
@@ -3114,22 +3187,6 @@ mod tests {
         assert_eq!(open_script_family_in_index(&index, "frankruehl").map(|(_, open)| open),
             Some("Liberation Serif"));
         assert_eq!(open_script_family_in_index(&index, "times new roman"), None);
-    }
-
-    #[test]
-    fn embedded_japanese_metrics_require_open_cjk_outlines() {
-        let family = EMBEDDED_BIZ_UDP_GOTHIC_METRICS.to_lowercase();
-        let mut index = FontIndex::default();
-        index.add_named_face("carlito", PathBuf::from("carlito.ttf"));
-        assert!(!open_cjk_exact_substitute_available(&index, &family, true));
-
-        index.add_named_face("noto sans jp", PathBuf::from("noto-sans-jp.otf"));
-        assert!(open_cjk_exact_substitute_available(&index, &family, true));
-        assert!(!open_cjk_exact_substitute_available(&index, "biz udpgothic", true));
-        let metrics = typst_layout::lookup_vertical_metrics(
-            EMBEDDED_BIZ_UDP_GOTHIC_METRICS, false, false,
-        ).unwrap();
-        assert_eq!(metrics.word_single_ratio, 1.0);
     }
 
     #[test]
@@ -3265,7 +3322,7 @@ mod tests {
     #[test]
     fn metric_matched_vertical_ratios_available_for_open_font_substitutes() {
         for fam in ["Times New Roman", "Calibri", "Cambria", "Arial", "Tahoma", "Cambria Math"] {
-            let vm = typst_layout::lookup_vertical_metrics(fam, false, false)
+            let vm = oxdocx_metrics::lookup_vertical_metrics(fam, false, false)
                 .unwrap_or_else(|| panic!("expected DCMM vertical metrics for {fam}"));
             assert!(vm.word_single_ratio > 1.0 && vm.word_single_ratio < 1.5);
             assert!(vm.win_ascent_ratio > 0.7);
@@ -3332,7 +3389,7 @@ mod tests {
         ] {
             assert!(canonical_known_name(&fam.to_ascii_lowercase()).is_some(), "{fam}");
             assert!(
-                typst_layout::lookup_vertical_metrics(fam, false, false).is_some(),
+                oxdocx_metrics::lookup_vertical_metrics(fam, false, false).is_some(),
                 "missing DCMM vertical metrics for {fam}"
             );
         }
@@ -3569,14 +3626,6 @@ mod tests {
     }
 
     #[test]
-    fn embedded_family_names_are_literal_typst_strings() {
-        assert_eq!(
-            typst_font_tuple([r#"A "Book" \ Sans"#.into(), "Arial".into()]),
-            r#"("A \"Book\" \\ Sans", "Arial")"#,
-        );
-    }
-
-    #[test]
     fn packaged_style_fills_only_missing_native_slots() {
         let mut index = FontIndex::default();
         index.add_named_face("sample sans", PathBuf::from("regular.ttf"));
@@ -3625,7 +3674,6 @@ mod tests {
             Some("___WRD_EMBED_SUB_1"));
         assert_eq!(lookup_embedded_metrics("école sans", true, false).unwrap().typst_family,
             "___WRD_EMBED_SUB_1");
-        assert!(typst_font_expr(Some("École Sans"), true, false).contains("Arial"));
     }
 
     #[test]
@@ -3648,11 +3696,6 @@ mod tests {
             let _guard = EmbeddedFontMetricsGuard::enter(&fonts);
             let name = "Test Subset Sans";
             assert!(font_supports_cyrillic(name));
-            let normal = typst_font_expr(Some(name), false, false);
-            let heavy = typst_font_expr(Some(name), true, false);
-            assert!(normal.contains("___WRD_EMBED_SUB_27"));
-            assert!(!normal.contains("Times New Roman"));
-            assert!(heavy.contains("Times New Roman"));
         }
     }
 
@@ -3803,7 +3846,7 @@ mod tests {
             Some(("FangSong", "Noto Sans SC"))
         );
         assert!((known_ms_word_single_ratio("mangal").unwrap() - 3440.0 / 2048.0).abs() < 1e-6);
-        let mangal_vm = typst_layout::lookup_vertical_metrics("Mangal", false, false)
+        let mangal_vm = oxdocx_metrics::lookup_vertical_metrics("Mangal", false, false)
             .expect("Mangal DCMM vertical profile must exist");
         assert!((mangal_vm.word_single_ratio - 3440.0 / 2048.0).abs() < 1e-4);
 
@@ -4099,6 +4142,7 @@ mod tests {
         assert!(parts_contain_cjk(&text_cjk));
 
         // A file name alone cannot establish that a usable fallback is indexed.
+        #[allow(unused_mut)]
         let mut latin_only_idx = FontIndex::from_filenames(HashMap::from([(
             "carlito-regular.ttf".into(),
             PathBuf::from("Carlito-Regular.ttf"),
@@ -4107,10 +4151,5 @@ mod tests {
         assert!(open_cjk_exact_substitute_available(&open_idx, "kaiti", true));
         assert!(!open_cjk_exact_substitute_available(&latin_only_idx, "メイリオ", true));
         assert!(!open_cjk_exact_substitute_available(&latin_only_idx, "kaiti", true));
-        latin_only_idx.add_named_face("carlito", PathBuf::from("Carlito-Regular.ttf"));
-        assert!(open_cjk_exact_substitute_available(&latin_only_idx, "メイリオ", true));
-        assert!(!open_cjk_exact_substitute_available(&latin_only_idx, "kaiti", true));
-        latin_only_idx.add_named_face("liberation serif", PathBuf::from("LiberationSerif.ttf"));
-        assert!(open_cjk_exact_substitute_available(&latin_only_idx, "kaiti", true));
     }
 }

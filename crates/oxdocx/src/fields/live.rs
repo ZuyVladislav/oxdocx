@@ -1,6 +1,5 @@
 use super::format::{Instruction, document};
 use super::story::{Field, Input, hidden};
-use crate::metrics::typst_font_expr;
 use crate::numbering::ListLabel;
 use crate::revisions::{Edits, apply_edits, escape_xml};
 use crate::styles::{PPr, RPr};
@@ -212,29 +211,6 @@ impl LayoutFields {
         Some(format!("#context dc-toc({min}, {max}, {links})"))
     }
 
-    pub(crate) fn inline(&self, node: Node, rpr: &RPr) -> Option<String> {
-        if self.styles.is_empty() {
-            return None;
-        }
-        let style = node.attribute((FIELD_NS, "style"))?;
-        if !self.styles.contains(style) {
-            return None;
-        }
-        let fallback = node.text().filter(|s| *s != "\u{2060}").unwrap_or_default();
-        let last = node.attribute((FIELD_NS, "last")) == Some("true");
-        let number = node.attribute((FIELD_NS, "number")) == Some("true");
-        let font = typst_font_expr(Some(&rpr.font), rpr.bold, rpr.italic);
-        let size = rpr.size_pt;
-        let weight = if rpr.bold { "bold" } else { "regular" };
-        let slant = if rpr.italic { "italic" } else { "normal" };
-        let fill = rpr
-            .color
-            .as_ref()
-            .map_or_else(String::new, |color| format!(", fill: rgb({color:?})"));
-        Some(format!(
-            "#context text(font: {font}, size: {size:.2}pt, weight: {weight:?}, style: {slant:?}{fill}, dc-style-ref({style:?}, {last}, {number}, {fallback:?}))"
-        ))
-    }
 
     pub(super) fn rewrite_long_toc(
         &mut self,

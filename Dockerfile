@@ -5,7 +5,7 @@ FROM rust:1-bookworm AS builder
 
 WORKDIR /build
 
-# 1. Install open-source metric-compatible font families (0 Microsoft fonts)
+# 1. Install compact open-source metric-compatible font families (0 Microsoft fonts)
 #    and collect .ttf/.otf faces into a clean read-only directory.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         fonts-liberation2 \
@@ -19,33 +19,34 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         -exec cp -n {} /opt/oxdocx-fonts/ \; \
     && font_count="$(find /opt/oxdocx-fonts -maxdepth 1 -type f | wc -l)" \
     && echo "Bundled open-source font files: ${font_count}" \
-    && test "${font_count}" -gt 0 \
+    && test "${font_count}" -ge 24 \
     && chmod 0755 /opt/oxdocx-fonts \
     && chmod 0444 /opt/oxdocx-fonts/* \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. Copy workspace manifests, vendored crates, and engine sources
+# 2. Copy workspace manifests, vendored crates, and pure Rust engine sources
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
 COPY vendor ./vendor
 COPY crates/oxdocx ./crates/oxdocx
 COPY crates/oxdocx-wasm ./crates/oxdocx-wasm
 
-# 3. Build release CLI binary without embedded Typst fonts (-9 MB binary size)
+# 3. Build pure Rust OxDocx v2.0 release CLI binary (~14 MB ELF, zero Typst)
 ENV RUSTFLAGS="-D warnings"
-RUN cargo build --release --locked --no-default-features --features cli -p oxdocx --bin oxdocx \
+RUN cargo build --release --locked -p oxdocx --bin oxdocx \
     && chmod 0555 target/release/oxdocx \
     && ldd target/release/oxdocx \
     && ls -lh target/release/oxdocx
 
 # ==============================================================================
-# Stage 2A: Minimal Hardened Distroless Runtime (~140 MB unpacked)
+# Stage 2A: Minimal Hardened Distroless Runtime (~68 MB unpacked)
 # ==============================================================================
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime-distroless
 
 LABEL org.opencontainers.image.title="oxdocx" \
-      org.opencontainers.image.description="Native headless DOCX (OOXML) to PDF / PDF/A-2b layout engine (distroless, 512 MiB RO)" \
-      org.opencontainers.image.source="https://github.com/zuyvladislav/oxdocx" \
+      org.opencontainers.image.version="2.0.0" \
+      org.opencontainers.image.description="Pure Rust headless DOCX (OOXML) to PDF / PDF/A-2b direct layout engine (distroless, 512 MiB RO)" \
+      org.opencontainers.image.source="https://github.com/ZuyVladislav/oxdocx" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 ENV MALLOC_ARENA_MAX=2 \
@@ -67,13 +68,14 @@ ENTRYPOINT ["/usr/local/bin/oxdocx", "--pure-rust", "--font-dir", "/usr/share/fo
 CMD ["--help"]
 
 # ==============================================================================
-# Stage 2B: Default Debian Bookworm Slim Runtime (~192 MB unpacked)
+# Stage 2B: Default Debian Bookworm Slim Runtime (~120 MB unpacked)
 # ==============================================================================
 FROM debian:bookworm-slim AS runtime-slim
 
 LABEL org.opencontainers.image.title="oxdocx" \
-      org.opencontainers.image.description="Native headless DOCX (OOXML) to PDF / PDF/A-2b layout engine (debian-slim, 512 MiB RO)" \
-      org.opencontainers.image.source="https://github.com/zuyvladislav/oxdocx" \
+      org.opencontainers.image.version="2.0.0" \
+      org.opencontainers.image.description="Pure Rust headless DOCX (OOXML) to PDF / PDF/A-2b direct layout engine (debian-slim, 512 MiB RO)" \
+      org.opencontainers.image.source="https://github.com/ZuyVladislav/oxdocx" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 ENV MALLOC_ARENA_MAX=2 \

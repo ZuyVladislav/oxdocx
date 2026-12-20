@@ -656,7 +656,7 @@ fn read_latin_cloud_face(
     path: &Path,
     declared_family: &str,
     subfamily_low: Option<&str>,
-) -> Option<EmbeddedFont> {
+) -> Option<(u16, EmbeddedFont)> {
     let data = std::fs::read(path).ok()?;
     let face = Face::parse(&data, 0).ok()?;
     if !matches!(
@@ -684,16 +684,19 @@ fn read_latin_cloud_face(
             .filter_map(|n| n.to_string())
             .find(|s| s.trim().eq_ignore_ascii_case(sub_low))?;
         let actual = id1_match.trim().to_owned();
-        return Some(EmbeddedFont {
-            declared_family: declared_family.to_owned(),
-            actual_family: actual,
-            bold: face.is_bold(),
-            italic: face.is_italic(),
-            supports_cyrillic: face.glyph_index('\u{0430}').is_some()
-                && face.glyph_index('\u{042f}').is_some(),
-            from_cloud: true,
-            data,
-        });
+        return Some((
+            0u16,
+            EmbeddedFont {
+                declared_family: declared_family.to_owned(),
+                actual_family: actual,
+                bold: face.is_bold(),
+                italic: face.is_italic(),
+                supports_cyrillic: face.glyph_index('\u{0430}').is_some()
+                    && face.glyph_index('\u{042f}').is_some(),
+                from_cloud: true,
+                data,
+            },
+        ));
     }
     let matches_name = face
         .names()
@@ -711,16 +714,29 @@ fn read_latin_cloud_face(
     if face.is_bold() && !(650..=750).contains(&weight) {
         return None;
     }
-    Some(EmbeddedFont {
-        declared_family: declared_family.to_owned(),
-        actual_family: declared_family.to_owned(),
-        bold: face.is_bold(),
-        italic: face.is_italic(),
-        supports_cyrillic: face.glyph_index('\u{0430}').is_some()
-            && face.glyph_index('\u{042f}').is_some(),
-        from_cloud: true,
-        data,
-    })
+    let target_weight: u16 = if face.is_bold() { 700 } else { 400 };
+    let id1_exact = face
+        .names()
+        .into_iter()
+        .filter(|n| n.name_id == name_id::FAMILY)
+        .filter_map(|n| n.to_string())
+        .any(|s| s.trim().eq_ignore_ascii_case(declared_family));
+    // Prefer exact Regular (400) / Bold (700) faces and matching Name ID 1 over
+    // intermediate weight subfamilies (e.g. Medium 500) regardless of cache filename order.
+    let rank = weight.abs_diff(target_weight) + if id1_exact { 0 } else { 1000 };
+    Some((
+        rank,
+        EmbeddedFont {
+            declared_family: declared_family.to_owned(),
+            actual_family: declared_family.to_owned(),
+            bold: face.is_bold(),
+            italic: face.is_italic(),
+            supports_cyrillic: face.glyph_index('\u{0430}').is_some()
+                && face.glyph_index('\u{042f}').is_some(),
+            from_cloud: true,
+            data,
+        },
+    ))
 }
 
 fn load_cached_latin_cloud_faces(
@@ -746,10 +762,15 @@ fn load_cached_latin_cloud_faces(
             })
             .collect();
         paths.sort();
-        let mut styles = BTreeSet::new();
-        let collected: Vec<_> = paths
+        let mut ranked: Vec<_> = paths
             .iter()
             .filter_map(|p| read_latin_cloud_face(p, declared_family, subfamily_low))
+            .collect();
+        ranked.sort_by_key(|(rank, _)| *rank);
+        let mut styles = BTreeSet::new();
+        let collected: Vec<_> = ranked
+            .into_iter()
+            .map(|(_, f)| f)
             .filter(|f| styles.insert((f.bold, f.italic)))
             .collect();
         let min_faces = if subfamily_low.is_some() { 1 } else { 2 };
@@ -775,6 +796,7 @@ fn requested_latin_cloud_families(
     if dirs.is_empty() {
         return out;
     }
+    let font_alts = crate::embedded_fonts::font_table_explicit_alternates(parts);
     for (path, contents) in parts {
         let is_theme = is_theme_part(path);
         if !story(path) && !is_style_or_numbering(path) && !is_theme {
@@ -800,6 +822,10 @@ fn requested_latin_cloud_families(
                     if let Some(tf) = attr_w(n, slot).map(str::trim).filter(|s| !s.is_empty()) {
                         if match_latin_cloud_dir(tf, dirs).is_some() {
                             out.insert(tf.to_owned());
+                        } else if let Some(alt) = font_alts.get(&tf.to_lowercase())
+                            && match_latin_cloud_dir(alt, dirs).is_some()
+                        {
+                            out.insert(alt.clone());
                         }
                     }
                 }

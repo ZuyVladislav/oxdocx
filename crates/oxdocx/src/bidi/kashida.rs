@@ -30,13 +30,13 @@ struct StyleAlignment {
 }
 
 #[derive(Default)]
-pub(super) struct KashidaStyles {
+pub(crate) struct KashidaStyles {
     default: Option<Justification>,
     styles: HashMap<String, StyleAlignment>,
 }
 
 impl KashidaStyles {
-    pub(super) fn read(bytes: Option<&[u8]>) -> Self {
+    pub(crate) fn read(bytes: Option<&[u8]>) -> Self {
         let Some(raw) = bytes else {
             return Self::default();
         };
@@ -86,7 +86,7 @@ impl KashidaStyles {
         Self { default, styles }
     }
 
-    pub(super) fn feature(
+    pub(crate) fn feature(
         &self,
         resolver: &StyleResolver,
         paragraph: Node,
