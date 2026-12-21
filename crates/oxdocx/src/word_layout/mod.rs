@@ -164,7 +164,9 @@ pub fn ir_has_visible_text(ir: &WordDocIR) -> bool {
             ir::BlockIR::Paragraph(p) => {
                 p.list_marker.is_some()
                     || p.inlines.iter().any(|inl| match inl {
-                        ir::InlineIR::Text(tr) => !tr.text.trim().is_empty(),
+                        ir::InlineIR::Text(tr) | ir::InlineIR::BorderedText { run: tr, .. } => {
+                            !tr.text.trim().is_empty()
+                        }
                         ir::InlineIR::Field { fallback_text, .. } => {
                             !fallback_text.trim().is_empty()
                         }
@@ -242,6 +244,10 @@ fn render_word_ir_with_math_bank(
     parse_s: f64,
 ) -> Result<RenderOutput, String> {
     let t1 = StageTimer::start();
+    let _emb_guard = crate::metrics::EmbeddedFontMetricsGuard::enter_with_snapshot(
+        &ir.embedded_fonts,
+        &ir.doc_font_snapshot,
+    );
     let mut pool = font_pool::FontPool::new(&ir.embedded_fonts);
     pool.set_font_table_fallbacks(&ir.font_table_fallbacks);
     let has_text = ir_has_visible_text(&ir);

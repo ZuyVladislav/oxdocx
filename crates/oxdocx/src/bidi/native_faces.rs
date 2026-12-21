@@ -32,10 +32,20 @@ const FAMILY_NEEDLES: &[&[u8]] = &[
 /// Windows Word parity without regressing `docGrid` or legacy baselines.
 const CJK_CLOUD_FAMILIES: &[(&str, &[&str])] = &[
     ("Meiryo", &["meiryo", "\u{30e1}\u{30a4}\u{30ea}\u{30aa}"]),
-    ("Meiryo UI", &["meiryo ui"]),
-    ("KaiTi", &["kaiti", "\u{6977}\u{4f53}", "\u{6977}\u{9ad4}"]),
-    ("FangSong", &["fangsong", "\u{4eff}\u{5b8b}"]),
-    ("PMingLiU", &["pmingliu", "\u{65b0}\u{7d30}\u{660e}\u{9ad4}", "\u{65b0}\u{7ec6}\u{660e}\u{4f53}"]),
+    ("Meiryo UI", &["meiryo ui", "\u{30e1}\u{30a4}\u{30ea}\u{30aa} ui"]),
+    ("KaiTi", &["kaiti", "simkai", "\u{6977}\u{4f53}", "\u{6977}\u{9ad4}"]),
+    ("FangSong", &["fangsong", "simfang", "\u{4eff}\u{5b8b}"]),
+    (
+        "PMingLiU",
+        &[
+            "pmingliu",
+            "mingliu",
+            "\u{65b0}\u{7d30}\u{660e}\u{9ad4}",
+            "\u{65b0}\u{7ec6}\u{660e}\u{4f53}",
+            "\u{7d30}\u{660e}\u{9ad4}",
+            "\u{7ec6}\u{660e}\u{4f53}",
+        ],
+    ),
     (
         "MS Mincho",
         &[
@@ -76,6 +86,34 @@ const CJK_CLOUD_FAMILIES: &[(&str, &[&str])] = &[
             "HG\u{4e38}\u{ff7a}\u{ff9e}\u{ff7c}\u{ff6f}\u{ff78}M-PRO",
         ],
     ),
+    (
+        "HGPGothicE",
+        &[
+            "hgpgothice",
+            "hgp\u{5275}\u{82f1}\u{89d2}\u{ff7a}\u{ff9e}\u{ff7c}\u{ff6f}\u{ff78}ub",
+            "hgp\u{ff7a}\u{ff9e}\u{ff7c}\u{ff6f}\u{ff78}e",
+        ],
+    ),
+    ("HGPMinchoE", &["hgpminchoe", "hgp\u{660e}\u{671d}e"]),
+    ("Klee One", &["klee one", "\u{30af}\u{30ec}\u{30fc} one"]),
+];
+
+/// Indic and Southeast Asian CloudFonts loaded on demand when the matching Unicode script
+/// appears in document story text.
+const RARE_SCRIPT_CLOUD_FAMILIES: &[(&str, u32, u32, &[u8])] = &[
+    ("Aparajita", 0x0900, 0x097F, b"aparajita"),
+    ("Kokila", 0x0900, 0x097F, b"kokila"),
+    ("Vrinda", 0x0980, 0x09FF, b"vrinda"),
+    ("Raavi", 0x0A00, 0x0A7F, b"raavi"),
+    ("Shruti", 0x0A80, 0x0AFF, b"shruti"),
+    ("Latha", 0x0B80, 0x0BFF, b"latha"),
+    ("Vijaya", 0x0B80, 0x0BFF, b"vijaya"),
+    ("Gautami", 0x0C00, 0x0C7F, b"gautami"),
+    ("Tunga", 0x0C80, 0x0CFF, b"tunga"),
+    ("Kartika", 0x0D00, 0x0D7F, b"kartika"),
+    ("Browallia New", 0x0E00, 0x0E7F, b"browallia"),
+    ("DokChampa", 0x0E80, 0x0EFF, b"dokchampa"),
+    ("Lao UI", 0x0E80, 0x0EFF, b"lao ui"),
 ];
 
 fn is_theme_part(path: &str) -> bool {
@@ -109,12 +147,9 @@ fn cjk_theme_cloud_family(parts: &HashMap<String, Vec<u8>>) -> Option<&'static s
     let lang = child_w(settings.root_element(), "themeFontLang")
         .and_then(|n| attr_w(n, "eastAsia"))?;
     let script = crate::styles::Theme::ea_script_for_lang(lang)?;
-    let expected_canon = match script {
-        "Jpan" => "Yu Mincho",
-        "Hans" => "DengXian",
-        "Hant" => "PMingLiU",
-        _ => return None,
-    };
+    if !matches!(script, "Jpan" | "Hans" | "Hant") {
+        return None;
+    }
     let styles = roxmltree::Document::parse(
         std::str::from_utf8(parts.get("word/styles.xml")?).ok()?,
     )
@@ -142,7 +177,13 @@ fn cjk_theme_cloud_family(parts: &HashMap<String, Vec<u8>>) -> Option<&'static s
                 .find(|s| !s.is_empty())
         })?;
     let canon = match_cjk_cloud_family(face)?;
-    if canon != expected_canon {
+    let matches_script = match script {
+        "Jpan" => matches!(canon, "Yu Mincho" | "MS Mincho" | "MS PMincho"),
+        "Hans" => matches!(canon, "DengXian" | "SimHei" | "KaiTi" | "FangSong"),
+        "Hant" => canon == "PMingLiU",
+        _ => false,
+    };
+    if !matches_script {
         return None;
     }
     if canon == "DengXian" && has_narrow_lines_doc_grid(parts) {
@@ -191,7 +232,7 @@ fn cjk_cloud_candidates_in_bytes(parts: &HashMap<String, Vec<u8>>) -> BTreeSet<&
             continue;
         }
         for &(canon, aliases) in CJK_CLOUD_FAMILIES.iter().chain(CHINESE_CLOUD_FAMILIES) {
-            if canon == "Yu Mincho" && !ja_lang {
+            if canon == "Yu Mincho" && !ja_lang && !story(path) {
                 continue;
             }
             if found.contains(canon) {
@@ -309,6 +350,47 @@ fn requested_families(parts: &HashMap<String, Vec<u8>>) -> BTreeSet<&'static str
         });
         if has_devanagari {
             requested.insert("Mangal");
+        }
+    }
+    // Check Indic / Thai / Lao CloudFonts on demand when both the family needle (or matching
+    // script range in 0x0900..=0x0EFF) appears in the package.
+    let has_indic_sea_bytes = parts.iter().any(|(path, data)| {
+        story(path)
+            && data
+                .windows(2)
+                .any(|w| w[0] == 0xE0 && (0xA4..=0xBB).contains(&w[1]))
+    });
+    if has_indic_sea_bytes {
+        let mut story_chars_mask: Vec<u32> = Vec::new();
+        for (path, contents) in parts {
+            if !story(path) {
+                continue;
+            }
+            if let Ok(xml) = std::str::from_utf8(contents) {
+                for ch in xml.chars() {
+                    let cp = ch as u32;
+                    if (0x0900..=0x0EFF).contains(&cp) {
+                        let block = cp & !0x7F;
+                        if !story_chars_mask.contains(&block) {
+                            story_chars_mask.push(block);
+                        }
+                    }
+                }
+            }
+        }
+        for &(family, lo, hi, needle) in RARE_SCRIPT_CLOUD_FAMILIES {
+            let block = lo & !0x7F;
+            let _ = hi;
+            if !story_chars_mask.contains(&block) {
+                continue;
+            }
+            let mentioned = parts.iter().any(|(path, data)| {
+                (story(path) || is_style_or_numbering(path) || is_theme_part(path))
+                    && contains_ascii_ci(data, needle)
+            });
+            if mentioned {
+                requested.insert(family);
+            }
         }
     }
     let cjk_candidates = cjk_cloud_candidates_in_bytes(parts);
@@ -480,10 +562,33 @@ fn load_cached_cloud_faces(root: &Path, family: &'static str) -> Vec<EmbeddedFon
             })
             .collect();
         paths.sort();
+        let mut candidates: Vec<((u32, u32, u32), usize, PathBuf, EmbeddedFont)> = paths
+            .into_iter()
+            .filter_map(|p| {
+                let (ver, font) = read_face_with_version(&p, family)?;
+                let len = font.data.len();
+                Some((ver, len, p, font))
+            })
+            .collect();
+        // Prefer the newest cached CloudFonts revision (e.g. Traditional Arabic 6.85 over 6.84,
+        // DengXian 1.21 over 1.17), except Simplified Arabic where Office 365 revision 6.99
+        // widened contextual calt/rclt advances relative to the baseline 6.97/6.96 metrics.
+        candidates.sort_by(|a, b| {
+            let order = if family.eq_ignore_ascii_case("Simplified Arabic") {
+                let a_compat = a.0 <= (6, 97, u32::MAX);
+                let b_compat = b.0 <= (6, 97, u32::MAX);
+                b_compat.cmp(&a_compat).then_with(|| b.0.cmp(&a.0))
+            } else {
+                b.0.cmp(&a.0)
+            };
+            order
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
         let mut styles = BTreeSet::new();
-        let collected: Vec<_> = paths
-            .iter()
-            .filter_map(|p| read_face(p, family))
+        let collected: Vec<_> = candidates
+            .into_iter()
+            .map(|(_, _, _, f)| f)
             .filter(|f| styles.insert((f.bold, f.italic)))
             .collect();
         if styles.contains(&(false, false)) {
@@ -500,7 +605,38 @@ fn load_cached_cloud_faces(root: &Path, family: &'static str) -> Vec<EmbeddedFon
     faces
 }
 
-fn read_face(path: &Path, family: &str) -> Option<EmbeddedFont> {
+fn parse_font_version(face: &Face<'_>) -> (u32, u32, u32) {
+    let mut best = (0u32, 0u32, 0u32);
+    for rec in face.names() {
+        if rec.name_id != name_id::VERSION {
+            continue;
+        }
+        let Some(raw) = rec.to_string() else {
+            continue;
+        };
+        let mut nums = [0u32; 3];
+        let mut count = 0usize;
+        for token in raw.split(|c: char| !c.is_ascii_digit()) {
+            if token.is_empty() {
+                continue;
+            }
+            if let Ok(v) = token.parse::<u32>() {
+                nums[count] = v;
+                count += 1;
+                if count == 3 {
+                    break;
+                }
+            }
+        }
+        let ver = (nums[0], nums[1], nums[2]);
+        if ver > best {
+            best = ver;
+        }
+    }
+    best
+}
+
+fn read_face_with_version(path: &Path, family: &str) -> Option<((u32, u32, u32), EmbeddedFont)> {
     let data = std::fs::read(path).ok()?;
     let face = Face::parse(&data, 0).ok()?;
     if !matches!(
@@ -530,7 +666,8 @@ fn read_face(path: &Path, family: &str) -> Option<EmbeddedFont> {
     if face.is_bold() && !(650..=750).contains(&weight) {
         return None;
     }
-    Some(EmbeddedFont {
+    let version = parse_font_version(&face);
+    let font = EmbeddedFont {
         declared_family: family.to_owned(),
         actual_family: family.to_owned(),
         bold: face.is_bold(),
@@ -539,7 +676,8 @@ fn read_face(path: &Path, family: &str) -> Option<EmbeddedFont> {
             && face.glyph_index('\u{042f}').is_some(),
         from_cloud: true,
         data,
-    })
+    };
+    Some((version, font))
 }
 
 fn is_non_latin_cloud_dir(low: &str) -> bool {
@@ -1629,5 +1767,25 @@ mod tests {
             requested_families(&parts).into_iter().collect::<Vec<_>>(),
             vec!["HGMaruGothicMPRO", "MS PMincho"]
         );
+    }
+
+    #[test]
+    fn explicit_story_yu_mincho_and_extended_cjk_cloud_families_resolve_without_ja_theme() {
+        use crate::xml_util::W_NS;
+        let mut parts = HashMap::new();
+        parts.insert(
+            "word/document.xml".into(),
+            format!(
+                r#"<w:document xmlns:w="{W_NS}"><w:body><w:p>
+                    <w:r><w:rPr><w:rFonts w:eastAsia="Yu Mincho"/></w:rPr><w:t>日本語</w:t></w:r>
+                    <w:r><w:rPr><w:rFonts w:eastAsia="STKaiti"/></w:rPr><w:t>楷体</w:t></w:r>
+                    <w:r><w:rPr><w:rFonts w:eastAsia="HGPGothicE"/></w:rPr><w:t>見出し</w:t></w:r>
+                    <w:r><w:rPr><w:rFonts w:eastAsia="Klee One"/></w:rPr><w:t>手書き</w:t></w:r>
+                </w:p></w:body></w:document>"#
+            )
+            .into_bytes(),
+        );
+        let req: Vec<_> = requested_families(&parts).into_iter().collect();
+        assert_eq!(req, vec!["HGPGothicE", "Klee One", "STKaiti", "Yu Mincho"]);
     }
 }

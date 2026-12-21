@@ -19,6 +19,10 @@ fn table_children<'a>(node: Node<'a, 'a>, local: &str, found: &mut Vec<Node<'a, 
     for child in node.children().filter(|n| n.is_element()) {
         if is_w(child, local) {
             found.push(child);
+        } else if crate::xml_util::is_ns(child, crate::xml_util::MC_NS, "AlternateContent") {
+            if let Some(branch) = crate::xml_util::alternate_content_branch(child) {
+                table_children(branch, local, found);
+            }
         } else if ["sdt", "sdtContent", "customXml", "ins", "moveTo"]
             .iter()
             .any(|wrapper| is_w(child, wrapper))

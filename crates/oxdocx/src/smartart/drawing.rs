@@ -4,7 +4,7 @@ use super::{
     resolve_zip_target, rotation, svg,
 };
 use crate::styles::Theme;
-use crate::xml_util::{PIC_NS, WPC_NS, WPG_NS, WPS_NS};
+use crate::xml_util::{PIC_NS, WP_NS, WPC_NS, WPG_NS, WPS_NS};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{ColorType, ImageDecoder, ImageEncoder, ImageFormat};
 use roxmltree::{Document, Node};
@@ -48,11 +48,26 @@ fn bitmap_source(bytes: &[u8], side_pt: Option<f64>) -> Option<(&'static str, Co
                     crate::wmf::emf_to_svg(bytes)
                 }
                 Some([0xd7, 0xcd, 0xc6, 0x9a] | [1 | 2, 0, 9, 0]) => crate::wmf::wmf_to_svg(bytes),
-                _ => return None,
+                _ => None,
             };
-            return vector
-                .map(|svg| ("svg", Cow::Owned(svg)))
-                .or_else(|| crate::wmf::wmf_emf_to_png(bytes).map(|png| ("png", Cow::Owned(png))));
+            if let Some(svg) = vector {
+                return Some(("svg", Cow::Owned(svg)));
+            }
+            if let Some(png) = crate::wmf::wmf_emf_to_png(bytes) {
+                return Some(("png", Cow::Owned(png)));
+            }
+            let trimmed = bytes
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .map(|i| &bytes[i..])
+                .unwrap_or(bytes);
+            if trimmed.starts_with(b"<svg")
+                || (trimmed.starts_with(b"<?xml") && bytes.windows(4).any(|w| w == b"<svg"))
+            {
+                return Some(("svg", Cow::Borrowed(bytes)));
+            }
+            return crate::wmf::decode_raster_via_wic_png(bytes, 4096)
+                .map(|png| ("png", Cow::Owned(png)));
         }
     };
     if let Some(side_pt) = side_pt {
@@ -381,9 +396,22 @@ fn inset(b: Box2, node: Option<Node>) -> Box2 {
 
 pub(super) fn bitmap(out: &mut String, fill: Node, b: Box2, images: &Images<'_>) -> Option<()> {
     let blip = child_ns(fill, A_NS, "blip")?;
-    let source_bytes = ["embed", "link"].into_iter().find_map(|attribute| {
-        let target = images.rels.get(attr_ns(blip, R_NS, attribute)?)?;
-        images.parts.get(&resolve_zip_target(images.part, target))
+    let svg_bytes = child_ns(blip, A_NS, "extLst")
+        .and_then(|ext| {
+            ext.descendants()
+                .find(|n| n.is_element() && n.tag_name().name() == "svgBlip")
+        })
+        .and_then(|svg_node| {
+            ["embed", "link"].into_iter().find_map(|attribute| {
+                let target = images.rels.get(attr_ns(svg_node, R_NS, attribute)?)?;
+                images.parts.get(&resolve_zip_target(images.part, target))
+            })
+        });
+    let source_bytes = svg_bytes.or_else(|| {
+        ["embed", "link"].into_iter().find_map(|attribute| {
+            let target = images.rels.get(attr_ns(blip, R_NS, attribute)?)?;
+            images.parts.get(&resolve_zip_target(images.part, target))
+        })
     })?;
     let unit = Box2 {
         x: 0.0,
@@ -490,11 +518,19 @@ pub(super) fn picture_geometry(
 }
 
 fn supported_shape(node: Node) -> bool {
-    is_ns(node, WPS_NS, "wsp") || is_ns(node, PIC_NS, "pic")
+    is_ns(node, WPS_NS, "wsp")
+        || is_ns(node, WP_NS, "wsp")
+        || is_ns(node, WPS_NS, "cxnSp")
+        || is_ns(node, WP_NS, "cxnSp")
+        || is_ns(node, PIC_NS, "pic")
 }
 
 pub(crate) fn is_group(node: Node) -> bool {
-    is_ns(node, WPG_NS, "wgp") || is_ns(node, WPG_NS, "grpSp") || is_ns(node, WPC_NS, "wpc")
+    is_ns(node, WPG_NS, "wgp")
+        || is_ns(node, WPG_NS, "grpSp")
+        || is_ns(node, WPC_NS, "wpc")
+        || is_ns(node, WP_NS, "wgp")
+        || is_ns(node, WP_NS, "grpSp")
 }
 
 pub(crate) fn graphic<'a, 'input>(anchor: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
@@ -504,7 +540,13 @@ pub(crate) fn graphic<'a, 'input>(anchor: Node<'a, 'input>) -> Option<Node<'a, '
 }
 
 fn properties<'a, 'input>(node: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
-    child_ns(node, node.tag_name().namespace()?, "spPr")
+    node.tag_name()
+        .namespace()
+        .and_then(|ns| child_ns(node, ns, "spPr"))
+        .or_else(|| {
+            node.children()
+                .find(|c| c.is_element() && c.tag_name().name() == "spPr")
+        })
 }
 
 pub(crate) fn has_backdrop_shape(node: Node) -> bool {
@@ -543,9 +585,38 @@ fn draw<'a, 'input>(
     styles: &mut paint::Styles<'a, 'input>,
     depth: u16,
 ) {
+    draw_inner(out, node, viewport, root, images, styles, depth, true, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inner<'a, 'input>(
+    out: &mut String,
+    node: Node<'a, 'input>,
+    viewport: Box2,
+    root: bool,
+    images: &Images<'_>,
+    styles: &mut paint::Styles<'a, 'input>,
+    depth: u16,
+    use_filters: bool,
+    map_frame: Option<(Box2, Box2)>,
+) {
     if depth >= 64 {
         return;
     }
+    let project_box = |raw: Box2| -> Box2 {
+        if let Some((src, dst)) = map_frame {
+            let sx = if src.w > 1e-6 { dst.w / src.w } else { 1.0 };
+            let sy = if src.h > 1e-6 { dst.h / src.h } else { 1.0 };
+            Box2 {
+                x: dst.x + (raw.x - src.x) * sx,
+                y: dst.y + (raw.y - src.y) * sy,
+                w: raw.w * sx,
+                h: raw.h * sy,
+            }
+        } else {
+            raw
+        }
+    };
     if is_group(node) {
         let xfrm = node
             .children()
@@ -555,29 +626,57 @@ fn draw<'a, 'input>(
             viewport
         } else {
             xfrm.and_then(|transform| bounds(transform, "off", "ext"))
+                .map(project_box)
                 .unwrap_or(viewport)
         };
         let src = xfrm
             .and_then(|transform| bounds(transform, "chOff", "chExt"))
             .unwrap_or(dst);
-        if src.w <= 0.0 || src.h <= 0.0 {
+        if src.w < 0.0 || src.h < 0.0 || (src.w == 0.0 && src.h == 0.0) {
             return;
         }
         let rotate = xfrm.map_or_else(String::new, |n| rotation(n, dst));
-        let _ = write!(
-            out,
-            r#"<g transform="{rotate} translate({:.4} {:.4}) scale({:.7} {:.7}) translate({:.4} {:.4})">"#,
-            dst.x,
-            dst.y,
-            dst.w / src.w,
-            dst.h / src.h,
-            -src.x,
-            -src.y
-        );
-        for child in node.children() {
-            draw(out, child, src, false, images, styles, depth + 1);
+        if use_filters {
+            // Legacy backdrop path preserves existing SVG transform structure.
+            if src.w <= 0.0 || src.h <= 0.0 {
+                return;
+            }
+            let _ = write!(
+                out,
+                r#"<g transform="{rotate} translate({:.4} {:.4}) scale({:.7} {:.7}) translate({:.4} {:.4})">"#,
+                dst.x,
+                dst.y,
+                dst.w / src.w,
+                dst.h / src.h,
+                -src.x,
+                -src.y
+            );
+            for child in node.children() {
+                draw_inner(out, child, src, false, images, styles, depth + 1, true, None);
+            }
+            out.push_str("</g>");
+        } else {
+            // Direct projection keeps stroke widths in exact page points without scaling distortion.
+            if !rotate.is_empty() {
+                let _ = write!(out, r#"<g transform="{rotate}">"#);
+            }
+            for child in node.children() {
+                draw_inner(
+                    out,
+                    child,
+                    dst,
+                    false,
+                    images,
+                    styles,
+                    depth + 1,
+                    false,
+                    Some((src, dst)),
+                );
+            }
+            if !rotate.is_empty() {
+                out.push_str("</g>");
+            }
         }
-        out.push_str("</g>");
     } else if supported_shape(node)
         && let Some(sp) = properties(node)
     {
@@ -589,12 +688,18 @@ fn draw<'a, 'input>(
         let b = if root {
             viewport
         } else {
-            bounds(xfrm, "off", "ext").unwrap_or(viewport)
+            bounds(xfrm, "off", "ext")
+                .map(project_box)
+                .unwrap_or(viewport)
         };
         let style = node
             .tag_name()
             .namespace()
-            .and_then(|ns| child_ns(node, ns, "style"));
+            .and_then(|ns| child_ns(node, ns, "style"))
+            .or_else(|| {
+                node.children()
+                    .find(|c| c.is_element() && c.tag_name().name() == "style")
+            });
         let reference = |key| style.and_then(|n| child_ns(n, A_NS, key));
         let line = styles.outline(child_ns(sp, A_NS, "ln"), reference("lnRef"), b, xfrm);
         let picture = child_ns(sp, A_NS, "blipFill").or_else(|| child_ns(node, PIC_NS, "blipFill"));
@@ -603,17 +708,135 @@ fn draw<'a, 'input>(
             .unwrap_or_default();
         if path.is_empty() {
             let fill = styles.fill(sp, reference("fillRef"), b, xfrm);
-            outline_geometry(&mut path, sp, b, &fill, &line);
+            if !matches!(fill, paint::Fill::None) || !matches!(line.fill, paint::Fill::None) {
+                outline_geometry(&mut path, sp, b, &fill, &line);
+            }
+        }
+        if path.is_empty() {
+            return;
         }
         let transform = rotation(xfrm, b);
         if !transform.is_empty() {
             let _ = write!(out, r#"<g transform="{transform}">"#);
         }
-        styles.effects(out, sp, reference("effectRef"), b, xfrm, line.width, &path);
+        if use_filters {
+            styles.effects(out, sp, reference("effectRef"), b, xfrm, line.width, &path);
+        } else {
+            out.push_str(&path);
+        }
         if !transform.is_empty() {
             out.push_str("</g>");
         }
     }
+}
+
+/// Renders a DrawingML shape (`wsp`/`pic`/`cxnSp`) or group (`wgp`/`grpSp`) into a padded SVG
+/// whose viewBox accommodates stroke overhangs, arrowheads, outer shadows, and root rotation.
+/// Returns `(svg_string, offset_x_pt, offset_y_pt, svg_width_pt, svg_height_pt)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_drawing_svg(
+    graphic: Node,
+    part: &str,
+    rels: &HashMap<String, String>,
+    parts: &HashMap<String, Vec<u8>>,
+    theme: &Theme,
+    width: f64,
+    height: f64,
+    extra_transform: Option<(f64, i32, i32)>,
+) -> Option<(String, f64, f64, f64, f64)> {
+    let w = width.max(0.0);
+    let h = height.max(0.0);
+    let viewport = Box2 {
+        x: 0.0,
+        y: 0.0,
+        w,
+        h,
+    };
+    let format = crate::styles::theme_part(parts)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|s| Document::parse(s).ok());
+    let format = format
+        .as_ref()
+        .and_then(|d| desc_ns(d.root_element(), A_NS, "fmtScheme"));
+    let images = Images { part, rels, parts };
+    let mut styles = paint::Styles::new(theme, format);
+    let mut contents = String::new();
+    draw_inner(
+        &mut contents,
+        graphic,
+        viewport,
+        true,
+        &images,
+        &mut styles,
+        0,
+        false,
+        None,
+    );
+    if contents.is_empty() {
+        return None;
+    }
+
+    // Apply an optional outer group rotation/flip around the box center.
+    let (extra_rot, extra_fh, extra_fv) = extra_transform.unwrap_or((0.0, 1, 1));
+    if extra_rot.abs() > 0.01 || extra_fh != 1 || extra_fv != 1 {
+        let (cx, cy) = viewport.center();
+        contents = format!(
+            r#"<g transform="translate({cx:.4} {cy:.4}) rotate({extra_rot:.4}) scale({extra_fh} {extra_fv}) translate({:.4} {:.4})">{contents}</g>"#,
+            -cx, -cy
+        );
+    }
+
+    // Compute symmetric padding so stroke caps, arrowheads, and root rotation are never clipped.
+    let mut stroke_pad = 0.0f64;
+    for desc in graphic.descendants().filter(Node::is_element) {
+        if is_ns(desc, A_NS, "ln") {
+            let lw = super::number(desc, "w").map_or(0.75, |v| v.max(0.0) / super::EMU);
+            let has_end = ["headEnd", "tailEnd"].into_iter().any(|k| {
+                child_ns(desc, A_NS, k)
+                    .and_then(|e| e.attribute("type"))
+                    .is_some_and(|t| t != "none")
+            });
+            let mul = if has_end { 3.5 } else { 0.75 };
+            stroke_pad = stroke_pad.max(lw * mul);
+        }
+    }
+    let root_rot = if is_group(graphic) {
+        graphic
+            .children()
+            .find(|n| n.tag_name().name() == "grpSpPr")
+            .and_then(|n| child_ns(n, A_NS, "xfrm"))
+            .map_or(0.0, |xf| super::rotation_values(xf).0)
+    } else {
+        properties(graphic)
+            .and_then(|sp| child_ns(sp, A_NS, "xfrm"))
+            .map_or(0.0, |xf| super::rotation_values(xf).0)
+    };
+    let total_rot = (root_rot + extra_rot).rem_euclid(360.0);
+    let (rot_pad_x, rot_pad_y) = if total_rot.abs() > 0.05 && (total_rot - 360.0).abs() > 0.05 {
+        let rad = total_rot.to_radians();
+        let (s, c) = (rad.sin().abs(), rad.cos().abs());
+        let aabb_w = w * c + h * s;
+        let aabb_h = w * s + h * c;
+        (((aabb_w - w) * 0.5).max(0.0), ((aabb_h - h) * 0.5).max(0.0))
+    } else {
+        (0.0, 0.0)
+    };
+    let min_x_pad = if w < 1.0 { (1.0 - w) * 0.5 } else { 0.0 };
+    let min_y_pad = if h < 1.0 { (1.0 - h) * 0.5 } else { 0.0 };
+    let pad_x = (rot_pad_x + stroke_pad).max(min_x_pad);
+    let pad_y = (rot_pad_y + stroke_pad).max(min_y_pad);
+    let pad_x = (pad_x * 100.0).ceil() / 100.0;
+    let pad_y = (pad_y * 100.0).ceil() / 100.0;
+    let view = Box2 {
+        x: -pad_x,
+        y: -pad_y,
+        w: (w + 2.0 * pad_x).max(1.0),
+        h: (h + 2.0 * pad_y).max(1.0),
+    };
+    if !styles.defs.is_empty() {
+        contents = format!("<defs>{}</defs>{contents}", styles.defs);
+    }
+    Some((svg(view.w, view.h, view, contents), -pad_x, -pad_y, view.w, view.h))
 }
 
 pub(crate) fn render_backdrop(

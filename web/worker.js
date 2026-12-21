@@ -6,7 +6,7 @@ import init, {
 } from "./pkg/oxdocx_wasm.js";
 
 let ready = false;
-let engineVersion = "2.0.0";
+let engineVersion = "2.1.0";
 
 async function boot() {
   const t0 = performance.now();

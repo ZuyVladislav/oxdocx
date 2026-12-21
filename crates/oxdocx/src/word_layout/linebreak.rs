@@ -24,11 +24,60 @@ pub struct MeasuredMathBox {
     pub has_revision: bool,
 }
 
-/// Dynamic page number context for resolving `PAGE` and `NUMPAGES` fields during layout.
+/// Page number display format from `<w:pgNumType w:fmt="..."/>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PageNumFormat {
+    #[default]
+    Decimal,
+    LowerRoman,
+    UpperRoman,
+    LowerLetter,
+    UpperLetter,
+}
+
+impl PageNumFormat {
+    pub fn from_ooxml(raw: &str) -> Self {
+        match raw.trim() {
+            "lowerRoman" => Self::LowerRoman,
+            "upperRoman" => Self::UpperRoman,
+            "lowerLetter" => Self::LowerLetter,
+            "upperLetter" => Self::UpperLetter,
+            _ => Self::Decimal,
+        }
+    }
+
+    pub fn format_number(self, n: usize) -> String {
+        let fmt = match self {
+            Self::Decimal => "decimal",
+            Self::LowerRoman => "lowerRoman",
+            Self::UpperRoman => "upperRoman",
+            Self::LowerLetter => "lowerLetter",
+            Self::UpperLetter => "upperLetter",
+        };
+        if n == 0 {
+            return "0".to_string();
+        }
+        crate::numbering::format_counter(n as i64, fmt)
+    }
+}
+
+/// Dynamic page number context for resolving `PAGE`, `NUMPAGES`, and `SECTIONPAGES` fields during layout.
 #[derive(Debug, Clone, Copy)]
 pub struct FieldEvalContext {
     pub page_number: usize,
     pub total_pages: usize,
+    pub section_pages: usize,
+    pub page_num_format: PageNumFormat,
+}
+
+impl FieldEvalContext {
+    pub fn format_field(self, kind: DynamicFieldKind) -> String {
+        match kind {
+            DynamicFieldKind::PageNumber => self.page_num_format.format_number(self.page_number),
+            DynamicFieldKind::NumPages => self.total_pages.to_string(),
+            DynamicFieldKind::SectionPages => self.section_pages.to_string(),
+        }
+    }
 }
 
 /// Shaped `<w:ruby>` phonetic guide placed inline on a paragraph baseline.
@@ -60,6 +109,25 @@ pub struct PlacedKashidaBar {
     pub color: RgbColor,
 }
 
+/// Shaped East Asian two-lines-in-one (`<w:eastAsianLayout w:combine="1"/>`) block.
+#[derive(Debug, Clone)]
+pub struct PlacedCombinedText {
+    pub width_pt: f64,
+    pub open_bracket: Option<ShapedSegment>,
+    pub close_bracket: Option<ShapedSegment>,
+    pub top_segments: Vec<ShapedSegment>,
+    pub bottom_segments: Vec<ShapedSegment>,
+    pub inner_x_offset_pt: f64,
+    pub top_x_offset_pt: f64,
+    pub bottom_x_offset_pt: f64,
+    pub top_raise_pt: f64,
+    pub bottom_drop_pt: f64,
+    pub ascent_pt: f64,
+    pub descent_pt: f64,
+    pub single_pt: f64,
+    pub base_size_pt: f64,
+}
+
 /// Visual item placed at an exact horizontal offset `x_pt` relative to the paragraph's content origin.
 #[derive(Debug, Clone)]
 pub enum PlacedInline {
@@ -68,6 +136,7 @@ pub enum PlacedInline {
     Image(InlineImageIR),
     Composite(InlineCompositeIR),
     Ruby(PlacedRuby),
+    CombinedText(PlacedCombinedText),
     Math(MeasuredMathBox),
     /// Zero-width review/comment anchor placed at `(x, baseline_y)`.
     ReviewAnchor(usize),
@@ -102,6 +171,8 @@ pub struct LaidOutLine {
     pub items: Vec<(f64, PlacedInline)>,
     /// Extra vertical jump applied before placing this line (e.g. clearing a `wrapTopAndBottom` float).
     pub y_skip_before_pt: f64,
+    /// True when `y_skip_before_pt` came from an explicit `<w:br w:type="textWrapping" w:clear="..."/>`.
+    pub y_skip_from_clear_break: bool,
     /// Total vertical advance of this line slot in points.
     pub height_pt: f64,
     /// Visual ink box height (excluding trailing `Auto(mult > 1.0)` extra leading below the last line on a page).
@@ -110,6 +181,10 @@ pub struct LaidOutLine {
     pub baseline_offset_pt: f64,
     /// Maximum visual ink descent below baseline (for borders/clipping).
     pub max_descent_pt: f64,
+    /// Extra top line-spacing padding above the natural glyph ascent (suppressed by `<w:suppressTopSpacing/>`).
+    pub top_extra_lead_pt: f64,
+    /// Extra bottom line-spacing padding below the natural glyph descent (suppressed by `<w:suppressBottomSpacing/>`).
+    pub bot_extra_lead_pt: f64,
     /// True if an explicit `<w:br w:type="page"/>` terminated this line.
     pub ends_with_page_break: bool,
     /// True if an explicit `<w:br w:type="column"/>` terminated this line.
@@ -164,6 +239,7 @@ enum AtomicToken {
         space_count: usize,
         shrinkable_count: usize,
         shrinkable_w_pt: f64,
+        is_ideographic: bool,
     },
     Tab {
         style: ResolvedRunStyle,
@@ -178,8 +254,11 @@ enum AtomicToken {
     Image(InlineImageIR),
     Composite(InlineCompositeIR),
     Ruby(PlacedRuby),
+    CombinedText(PlacedCombinedText),
     Math(MeasuredMathBox),
     ForcedLineBreak,
+    ForcedStyledLineBreak(Box<ResolvedRunStyle>),
+    ForcedClearBreak(LineBreakClear),
     ForcedColumnBreak,
     ForcedPageBreak,
     ReviewAnchor(usize),
@@ -207,10 +286,13 @@ impl AtomicToken {
             Self::Image(img) => img.width_pt,
             Self::Composite(comp) => comp.width_pt,
             Self::Ruby(rb) => rb.width_pt,
+            Self::CombinedText(cb) => cb.width_pt,
             Self::Math(m) => m.width_pt,
             Self::Tab { .. }
             | Self::PositionalTab { .. }
             | Self::ForcedLineBreak
+            | Self::ForcedStyledLineBreak(_)
+            | Self::ForcedClearBreak(_)
             | Self::ForcedColumnBreak
             | Self::ForcedPageBreak
             | Self::ReviewAnchor(_) => 0.0,
@@ -255,10 +337,13 @@ pub fn layout_paragraph_lines_from_token(
         return vec![LaidOutLine {
             items: Vec::new(),
             y_skip_before_pt: 0.0,
+            y_skip_from_clear_break: false,
             height_pt: h,
             visual_height_pt: h,
             baseline_offset_pt: half_slot_pt,
             max_descent_pt: half_slot_pt,
+            top_extra_lead_pt: 0.0,
+            bot_extra_lead_pt: 0.0,
             ends_with_page_break: false,
             ends_with_column_break: false,
             token_end: 0,
@@ -279,8 +364,17 @@ pub fn layout_paragraph_lines_from_token(
         && para.doc_grid_char_delta_pt.abs() < 1e-4
         && !matches!(para.line_spacing, LineSpacingRule::Exact(_));
     let mut tokens = tokenize_paragraph(para, avail_width_pt, settings, pool, math_measurer, field_ctx);
-    if compress_cjk {
-        apply_cjk_punct_pair_compression(&mut tokens, settings.theme_east_asia_is_ja);
+    let kern_punct_pairs = !compress_cjk
+        && settings.use_fe_layout
+        && !settings.no_punctuation_kerning
+        && !para.bidi
+        && para.doc_grid_char_delta_pt.abs() < 1e-4;
+    if compress_cjk || kern_punct_pairs {
+        apply_cjk_punct_pair_compression(
+            &mut tokens,
+            settings.theme_east_asia_is_ja,
+            !compress_cjk,
+        );
     }
 
     let marker_placement = if start_token == 0 {
@@ -304,15 +398,18 @@ pub fn layout_paragraph_lines_from_token(
         if start_token > 0 {
             return Vec::new();
         }
-        let (h, vis_h, base, desc) =
-            compute_word_line_vertical(&[], 0, para, settings);
+        let (h, vis_h, base, desc, top_lead, bot_lead) =
+            compute_word_line_vertical(&[], 0, para, settings, None);
         return vec![LaidOutLine {
             items: Vec::new(),
             y_skip_before_pt: 0.0,
+            y_skip_from_clear_break: false,
             height_pt: h,
             visual_height_pt: vis_h,
             baseline_offset_pt: base,
             max_descent_pt: desc,
+            top_extra_lead_pt: top_lead,
+            bot_extra_lead_pt: bot_lead,
             ends_with_page_break: false,
             ends_with_column_break: false,
             token_end: 0,
@@ -352,22 +449,19 @@ pub fn layout_paragraph_lines_from_token(
         // Negative indents are valid in Word (e.g. outdented running headers or margin labels).
         // Under `<w:bidi/>`, OOXML `w:left`/`w:start` and `firstLine`/`hanging` measure from the
         // right edge while `w:right`/`w:end` measures from the left edge.
+        let eff_first_line = if is_first_line {
+            effective_first_line_indent_pt(para, &tokens, avail_width_pt, eff_ind_right)
+        } else {
+            0.0
+        };
         let (line_left_pt, mut line_max_x, mut raw_line_max_x) = if para.bidi {
-            let right_ind = if is_first_line {
-                para.ind_left_pt + para.ind_first_line_pt
-            } else {
-                para.ind_left_pt
-            };
+            let right_ind = para.ind_left_pt + eff_first_line;
             let left_pt = para.ind_right_pt;
             let raw_r = avail_width_pt - right_ind;
             let right_pt = raw_r.max(left_pt + 12.0);
             (left_pt, right_pt, raw_r)
         } else {
-            let left_pt = if is_first_line {
-                para.ind_left_pt + para.ind_first_line_pt
-            } else {
-                para.ind_left_pt
-            };
+            let left_pt = para.ind_left_pt + eff_first_line;
             let raw_r = avail_width_pt - eff_ind_right;
             let right_pt = raw_r.max(left_pt + 12.0);
             (left_pt, right_pt, raw_r)
@@ -384,8 +478,10 @@ pub fn layout_paragraph_lines_from_token(
                     .list_marker
                     .as_ref()
                     .map_or(MarkerSuffixKind::Tab, |m| m.suffix);
+                let skip_list_hang =
+                    settings.skip_hanging_numbering_tab || para.hanging_tab_cleared;
                 if para.bidi {
-                    let anchor_r = avail_width_pt - (para.ind_left_pt + para.ind_first_line_pt);
+                    let anchor_r = avail_width_pt - (para.ind_left_pt + eff_first_line);
                     let marker_x = match mp.align {
                         MarkerAlignKind::Start => anchor_r - mp.width_pt,
                         MarkerAlignKind::Center => anchor_r - mp.width_pt * 0.5,
@@ -397,6 +493,8 @@ pub fn layout_paragraph_lines_from_token(
                         MarkerSuffixKind::Tab => resolve_list_tab_x(
                             after_marker_from_right,
                             para.ind_left_pt,
+                            eff_first_line,
+                            skip_list_hang,
                             &para.tabs,
                             settings.default_tab_stop_pt,
                         ),
@@ -417,12 +515,22 @@ pub fn layout_paragraph_lines_from_token(
                     let after_marker_x = marker_x + mp.width_pt;
                     match suffix {
                         MarkerSuffixKind::Tab => {
-                            cur_x = resolve_list_tab_x(
+                            let tab_x = resolve_list_tab_x(
                                 after_marker_x,
                                 para.ind_left_pt,
+                                eff_first_line,
+                                skip_list_hang,
                                 &para.tabs,
                                 settings.default_tab_stop_pt,
                             );
+                            if matches!(para.align, ParaAlign::Center | ParaAlign::Right)
+                                && tab_x > line_max_x - 1.0
+                                && after_marker_x + para.p_mark_style.size_pt * 0.25 < line_max_x
+                            {
+                                cur_x = after_marker_x + para.p_mark_style.size_pt * 0.25;
+                            } else {
+                                cur_x = tab_x;
+                            }
                         }
                         MarkerSuffixKind::Space => {
                             cur_x = after_marker_x + para.p_mark_style.size_pt * 0.25;
@@ -451,21 +559,32 @@ pub fn layout_paragraph_lines_from_token(
         let mut ended_mandatory = false;
         let mut ended_page_break = false;
         let mut ended_column_break = false;
+        let mut line_br_style: Option<ResolvedRunStyle> = None;
         let mut active_non_left_tab: Option<(TabAlignKind, f64, f64)> = None;
 
         while cursor < tokens.len() {
             let mut tok = tokens[cursor].clone();
-            if compress_cjk
+            if ((compress_cjk
                 && !(settings.theme_east_asia_is_ja
                     && settings.compatibility_mode >= 15
-                    && is_first_line)
+                    && is_first_line))
+                || para.top_line_punct)
                 && line_tokens.is_empty()
                 && acc_w == 0.0
             {
                 compress_line_start_opening_cjk(&mut tok, settings.theme_east_asia_is_ja);
             }
             match tok {
-                AtomicToken::ForcedLineBreak => {
+                AtomicToken::ForcedLineBreak | AtomicToken::ForcedClearBreak(_) => {
+                    cursor += 1;
+                    ended_mandatory = true;
+                    if cursor >= tokens.len() {
+                        trailing_blank_after_br = true;
+                    }
+                    break;
+                }
+                AtomicToken::ForcedStyledLineBreak(st) => {
+                    line_br_style = Some(*st);
                     cursor += 1;
                     ended_mandatory = true;
                     if cursor >= tokens.len() {
@@ -512,6 +631,11 @@ pub fn layout_paragraph_lines_from_token(
                     };
                     let logical_max_x = logical_origin_x + line_avail_w;
                     // Close any preceding non-left tab segment before resolving the next tab stop.
+                    let closed_non_left_tab_after_text = active_non_left_tab
+                        .as_ref()
+                        .is_some_and(|&(_, _, prev_acc)| {
+                            prev_acc > 1.0 && acc_w > prev_acc + 1.0 && para.list_marker.is_none()
+                        });
                     if let Some((prev_align, prev_stop_x, prev_acc)) = active_non_left_tab.take() {
                         match prev_align {
                             TabAlignKind::Right | TabAlignKind::Decimal => {
@@ -530,33 +654,58 @@ pub fn layout_paragraph_lines_from_token(
                             pos_pt: resolve_list_tab_x(
                                 abs_x,
                                 para.ind_left_pt,
+                                para.ind_first_line_pt,
+                                settings.skip_hanging_numbering_tab || para.hanging_tab_cleared,
                                 &para.tabs,
                                 settings.default_tab_stop_pt,
                             ),
                             align: TabAlignKind::Left,
                             leader: TabLeaderKind::None,
+                            is_num_tab: true,
                         }
                     } else {
                         resolve_tab_stop(
                             abs_x,
                             para.ind_left_pt,
                             para.ind_first_line_pt,
+                            settings.no_tab_hang_ind || para.hanging_tab_cleared,
                             &para.tabs,
                             settings.default_tab_stop_pt,
                         )
                     };
+                    let is_explicit_tab = !is_list_tab
+                        && para.tabs.iter().any(|t| {
+                            t.align != TabAlignKind::Clear && (t.pos_pt - stop.pos_pt).abs() < 0.1
+                        });
+                    // ECMA-376 §17.3.1.38: explicit custom tab stops placed past `right_indent`
+                    // (commonly used in TOC styles so body lines wrap before the page-number column)
+                    // may extend up to the column right margin (`avail_width_pt`).
+                    let tab_clamp_x = if is_explicit_tab && !para.bidi {
+                        avail_width_pt.max(logical_max_x)
+                    } else {
+                        logical_max_x
+                    };
                     if matches!(stop.align, TabAlignKind::Right | TabAlignKind::Decimal) {
-                        stop.pos_pt = stop.pos_pt.min(logical_max_x);
+                        stop.pos_pt = stop.pos_pt.min(tab_clamp_x);
                     }
 
-                    // Only a LEFT tab whose target start exceeds `logical_max_x` wraps to the next line.
+                    // Only a LEFT tab whose target start exceeds the effective tab clamp wraps to the next line.
                     // Right/Center/Decimal tabs align leftward/centered around `stop.pos_pt` (e.g. TOC page numbers
-                    // and right-aligned header fields placed right on `line_max_x`).
+                    // and right-aligned header fields placed right on `line_max_x` or past `right_indent`).
                     if matches!(stop.align, TabAlignKind::Left)
-                        && stop.pos_pt > logical_max_x + 1.0
+                        && stop.pos_pt > tab_clamp_x + 1.0
                         && !line_tokens.is_empty()
                     {
-                        cursor += 1;
+                        // When a tab follows a right/center/decimal leader tab at the right margin
+                        // (e.g. duplicated TOC PAGEREF fields), keep the tab for the continuation
+                        // line so MS Word renders the wrapped leader line rather than dropping it.
+                        let has_leader_tab = para
+                            .tabs
+                            .iter()
+                            .any(|t| t.leader != TabLeaderKind::None && t.align != TabAlignKind::Clear);
+                        if !(closed_non_left_tab_after_text && has_leader_tab) {
+                            cursor += 1;
+                        }
                         break;
                     }
 
@@ -627,7 +776,7 @@ pub fn layout_paragraph_lines_from_token(
                         Some((TabAlignKind::Right | TabAlignKind::Decimal, stop_x, acc_at_tab)) => {
                             let seg_w = (acc_w - acc_at_tab) + width_pt;
                             if !para.bidi {
-                                let eff_stop_x = stop_x.min(line_max_x);
+                                let eff_stop_x = stop_x.min(avail_width_pt.max(line_max_x));
                                 let avail_to_stop =
                                     (eff_stop_x - (text_start_x + acc_at_tab)).max(0.0);
                                 seg_w <= avail_to_stop + 1e-3
@@ -643,7 +792,12 @@ pub fn layout_paragraph_lines_from_token(
                         }
                         Some((TabAlignKind::Center, stop_x, acc_at_tab)) => {
                             let seg_w = (acc_w - acc_at_tab) + width_pt;
-                            stop_x + seg_w * 0.5 <= line_max_x + 1.0
+                            let center_edge = if stop_x > line_max_x + 0.5 {
+                                avail_width_pt.max(line_max_x)
+                            } else {
+                                line_max_x
+                            };
+                            stop_x + seg_w * 0.5 <= center_edge + 1.0
                         }
                         _ => false,
                     };
@@ -826,6 +980,7 @@ pub fn layout_paragraph_lines_from_token(
                     let has_visible_content = line_tokens.iter().any(|t| !t.is_non_visual());
                     let has_leading_spaces_only = !has_visible_content
                         && lines.is_empty()
+                        && marker_on_this_line.is_none()
                         && acc_w > 1e-3
                         && width_pt <= line_avail_w + 1e-3
                         && line_tokens
@@ -852,9 +1007,18 @@ pub fn layout_paragraph_lines_from_token(
                                     }
                                 )
                                 && (line_avail_w - acc_w) >= style.size_pt * 1.5));
-                    if (!has_visible_content || is_stuck_oversized_cluster)
-                        && para.word_wrap
+                    let allow_char_wrap_here = !para.word_wrap
+                        && has_visible_content
+                        && (line_avail_w - acc_w) > 1e-3;
+                    let keep_short_narrow_cell_label = para.in_table
+                        && is_first_line
+                        && eff_first_line == 0.0
+                        && para.ind_first_line_pt > 0.0
+                        && tokens.len() == 1
+                        && raw_text.chars().count() <= 2;
+                    if (!has_visible_content || is_stuck_oversized_cluster || allow_char_wrap_here)
                         && raw_text.chars().count() > 1
+                        && !keep_short_narrow_cell_label
                     {
                         let lvl = tok.bidi_level(u8::from(para.bidi));
                         let split_budget = if !has_visible_content {
@@ -872,6 +1036,7 @@ pub fn layout_paragraph_lines_from_token(
                             rtl,
                             lvl,
                             split_budget,
+                            allow_char_wrap_here && has_visible_content && !is_stuck_oversized_cluster,
                             pool,
                         ) {
                             line_tokens.push(pref_tok);
@@ -882,13 +1047,41 @@ pub fn layout_paragraph_lines_from_token(
 
                     let is_unbreakable_closing_punct = has_visible_content
                         && is_entire_line_non_breaking_with(&line_tokens, &tok)
-                        && matches!(
+                        && (matches!(
                             raw_text.as_str(),
                             ")" | "]" | "}" | "," | "." | ";" | ":" | "!" | "?"
-                        );
+                        ) || (para.in_table
+                            && is_first_line
+                            && eff_first_line == 0.0
+                            && para.ind_first_line_pt > 0.0
+                            && tokens.len() == 2
+                            && cursor == 1
+                            && raw_text.chars().count() == 1));
                     if !has_visible_content || is_unbreakable_closing_punct {
+                        acc_w += width_pt;
+                        trailing_sp_w = 0.0;
                         line_tokens.push(tok);
                         cursor += 1;
+                        let next_is_attached_punct = matches!(
+                            tokens.get(cursor),
+                            Some(next_tok @ AtomicToken::Word { raw_text: nt, .. })
+                                if (matches!(
+                                    nt.as_str(),
+                                    ")" | "]" | "}" | "," | "." | ";" | ":" | "!" | "?"
+                                ) || (para.in_table
+                                    && is_first_line
+                                    && eff_first_line == 0.0
+                                    && para.ind_first_line_pt > 0.0
+                                    && tokens.len() == 2
+                                    && cursor == 1
+                                    && nt.chars().count() == 1))
+                                    && line_tokens
+                                        .last()
+                                        .is_some_and(|prev| !can_break_between(prev, next_tok))
+                        );
+                        if next_is_attached_punct {
+                            continue;
+                        }
                     } else if active_non_left_tab.is_none()
                         && line_tokens.len() >= 2
                         && line_tokens.iter().all(|t| {
@@ -924,6 +1117,7 @@ pub fn layout_paragraph_lines_from_token(
                 AtomicToken::Image(_)
                 | AtomicToken::Composite(_)
                 | AtomicToken::Ruby(_)
+                | AtomicToken::CombinedText(_)
                 | AtomicToken::Math(_) => {
                     let w = tok.natural_width();
                     let cand_w = acc_w + w;
@@ -931,7 +1125,7 @@ pub fn layout_paragraph_lines_from_token(
                         Some((TabAlignKind::Right | TabAlignKind::Decimal, stop_x, acc_at_tab)) => {
                             let seg_w = (acc_w - acc_at_tab) + w;
                             if !para.bidi {
-                                let eff_stop_x = stop_x.min(line_max_x);
+                                let eff_stop_x = stop_x.min(avail_width_pt.max(line_max_x));
                                 let avail_to_stop =
                                     (eff_stop_x - (text_start_x + acc_at_tab)).max(0.0);
                                 seg_w <= avail_to_stop + 1e-3
@@ -947,7 +1141,12 @@ pub fn layout_paragraph_lines_from_token(
                         }
                         Some((TabAlignKind::Center, stop_x, acc_at_tab)) => {
                             let seg_w = (acc_w - acc_at_tab) + w;
-                            stop_x + seg_w * 0.5 <= line_max_x + 1.0
+                            let center_edge = if stop_x > line_max_x + 0.5 {
+                                avail_width_pt.max(line_max_x)
+                            } else {
+                                line_max_x
+                            };
+                            stop_x + seg_w * 0.5 <= center_edge + 1.0
                         }
                         _ => false,
                     };
@@ -1013,11 +1212,17 @@ pub fn layout_paragraph_lines_from_token(
                         trailing_sp_w = 0.0;
                         line_tokens.push(tok);
                         cursor += 1;
-                        let followed_by_tab = matches!(
+                        let followed_by_tab_or_br = matches!(
                             tokens.get(cursor),
-                            Some(AtomicToken::PositionalTab { .. } | AtomicToken::Tab { .. })
+                            Some(
+                                AtomicToken::PositionalTab { .. }
+                                    | AtomicToken::Tab { .. }
+                                    | AtomicToken::ForcedLineBreak
+                                    | AtomicToken::ForcedStyledLineBreak(_)
+                                    | AtomicToken::ForcedClearBreak(_)
+                            )
                         );
-                        if is_disp && !followed_by_tab {
+                        if is_disp && !followed_by_tab_or_br {
                             ended_mandatory = true;
                             break;
                         }
@@ -1039,15 +1244,18 @@ pub fn layout_paragraph_lines_from_token(
             }
         }
 
-        let mut trimmed_spaces: Vec<AtomicToken> = Vec::new();
-        while line_tokens.last().is_some_and(AtomicToken::is_trailing_space) {
-            if let Some(sp) = line_tokens.pop() {
-                trimmed_spaces.push(sp);
-            }
-        }
         let is_last_line =
             (cursor >= tokens.len() && !trailing_blank_after_br && !trailing_blank_after_col_br)
                 || ended_mandatory;
+        let mut trimmed_spaces: Vec<AtomicToken> = Vec::new();
+        trim_trailing_line_spaces(
+            &mut line_tokens,
+            line_avail_w,
+            acc_w,
+            para.align,
+            is_last_line,
+            Some(&mut trimmed_spaces),
+        );
         let metric_only_spaces: &[AtomicToken] = if line_tokens.is_empty() && !is_last_line {
             &trimmed_spaces
         } else {
@@ -1068,6 +1276,7 @@ pub fn layout_paragraph_lines_from_token(
                             &mut line_tokens[..last_idx],
                             body_over,
                             settings.theme_east_asia_is_ja,
+                            settings.compress_cjk_kana,
                         );
                     }
                 } else if raw_w > line_avail_w + 1e-3 {
@@ -1075,13 +1284,14 @@ pub fn layout_paragraph_lines_from_token(
                         &mut line_tokens,
                         raw_w - line_avail_w,
                         settings.theme_east_asia_is_ja,
+                        settings.compress_cjk_kana,
                     );
                 }
             }
         }
 
         let justify_this_line = (para.align == ParaAlign::Justify && !is_last_line)
-            || para.align == ParaAlign::Distribute;
+            || (para.align == ParaAlign::Distribute && (!para.thai_distribute || !is_last_line));
 
         let mut laid_out = position_line_items(
             para,
@@ -1096,6 +1306,7 @@ pub fn layout_paragraph_lines_from_token(
             justify_this_line,
             ended_page_break,
             ended_column_break,
+            line_br_style.as_ref(),
         );
         laid_out.token_end = cursor;
         lines.push(laid_out);
@@ -1141,6 +1352,7 @@ fn position_line_items(
     justify: bool,
     ends_with_page_break: bool,
     ends_with_column_break: bool,
+    br_run_style: Option<&ResolvedRunStyle>,
 ) -> LaidOutLine {
     let mut items: Vec<(f64, PlacedInline)> = Vec::new();
     let mut metric_probe_items: Vec<PlacedInline> = Vec::new();
@@ -1188,17 +1400,21 @@ fn position_line_items(
                             pos_pt: resolve_list_tab_x(
                                 cur_from_right,
                                 para.ind_left_pt,
+                                para.ind_first_line_pt,
+                                settings.skip_hanging_numbering_tab || para.hanging_tab_cleared,
                                 &para.tabs,
                                 settings.default_tab_stop_pt,
                             ),
                             align: TabAlignKind::Left,
                             leader: TabLeaderKind::None,
+                            is_num_tab: true,
                         }
                     } else {
                         resolve_tab_stop(
                             cur_from_right,
                             para.ind_left_pt,
                             para.ind_first_line_pt,
+                            settings.no_tab_hang_ind || para.hanging_tab_cleared,
                             &para.tabs,
                             settings.default_tab_stop_pt,
                         )
@@ -1226,6 +1442,7 @@ fn position_line_items(
                             pos_pt,
                             align: *align,
                             leader: *leader,
+                            is_num_tab: false,
                         },
                         style,
                     ))
@@ -1322,17 +1539,21 @@ fn position_line_items(
                             pos_pt: resolve_list_tab_x(
                                 cur_x,
                                 para.ind_left_pt,
+                                para.ind_first_line_pt,
+                                settings.skip_hanging_numbering_tab || para.hanging_tab_cleared,
                                 &para.tabs,
                                 settings.default_tab_stop_pt,
                             ),
                             align: TabAlignKind::Left,
                             leader: TabLeaderKind::None,
+                            is_num_tab: true,
                         }
                     } else {
                         resolve_tab_stop(
                             cur_x,
                             para.ind_left_pt,
                             para.ind_first_line_pt,
+                            settings.no_tab_hang_ind || para.hanging_tab_cleared,
                             &para.tabs,
                             settings.default_tab_stop_pt,
                         )
@@ -1357,6 +1578,7 @@ fn position_line_items(
                             pos_pt,
                             align: *align,
                             leader: *leader,
+                            is_num_tab: false,
                         },
                         style,
                     ))
@@ -1383,8 +1605,22 @@ fn position_line_items(
                     chunk_end += 1;
                 }
 
+                let is_explicit_tab = matches!(
+                    line_tokens[idx],
+                    AtomicToken::Tab {
+                        is_list_tab: false,
+                        ..
+                    }
+                ) && para.tabs.iter().any(|t| {
+                    t.align != TabAlignKind::Clear && (t.pos_pt - stop.pos_pt).abs() < 0.1
+                });
                 let eff_stop_pos = if matches!(stop.align, TabAlignKind::Right | TabAlignKind::Decimal) {
-                    stop.pos_pt.min(line_max_x)
+                    let clamp_x = if is_explicit_tab && !para.bidi {
+                        avail_width_pt.max(line_max_x)
+                    } else {
+                        line_max_x
+                    };
+                    stop.pos_pt.min(clamp_x)
                 } else {
                     stop.pos_pt
                 };
@@ -1417,11 +1653,17 @@ fn position_line_items(
                     let unit_w: f64 = unit_segs.iter().map(|s| s.width_pt).sum();
                     if unit_w > 0.5 {
                         let span = target_start_x - cur_x;
-                        let count = ((span / unit_w).floor() as usize).min(256);
+                        let (eff_span, dot_end_x) =
+                            if stop.leader == TabLeaderKind::Dot && span > unit_w * 3.0 {
+                                ((span - 2.0 * unit_w).max(0.0), target_start_x - unit_w)
+                            } else {
+                                (span, target_start_x)
+                            };
+                        let count = ((eff_span / unit_w).floor() as usize).min(256);
                         if count > 0 {
                             let leader_str = one.repeat(count);
                             let l_segs = shape_text_run(pool, &leader_str, style, false);
-                            let mut lx = target_start_x - (count as f64 * unit_w);
+                            let mut lx = dot_end_x - (count as f64 * unit_w);
                             for s in l_segs {
                                 let sw = s.width_pt;
                                 metric_probe_items.push(PlacedInline::Text(s.clone()));
@@ -1521,6 +1763,27 @@ fn position_line_items(
                 idx = chunk_end;
             }
         }
+        // ECMA-376 §17.3.1.13: centered or right-aligned lines containing only default
+        // left `<w:tab/>` characters (without explicit custom/positional/list/leader tabs)
+        // align the full tabbed line extent within the column.
+        if matches!(para.align, ParaAlign::Center | ParaAlign::Right)
+            && !para.bidi
+            && para.tabs.iter().all(|t| t.align == TabAlignKind::Clear || t.is_num_tab)
+            && line_tokens
+                .iter()
+                .all(|t| !matches!(t, AtomicToken::PositionalTab { .. } | AtomicToken::Tab { is_list_tab: true, .. }))
+        {
+            let shift = match para.align {
+                ParaAlign::Center => ((line_max_x - cur_x) * 0.5).max(0.0),
+                ParaAlign::Right => (line_max_x - cur_x).max(0.0),
+                _ => 0.0,
+            };
+            if shift > 0.05 {
+                for (ix, _) in &mut items {
+                    *ix += shift;
+                }
+            }
+        }
     } else {
         let natural_w: f64 = line_tokens.iter().map(AtomicToken::natural_width).sum();
         let avail_w = (line_max_x - text_start_x).max(0.0);
@@ -1541,8 +1804,39 @@ fn position_line_items(
         }
 
         let (effective_tokens, effective_natural_w) = (line_tokens, natural_w);
+        let distribute_intra_clusters = para.align == ParaAlign::Distribute
+            && avail_w > effective_natural_w + 0.5
+            && ((para.thai_distribute && justify)
+                || (!para.thai_distribute && total_spaces == 0 && effective_tokens.len() == 1));
 
-        let (mut cur_x, delta_per_space, inter_token_gap) = if justify && total_spaces > 0 {
+        let cjk_justify_gaps: Vec<bool> = if para.align == ParaAlign::Justify
+            && justify
+            && !para.bidi
+            && avail_w > effective_natural_w + 0.5
+            && effective_tokens.len() > 1
+        {
+            let flags: Vec<bool> = (0..effective_tokens.len() - 1)
+                .map(|ti| is_cjk_justify_boundary(&effective_tokens[ti], &effective_tokens[ti + 1]))
+                .collect();
+            let cjk_cnt = flags.iter().filter(|&&b| b).count();
+            if cjk_cnt >= 3 { flags } else { Vec::new() }
+        } else {
+            Vec::new()
+        };
+        let cjk_gap_count = cjk_justify_gaps.iter().filter(|&&b| b).count();
+
+        let (mut cur_x, delta_per_space, inter_token_gap, cjk_gap_pt) = if distribute_intra_clusters {
+            (text_start_x, 0.0, 0.0, 0.0)
+        } else if justify && cjk_gap_count > 0 {
+            let diff = avail_w - effective_natural_w;
+            if diff < 0.0 && total_spaces > 0 {
+                (text_start_x, diff / (total_spaces as f64), 0.0, 0.0)
+            } else {
+                let total_slots = (total_spaces + cjk_gap_count) as f64;
+                let per_slot = (diff / total_slots).max(0.0);
+                (text_start_x, per_slot, 0.0, per_slot)
+            }
+        } else if justify && total_spaces > 0 {
             let hang_w = if effective_natural_w > avail_w
                 && allows_legacy_ascii_overhang(para, settings)
             {
@@ -1560,12 +1854,16 @@ fn position_line_items(
             } else {
                 raw_delta
             };
-            (text_start_x, clamped, 0.0)
-        } else if para.align == ParaAlign::Distribute && effective_tokens.len() > 1 && avail_w > effective_natural_w + 0.5 {
+            (text_start_x, clamped, 0.0, 0.0)
+        } else if para.align == ParaAlign::Distribute
+            && (!para.thai_distribute || justify)
+            && effective_tokens.len() > 1
+            && avail_w > effective_natural_w + 0.5
+        {
             // CJK / East Asian `w:jc="distribute"` spreads characters evenly across the line width
             // even when there are zero ASCII spaces between ideographs.
             let diff = avail_w - effective_natural_w;
-            (text_start_x, 0.0, diff / ((effective_tokens.len() - 1) as f64))
+            (text_start_x, 0.0, diff / ((effective_tokens.len() - 1) as f64), 0.0)
         } else {
             let shift = match para.align {
                 ParaAlign::Center => ((avail_w - effective_natural_w) * 0.5).max(0.0),
@@ -1579,7 +1877,50 @@ fn position_line_items(
                     }
                 }
             };
-            (text_start_x + shift, 0.0, 0.0)
+            // MS Word aligns the list marker together with the first line's text under
+            // centered or opposite-edge justification so marker + suffix + heading form
+            // one unified aligned line.
+            if marker_item_count > 0 {
+                let marker_shift = if para.bidi {
+                    match para.align {
+                        ParaAlign::Center => -((avail_w - effective_natural_w) * 0.5).max(0.0),
+                        ParaAlign::Left => -(avail_w - effective_natural_w).max(0.0),
+                        _ => 0.0,
+                    }
+                } else {
+                    match para.align {
+                        ParaAlign::Center | ParaAlign::Right if !effective_tokens.is_empty() => shift,
+                        ParaAlign::Center | ParaAlign::Right => {
+                            let marker_end_x = items[..marker_item_count]
+                                .iter()
+                                .map(|(ix, it)| {
+                                    let w = match it {
+                                        PlacedInline::Text(seg) => seg.width_pt,
+                                        _ => 0.0,
+                                    };
+                                    *ix + w
+                                })
+                                .fold(f64::NEG_INFINITY, f64::max);
+                            if marker_end_x.is_finite() {
+                                match para.align {
+                                    ParaAlign::Center => ((line_max_x - marker_end_x) * 0.5).max(0.0),
+                                    ParaAlign::Right => (line_max_x - marker_end_x).max(0.0),
+                                    _ => 0.0,
+                                }
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => 0.0,
+                    }
+                };
+                if marker_shift.abs() > 1e-4 {
+                    for (ix, _) in &mut items[..marker_item_count] {
+                        *ix += marker_shift;
+                    }
+                }
+            }
+            (text_start_x + shift, 0.0, 0.0, 0.0)
         };
 
         let has_rtl = para.bidi
@@ -1631,10 +1972,17 @@ fn position_line_items(
                     &mut items,
                     &mut metric_probe_items,
                 );
-                if ti + 1 < effective_tokens.len() && inter_token_gap > 0.0 {
-                    cur_x += inter_token_gap;
+                if ti + 1 < effective_tokens.len() {
+                    if inter_token_gap > 0.0 {
+                        cur_x += inter_token_gap;
+                    } else if cjk_gap_pt > 0.0 && cjk_justify_gaps.get(ti).copied().unwrap_or(false) {
+                        cur_x += cjk_gap_pt;
+                    }
                 }
             }
+        }
+        if distribute_intra_clusters {
+            distribute_line_clusters(&mut items, text_start_x, avail_w);
         }
     }
 
@@ -1687,17 +2035,20 @@ fn position_line_items(
         }
     }
 
-    let (height_pt, visual_height_pt, baseline_offset_pt, max_descent_pt) =
-        compute_word_line_vertical(&metric_probe_items, marker_item_count, para, settings);
+    let (height_pt, visual_height_pt, baseline_offset_pt, max_descent_pt, top_extra_lead_pt, bot_extra_lead_pt) =
+        compute_word_line_vertical(&metric_probe_items, marker_item_count, para, settings, br_run_style);
 
     let has_revision = placed_items_have_revision(&items);
     LaidOutLine {
         items,
         y_skip_before_pt: 0.0,
+        y_skip_from_clear_break: false,
         height_pt,
         visual_height_pt,
         baseline_offset_pt,
         max_descent_pt,
+        top_extra_lead_pt,
+        bot_extra_lead_pt,
         ends_with_page_break,
         ends_with_column_break,
         token_end: 0,
@@ -1734,7 +2085,9 @@ pub fn compute_line_horizontal_slots(
         if ex.wrap_mode == WrapMode::None {
             continue;
         }
-        let eff_bot = if ex.wrap_mode == WrapMode::TopAndBottom {
+        let is_full_width_block =
+            ex.x_left_pt <= abs_l + MIN_SLOT_W_PT && ex.x_right_pt >= abs_r - MIN_SLOT_W_PT;
+        let eff_bot = if ex.wrap_mode == WrapMode::TopAndBottom || is_full_width_block {
             tb_band_bot
         } else {
             band_bot
@@ -1831,6 +2184,43 @@ pub fn compute_line_horizontal_slots(
     }
 }
 
+/// Computes the vertical coordinate immediately below floats cleared by
+/// `<w:br w:type="textWrapping" w:clear="left|right|all"/>` (ECMA-376 §17.3.3.1).
+fn compute_clear_floats_y(
+    clear: LineBreakClear,
+    col_x: f64,
+    base_left_rel: f64,
+    base_right_rel: f64,
+    cur_y: f64,
+    exclusions: &[FloatExclusion],
+) -> f64 {
+    if clear == LineBreakClear::None {
+        return cur_y;
+    }
+    let abs_l = col_x + base_left_rel;
+    let abs_r = col_x + base_right_rel;
+    let abs_mid = (abs_l + abs_r) * 0.5;
+    let mut target_y = cur_y;
+    for ex in exclusions {
+        if ex.wrap_mode == WrapMode::None || ex.y_bottom_pt <= cur_y + 0.05 {
+            continue;
+        }
+        if ex.x_right_pt <= abs_l + 0.5 || ex.x_left_pt >= abs_r - 0.5 {
+            continue;
+        }
+        let matches_side = match clear {
+            LineBreakClear::All => true,
+            LineBreakClear::Left => ex.x_left_pt < abs_mid,
+            LineBreakClear::Right => ex.x_right_pt > abs_mid,
+            LineBreakClear::None => false,
+        };
+        if matches_side {
+            target_y = target_y.max(ex.y_bottom_pt);
+        }
+    }
+    target_y
+}
+
 /// Breaks a [`ParagraphIR`] into [`LaidOutLine`]s while flowing around active page [`FloatExclusion`]s.
 ///
 /// Falls back to zero-overhead [`layout_paragraph_lines`] when no exclusion intersects the column.
@@ -1903,10 +2293,13 @@ pub fn layout_paragraph_lines_with_floats_from_token(
         return vec![LaidOutLine {
             items: Vec::new(),
             y_skip_before_pt: 0.0,
+            y_skip_from_clear_break: false,
             height_pt: h,
             visual_height_pt: h,
             baseline_offset_pt: half_slot_pt,
             max_descent_pt: half_slot_pt,
+            top_extra_lead_pt: 0.0,
+            bot_extra_lead_pt: 0.0,
             ends_with_page_break: false,
             ends_with_column_break: false,
             token_end: 0,
@@ -1927,8 +2320,17 @@ pub fn layout_paragraph_lines_with_floats_from_token(
         && para.doc_grid_char_delta_pt.abs() < 1e-4
         && !matches!(para.line_spacing, LineSpacingRule::Exact(_));
     let mut tokens = tokenize_paragraph(para, avail_width_pt, settings, pool, math_measurer, field_ctx);
-    if compress_cjk {
-        apply_cjk_punct_pair_compression(&mut tokens, settings.theme_east_asia_is_ja);
+    let kern_punct_pairs = !compress_cjk
+        && settings.use_fe_layout
+        && !settings.no_punctuation_kerning
+        && !para.bidi
+        && para.doc_grid_char_delta_pt.abs() < 1e-4;
+    if compress_cjk || kern_punct_pairs {
+        apply_cjk_punct_pair_compression(
+            &mut tokens,
+            settings.theme_east_asia_is_ja,
+            !compress_cjk,
+        );
     }
     let marker_placement = if start_token == 0 {
         para.list_marker.as_ref().and_then(|lm| {
@@ -1947,8 +2349,8 @@ pub fn layout_paragraph_lines_with_floats_from_token(
         None
     };
 
-    let (est_h, est_vis_h, est_base, est_desc) =
-        compute_word_line_vertical(&[], 0, para, settings);
+    let (est_h, est_vis_h, est_base, est_desc, est_top_lead, est_bot_lead) =
+        compute_word_line_vertical(&[], 0, para, settings, None);
 
     if start_token >= tokens.len() && marker_placement.is_none() {
         if start_token > 0 {
@@ -1979,10 +2381,13 @@ pub fn layout_paragraph_lines_with_floats_from_token(
         return vec![LaidOutLine {
             items: Vec::new(),
             y_skip_before_pt: (sim_y - start_y).max(0.0),
+            y_skip_from_clear_break: false,
             height_pt: est_h,
             visual_height_pt: est_vis_h,
             baseline_offset_pt: est_base,
             max_descent_pt: est_desc,
+            top_extra_lead_pt: est_top_lead,
+            bot_extra_lead_pt: est_bot_lead,
             ends_with_page_break: false,
             ends_with_column_break: false,
             token_end: 0,
@@ -2001,12 +2406,25 @@ pub fn layout_paragraph_lines_with_floats_from_token(
     let hyph_zone_pt = settings.hyphenation_zone_pt.max(0.0);
     let shrink_k = 2.0f64;
     let mut sim_y = start_y;
+    let mut pending_clear_y: Option<f64> = None;
+    let mut pending_y_skip_pt = 0.0f64;
+    let mut pending_skip_from_clear = false;
+    let mut retry_slots_override: Option<Vec<(f64, f64)>> = None;
+    let mut tall_line_retried = false;
 
     while cursor < tokens.len()
         || trailing_blank_after_br
         || trailing_blank_after_col_br
         || (lines.is_empty() && marker_pending)
     {
+        let line_start_cursor = cursor;
+        let line_start_marker_pending = marker_pending;
+        let line_start_trailing_br = trailing_blank_after_br;
+        let line_start_trailing_col_br = trailing_blank_after_col_br;
+        let line_start_pending_clear = pending_clear_y;
+        let line_start_pending_y_skip = pending_y_skip_pt;
+        let line_start_pending_skip_clear = pending_skip_from_clear;
+        let mut line_mutated_token: Option<(usize, AtomicToken)> = None;
         if cursor >= tokens.len() && trailing_blank_after_br {
             trailing_blank_after_br = false;
         }
@@ -2020,33 +2438,64 @@ pub fn layout_paragraph_lines_with_floats_from_token(
             )
             && cursor + 1 < tokens.len();
         let is_first_line = (start_token == 0 && lines.is_empty()) || (marker_pending && !leading_break_before_content);
+        let eff_first_line = if is_first_line {
+            effective_first_line_indent_pt(para, &tokens, avail_width_pt, eff_ind_right)
+        } else {
+            0.0
+        };
         let (base_left_rel, base_right_rel, base_raw_right_rel) = if para.bidi {
-            let right_ind = if is_first_line {
-                para.ind_left_pt + para.ind_first_line_pt
-            } else {
-                para.ind_left_pt
-            };
+            let right_ind = para.ind_left_pt + eff_first_line;
             let l = para.ind_right_pt;
             let raw_r = avail_width_pt - right_ind;
             let r = raw_r.max(l + 12.0);
             (l, r, raw_r)
         } else {
-            let l = if is_first_line {
-                para.ind_left_pt + para.ind_first_line_pt
-            } else {
-                para.ind_left_pt
-            };
+            let l = para.ind_left_pt + eff_first_line;
             let raw_r = avail_width_pt - eff_ind_right;
             let r = raw_r.max(l + 12.0);
             (l, r, raw_r)
         };
 
+        let orig_sim_y = sim_y;
+        let mut line_skip_from_clear = std::mem::take(&mut pending_skip_from_clear);
+        if let Some(cy) = pending_clear_y.take() {
+            if cy > sim_y + 0.05 && sim_y < col_bottom_y - 0.5 {
+                sim_y = cy;
+                line_skip_from_clear = true;
+            }
+        }
+        // A leading `<w:br w:type="textWrapping" w:clear="left|right|all"/>` at line start
+        // jumps vertically below active floats without synthesizing a blank line above them.
+        if let Some(&AtomicToken::ForcedClearBreak(ck)) = tokens.get(cursor) {
+            if sim_y < col_bottom_y - 0.5 {
+                let cy = compute_clear_floats_y(
+                    ck,
+                    col_x,
+                    base_left_rel,
+                    base_right_rel,
+                    sim_y,
+                    exclusions,
+                );
+                if cy > sim_y + 0.05 {
+                    cursor += 1;
+                    pending_y_skip_pt += cy - orig_sim_y;
+                    pending_skip_from_clear = true;
+                    sim_y = cy;
+                    if cursor >= tokens.len() {
+                        trailing_blank_after_br = true;
+                    }
+                    continue;
+                }
+            }
+        }
+
         let tb_check_h = match para.line_spacing {
             LineSpacingRule::Auto(mult) if mult > 1.2 => est_vis_h,
             _ => est_h,
         };
-        let orig_sim_y = sim_y;
-        let active_slots = if sim_y < col_bottom_y - 0.5 {
+        let active_slots = if let Some(forced_slots) = retry_slots_override.take() {
+            forced_slots
+        } else if sim_y < col_bottom_y - 0.5 {
             let mut resolved_slots = vec![(base_left_rel, base_right_rel)];
             for _ in 0..64 {
                 match compute_line_horizontal_slots(
@@ -2082,13 +2531,15 @@ pub fn layout_paragraph_lines_with_floats_from_token(
             vec![(base_left_rel, base_right_rel)]
         };
 
-        let y_skip_before_pt = (sim_y - orig_sim_y).max(0.0);
+        let y_skip_before_pt = (sim_y - orig_sim_y).max(0.0) + std::mem::take(&mut pending_y_skip_pt);
         let mut combined_items: Vec<(f64, PlacedInline)> = Vec::new();
         let mut combined_fns: Vec<i64> = Vec::new();
         let mut max_h = 0.0f64;
         let mut max_vis_h = 0.0f64;
         let mut max_base = 0.0f64;
         let mut max_desc = 0.0f64;
+        let mut max_top_lead = 0.0f64;
+        let mut max_bot_lead = 0.0f64;
         let mut any_page_break = false;
         let mut any_column_break = false;
 
@@ -2097,7 +2548,21 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                 break;
             }
             let mut slot_max_x = slot_r.max(slot_l + 8.0);
-            let mut cur_x = slot_l;
+            // ECMA-376 §17.3.1.12: when a left-side wrapping float pushes a paragraph's first line
+            // past its left indent, MS Word still applies positive `firstLine` indentation relative
+            // to the float's right edge rather than absorbing it into the float width.
+            let mut cur_x = if is_first_line
+                && slot_idx == 0
+                && !para.bidi
+                && para.list_marker.is_none()
+                && para.ind_first_line_pt > 0.5
+                && slot_l > base_left_rel + 0.5
+                && slot_l + para.ind_first_line_pt + 18.0 <= slot_max_x
+            {
+                slot_l + para.ind_first_line_pt
+            } else {
+                slot_l
+            };
             let mut line_tokens: Vec<AtomicToken> = Vec::new();
             let mut marker_on_this_slot: Option<(f64, Vec<ShapedSegment>)> = None;
 
@@ -2108,6 +2573,8 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                         .list_marker
                         .as_ref()
                         .map_or(MarkerSuffixKind::Tab, |m| m.suffix);
+                    let skip_list_hang =
+                        settings.skip_hanging_numbering_tab || para.hanging_tab_cleared;
                     if para.bidi {
                         let anchor_r = slot_max_x;
                         let marker_x = match mp.align {
@@ -2121,6 +2588,8 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                             MarkerSuffixKind::Tab => resolve_list_tab_x(
                                 after_marker_from_right,
                                 para.ind_left_pt,
+                                eff_first_line,
+                                skip_list_hang,
                                 &para.tabs,
                                 settings.default_tab_stop_pt,
                             ),
@@ -2140,12 +2609,22 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                         let after_marker_x = marker_x + mp.width_pt;
                         match suffix {
                             MarkerSuffixKind::Tab => {
-                                cur_x = resolve_list_tab_x(
+                                let tab_x = resolve_list_tab_x(
                                     after_marker_x,
                                     slot_l.max(para.ind_left_pt),
+                                    eff_first_line,
+                                    skip_list_hang,
                                     &para.tabs,
                                     settings.default_tab_stop_pt,
                                 );
+                                if matches!(para.align, ParaAlign::Center | ParaAlign::Right)
+                                    && tab_x > slot_max_x - 1.0
+                                    && after_marker_x + para.p_mark_style.size_pt * 0.25 < slot_max_x
+                                {
+                                    cur_x = after_marker_x + para.p_mark_style.size_pt * 0.25;
+                                } else {
+                                    cur_x = tab_x;
+                                }
                             }
                             MarkerSuffixKind::Space => {
                                 cur_x = after_marker_x + para.p_mark_style.size_pt * 0.25;
@@ -2189,15 +2668,17 @@ pub fn layout_paragraph_lines_with_floats_from_token(
             let mut ended_mandatory = false;
             let mut ended_page_break = false;
             let mut ended_column_break = false;
+            let mut slot_br_style: Option<ResolvedRunStyle> = None;
             let mut active_non_left_tab: Option<(TabAlignKind, f64, f64)> = None;
             let has_later_slot = slot_idx + 1 < active_slots.len();
 
             while cursor < tokens.len() {
                 let mut tok = tokens[cursor].clone();
-                if compress_cjk
+                if ((compress_cjk
                     && !(settings.theme_east_asia_is_ja
                         && settings.compatibility_mode >= 15
-                        && is_first_line)
+                        && is_first_line))
+                    || para.top_line_punct)
                     && line_tokens.is_empty()
                     && acc_w == 0.0
                 {
@@ -2207,6 +2688,34 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                     AtomicToken::ForcedLineBreak => {
                         cursor += 1;
                         ended_mandatory = true;
+                        if cursor >= tokens.len() {
+                            trailing_blank_after_br = true;
+                        }
+                        break;
+                    }
+                    AtomicToken::ForcedStyledLineBreak(st) => {
+                        slot_br_style = Some(*st);
+                        cursor += 1;
+                        ended_mandatory = true;
+                        if cursor >= tokens.len() {
+                            trailing_blank_after_br = true;
+                        }
+                        break;
+                    }
+                    AtomicToken::ForcedClearBreak(ck) => {
+                        cursor += 1;
+                        ended_mandatory = true;
+                        let cy = compute_clear_floats_y(
+                            ck,
+                            col_x,
+                            base_left_rel,
+                            base_right_rel,
+                            sim_y,
+                            exclusions,
+                        );
+                        if cy > sim_y + 0.05 {
+                            pending_clear_y = Some(cy);
+                        }
                         if cursor >= tokens.len() {
                             trailing_blank_after_br = true;
                         }
@@ -2262,26 +2771,40 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                             pos_pt: resolve_list_tab_x(
                                 abs_x,
                                 para.ind_left_pt,
+                                para.ind_first_line_pt,
+                                settings.skip_hanging_numbering_tab || para.hanging_tab_cleared,
                                 &para.tabs,
                                 settings.default_tab_stop_pt,
                             ),
                             align: TabAlignKind::Left,
                             leader: TabLeaderKind::None,
+                            is_num_tab: true,
                         }
                     } else {
                         resolve_tab_stop(
                             abs_x,
                             para.ind_left_pt,
                             para.ind_first_line_pt,
+                            settings.no_tab_hang_ind || para.hanging_tab_cleared,
                             &para.tabs,
                             settings.default_tab_stop_pt,
                         )
                     };
+                    let is_explicit_tab = !is_list_tab
+                        && para.tabs.iter().any(|t| {
+                            t.align != TabAlignKind::Clear && (t.pos_pt - stop.pos_pt).abs() < 0.1
+                        });
+                    let slot_unconstrained_right = slot_max_x + 0.5 >= avail_width_pt - eff_ind_right;
+                    let slot_tab_clamp_x = if is_explicit_tab && !para.bidi && slot_unconstrained_right {
+                        avail_width_pt.max(slot_max_x)
+                    } else {
+                        slot_max_x
+                    };
                     if matches!(stop.align, TabAlignKind::Right | TabAlignKind::Decimal) {
-                        stop.pos_pt = stop.pos_pt.min(slot_max_x);
+                        stop.pos_pt = stop.pos_pt.min(slot_tab_clamp_x);
                     }
                         if matches!(stop.align, TabAlignKind::Left)
-                            && stop.pos_pt > slot_max_x + 1.0
+                            && stop.pos_pt > slot_tab_clamp_x + 1.0
                             && !line_tokens.is_empty()
                         {
                             cursor += 1;
@@ -2495,6 +3018,9 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                             if let Some((pref_tok, rem_tok)) =
                                 try_hyphenate_word(raw_text, style, rtl, budget_for_prefix, pool)
                             {
+                                if line_mutated_token.is_none() {
+                                    line_mutated_token = Some((cursor, tokens[cursor].clone()));
+                                }
                                 line_tokens.push(pref_tok);
                                 tokens[cursor] = rem_tok;
                                 break;
@@ -2504,6 +3030,7 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                         let has_leading_spaces_only = !has_visible_content
                             && lines.is_empty()
                             && combined_items.is_empty()
+                            && marker_on_this_slot.is_none()
                             && acc_w > 1e-3
                             && width_pt <= line_avail_w + 1e-3
                             && line_tokens
@@ -2523,9 +3050,18 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                             && acc_w + width_pt > line_avail_w + 1e-3
                             && is_entire_line_non_breaking_with(&line_tokens, &tok)
                             && (line_avail_w - acc_w) >= style.size_pt * 1.5;
-                        if (!has_visible_content || is_stuck_oversized_cluster)
-                            && para.word_wrap
+                        let allow_char_wrap_here = !para.word_wrap
+                            && has_visible_content
+                            && (line_avail_w - acc_w) > 1e-3;
+                        let keep_short_narrow_cell_label = para.in_table
+                            && is_first_line
+                            && eff_first_line == 0.0
+                            && para.ind_first_line_pt > 0.0
+                            && tokens.len() == 1
+                            && raw_text.chars().count() <= 2;
+                        if (!has_visible_content || is_stuck_oversized_cluster || allow_char_wrap_here)
                             && raw_text.chars().count() > 1
+                            && !keep_short_narrow_cell_label
                         {
                             let lvl = tok.bidi_level(u8::from(para.bidi));
                             let split_budget = if !has_visible_content {
@@ -2543,6 +3079,7 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                                 rtl,
                                 lvl,
                                 split_budget,
+                                allow_char_wrap_here && has_visible_content && !is_stuck_oversized_cluster,
                                 pool,
                             ) {
                                 line_tokens.push(pref_tok);
@@ -2552,15 +3089,43 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                         }
                         let is_unbreakable_closing_punct = has_visible_content
                             && is_entire_line_non_breaking_with(&line_tokens, &tok)
-                            && matches!(
+                            && (matches!(
                                 raw_text.as_str(),
                                 ")" | "]" | "}" | "," | "." | ";" | ":" | "!" | "?"
-                            );
+                            ) || (para.in_table
+                                && is_first_line
+                                && eff_first_line == 0.0
+                                && para.ind_first_line_pt > 0.0
+                                && tokens.len() == 2
+                                && cursor == 1
+                                && raw_text.chars().count() == 1));
                         if (!has_visible_content && combined_items.is_empty())
                             || is_unbreakable_closing_punct
                         {
+                            acc_w += width_pt;
+                            trailing_sp_w = 0.0;
                             line_tokens.push(tok);
                             cursor += 1;
+                            let next_is_attached_punct = matches!(
+                                tokens.get(cursor),
+                                Some(next_tok @ AtomicToken::Word { raw_text: nt, .. })
+                                    if (matches!(
+                                        nt.as_str(),
+                                        ")" | "]" | "}" | "," | "." | ";" | ":" | "!" | "?"
+                                    ) || (para.in_table
+                                        && is_first_line
+                                        && eff_first_line == 0.0
+                                        && para.ind_first_line_pt > 0.0
+                                        && tokens.len() == 2
+                                        && cursor == 1
+                                        && nt.chars().count() == 1))
+                                        && line_tokens
+                                            .last()
+                                            .is_some_and(|prev| !can_break_between(prev, next_tok))
+                            );
+                            if next_is_attached_punct {
+                                continue;
+                            }
                         } else if has_visible_content
                             && (para.bidi
                                 || !rollback_trailing_non_left_tab(
@@ -2581,6 +3146,7 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                     AtomicToken::Image(_)
                 | AtomicToken::Composite(_)
                 | AtomicToken::Ruby(_)
+                | AtomicToken::CombinedText(_)
                 | AtomicToken::Math(_) => {
                         let w = tok.natural_width();
                         let cand_w = acc_w + w;
@@ -2589,7 +3155,7 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                             Some((TabAlignKind::Right | TabAlignKind::Decimal, stop_x, acc_at_tab)) => {
                                 let seg_w = (acc_w - acc_at_tab) + w;
                                 if !para.bidi {
-                                    let eff_stop_x = stop_x.min(slot_max_x);
+                                    let eff_stop_x = stop_x.min(avail_width_pt.max(slot_max_x));
                                     let avail_to_stop =
                                         (eff_stop_x - (text_start_x + acc_at_tab)).max(0.0);
                                     seg_w <= avail_to_stop + 1e-3
@@ -2621,11 +3187,17 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                             trailing_sp_w = 0.0;
                             line_tokens.push(tok);
                             cursor += 1;
-                            let followed_by_tab = matches!(
+                            let followed_by_tab_or_br = matches!(
                                 tokens.get(cursor),
-                                Some(AtomicToken::PositionalTab { .. } | AtomicToken::Tab { .. })
+                                Some(
+                                    AtomicToken::PositionalTab { .. }
+                                        | AtomicToken::Tab { .. }
+                                        | AtomicToken::ForcedLineBreak
+                                        | AtomicToken::ForcedStyledLineBreak(_)
+                                        | AtomicToken::ForcedClearBreak(_)
+                                )
                             );
-                            if is_disp && !followed_by_tab {
+                            if is_disp && !followed_by_tab_or_br {
                                 ended_mandatory = true;
                                 break;
                             }
@@ -2647,9 +3219,15 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                 }
             }
 
-            while line_tokens.last().is_some_and(AtomicToken::is_trailing_space) {
-                line_tokens.pop();
-            }
+            let is_last_line = (cursor >= tokens.len() || ended_mandatory) && !has_later_slot;
+            trim_trailing_line_spaces(
+                &mut line_tokens,
+                line_avail_w,
+                acc_w,
+                para.align,
+                is_last_line,
+                None,
+            );
 
             if compress_cjk && !line_tokens.is_empty() {
                 let has_tabs = line_tokens
@@ -2665,6 +3243,7 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                                 &mut line_tokens[..last_idx],
                                 body_over,
                                 settings.theme_east_asia_is_ja,
+                                settings.compress_cjk_kana,
                             );
                         }
                     } else if raw_w > line_avail_w + 1e-3 {
@@ -2672,6 +3251,7 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                             &mut line_tokens,
                             raw_w - line_avail_w,
                             settings.theme_east_asia_is_ja,
+                            settings.compress_cjk_kana,
                         );
                     }
                 }
@@ -2681,9 +3261,8 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                 continue;
             }
 
-            let is_last_line = (cursor >= tokens.len() || ended_mandatory) && !has_later_slot;
             let justify_this_line = (para.align == ParaAlign::Justify && !is_last_line)
-                || para.align == ParaAlign::Distribute;
+                || (para.align == ParaAlign::Distribute && (!para.thai_distribute || !is_last_line));
 
             let slot_line = position_line_items(
                 para,
@@ -2698,6 +3277,7 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                 justify_this_line,
                 ended_page_break,
                 ended_column_break,
+                slot_br_style.as_ref(),
             );
             combined_items.extend(slot_line.items);
             combined_fns.extend(slot_line.referenced_footnotes);
@@ -2705,6 +3285,8 @@ pub fn layout_paragraph_lines_with_floats_from_token(
             max_vis_h = max_vis_h.max(slot_line.visual_height_pt);
             max_base = max_base.max(slot_line.baseline_offset_pt);
             max_desc = max_desc.max(slot_line.max_descent_pt);
+            max_top_lead = max_top_lead.max(slot_line.top_extra_lead_pt);
+            max_bot_lead = max_bot_lead.max(slot_line.bot_extra_lead_pt);
             any_page_break |= slot_line.ends_with_page_break;
             any_column_break |= slot_line.ends_with_column_break;
 
@@ -2718,16 +3300,75 @@ pub fn layout_paragraph_lines_with_floats_from_token(
             max_vis_h = est_vis_h;
             max_base = est_base;
             max_desc = est_desc;
+            max_top_lead = est_top_lead;
+            max_bot_lead = est_bot_lead;
         }
+
+        // If a tall inline element (inline picture, composite, or equation) expanded this line's
+        // actual vertical band `[sim_y, sim_y + tall_probe_h]` into a float exclusion that did not
+        // intersect the initial `est_h` probe, re-break this line against the narrowed slots
+        // (or push below a `TopAndBottom` obstacle), matching MS Word's tall-line float wrap.
+        let tall_probe_h = match para.line_spacing {
+            LineSpacingRule::Auto(mult) if mult > 1.2 => max_vis_h,
+            _ => max_h,
+        };
+        if !tall_line_retried && tall_probe_h > est_h + 1.0 && sim_y < col_bottom_y - 0.5 {
+            match compute_line_horizontal_slots(
+                col_x,
+                base_left_rel,
+                base_right_rel,
+                sim_y,
+                tall_probe_h,
+                tall_probe_h,
+                exclusions,
+            ) {
+                LineSlotResult::Slots(new_slots) if new_slots != active_slots => {
+                    if let Some((m_idx, orig_tok)) = line_mutated_token {
+                        tokens[m_idx] = orig_tok;
+                    }
+                    cursor = line_start_cursor;
+                    marker_pending = line_start_marker_pending;
+                    trailing_blank_after_br = line_start_trailing_br;
+                    trailing_blank_after_col_br = line_start_trailing_col_br;
+                    pending_clear_y = line_start_pending_clear;
+                    pending_y_skip_pt = line_start_pending_y_skip;
+                    pending_skip_from_clear = line_start_pending_skip_clear;
+                    sim_y = orig_sim_y;
+                    retry_slots_override = Some(new_slots);
+                    tall_line_retried = true;
+                    continue;
+                }
+                LineSlotResult::PushDown(ny) if ny > sim_y + 0.1 && ny < col_bottom_y - 0.5 => {
+                    if let Some((m_idx, orig_tok)) = line_mutated_token {
+                        tokens[m_idx] = orig_tok;
+                    }
+                    cursor = line_start_cursor;
+                    marker_pending = line_start_marker_pending;
+                    trailing_blank_after_br = line_start_trailing_br;
+                    trailing_blank_after_col_br = line_start_trailing_col_br;
+                    pending_clear_y = line_start_pending_clear;
+                    pending_y_skip_pt = line_start_pending_y_skip + (ny - orig_sim_y).max(0.0);
+                    pending_skip_from_clear = line_start_pending_skip_clear;
+                    sim_y = ny;
+                    tall_line_retried = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        tall_line_retried = false;
 
         let has_revision = placed_items_have_revision(&combined_items);
         lines.push(LaidOutLine {
             items: combined_items,
             y_skip_before_pt,
+            y_skip_from_clear_break: line_skip_from_clear,
             height_pt: max_h,
             visual_height_pt: max_vis_h,
             baseline_offset_pt: max_base,
             max_descent_pt: max_desc,
+            top_extra_lead_pt: max_top_lead,
+            bot_extra_lead_pt: max_bot_lead,
             ends_with_page_break: any_page_break,
             ends_with_column_break: any_column_break,
             token_end: cursor,
@@ -2812,6 +3453,12 @@ fn emit_token_items(
             items.push((*cur_x, PlacedInline::Ruby(rb.clone())));
             *cur_x += w;
         }
+        AtomicToken::CombinedText(cb) => {
+            let w = cb.width_pt;
+            metric_probe_items.push(PlacedInline::CombinedText(cb.clone()));
+            items.push((*cur_x, PlacedInline::CombinedText(cb.clone())));
+            *cur_x += w;
+        }
         AtomicToken::Math(m) => {
             let w = m.width_pt;
             metric_probe_items.push(PlacedInline::Math(m.clone()));
@@ -2824,6 +3471,8 @@ fn emit_token_items(
         AtomicToken::Tab { .. }
         | AtomicToken::PositionalTab { .. }
         | AtomicToken::ForcedLineBreak
+        | AtomicToken::ForcedStyledLineBreak(_)
+        | AtomicToken::ForcedClearBreak(_)
         | AtomicToken::ForcedColumnBreak
         | AtomicToken::ForcedPageBreak => {}
     }
@@ -2836,19 +3485,25 @@ pub(crate) fn canonical_east_asian_declared_font(family: &str) -> Option<&'stati
         "ms pgothic" | "ｍｓ ｐゴシック" => Some("MS PGothic"),
         "ms ui gothic" => Some("MS UI Gothic"),
         "ms mincho" | "ｍｓ 明朝" | "ms-mincho" => Some("MS Mincho"),
-        "ms pmincho" | "ｍｓ ｐ明朝" => Some("MS PMincho"),
-        "yu mincho" | "yumincho" | "yu mincho light" | "yu mincho demibold" | "游明朝" => {
+        "ms pmincho" | "ｍｓ ｐ明朝" | "ms-pmincho" => Some("MS PMincho"),
+        "yu mincho" | "yumincho" | "yu mincho light" | "yu mincho demibold" | "游明朝"
+        | "游明朝 light" | "游明朝 demibold" => {
             Some("Yu Mincho")
         }
         "yu gothic" | "yugothic" | "yu gothic light" | "yu gothic medium" | "yu gothic ui"
-        | "游ゴシック" | "游ゴシック light" => Some("Yu Gothic"),
-        "simsun" | "宋体" => Some("SimSun"),
-        "nsimsun" | "新宋体" => Some("NSimSun"),
-        "simhei" | "黑体" => Some("SimHei"),
-        "pmingliu" | "新細明體" | "mingliu" | "細明體" => Some("PMingLiU"),
+        | "游ゴシック" | "游ゴシック light" | "游ゴシック medium" | "游ゴシック ui" => {
+            Some("Yu Gothic")
+        }
+        "biz udpgothic" | "biz-udpgothic" | "biz udpゴシック" => Some("BIZ UDPGothic"),
+        "simsun" | "宋体" | "宋體" => Some("SimSun"),
+        "nsimsun" | "新宋体" | "新宋體" => Some("NSimSun"),
+        "simhei" | "黑体" | "黑體" => Some("SimHei"),
+        "pmingliu" | "新細明體" | "新细明体" | "mingliu" | "細明體" | "细明体" => {
+            Some("PMingLiU")
+        }
         "malgun gothic" | "맑은 고딕" => Some("Malgun Gothic"),
-        "meiryo" => Some("Meiryo"),
-        "meiryo ui" => Some("Meiryo UI"),
+        "meiryo" | "メイリオ" => Some("Meiryo"),
+        "meiryo ui" | "メイリオ ui" => Some("Meiryo UI"),
         "dengxian" | "等线" | "等線" => Some("DengXian"),
         "dengxian light" | "等线 light" | "等線 light" => Some("DengXian Light"),
         "dfkai-sb" | "標楷體" | "标楷体" => Some("DFKai-SB"),
@@ -2858,13 +3513,15 @@ pub(crate) fn canonical_east_asian_declared_font(family: &str) -> Option<&'stati
         "microsoft jhenghei" | "microsoft jhenghei ui" | "微軟正黑體" | "微软正黑体" => {
             Some("Microsoft JhengHei")
         }
-        "stzhongsong" | "华文中宋" => Some("STZhongsong"),
+        "stzhongsong" | "华文中宋" | "華文中宋" => Some("STZhongsong"),
         "batang" | "batangche" | "바탕" | "바탕체" => Some("Batang"),
         "gungsuh" | "gungsuhche" | "궁서" | "궁서체" => Some("Gungsuh"),
         "gulim" | "gulimche" | "굴림" | "굴림체" => Some("Gulim"),
         "dotum" | "dotumche" | "돋움" | "돋움체" => Some("Dotum"),
-        "fangsong" | "仿宋" | "仿宋_gb2312" => Some("FangSong"),
-        "kaiti" | "楷体" | "楷體" | "楷体_gb2312" => Some("KaiTi"),
+        "fangsong" | "仿宋" => Some("FangSong"),
+        "fangsong_gb2312" | "仿宋_gb2312" => Some("FangSong_GB2312"),
+        "kaiti" | "stkaiti" | "楷体" | "楷體" | "华文楷体" | "華文楷體" => Some("KaiTi"),
+        "kaiti_gb2312" | "楷体_gb2312" | "楷體_gb2312" => Some("KaiTi_GB2312"),
         other => {
             if other
                 .chars()
@@ -2872,7 +3529,7 @@ pub(crate) fn canonical_east_asian_declared_font(family: &str) -> Option<&'stati
             {
                 Some("Batang")
             } else if other.starts_with("方正") {
-                Some("FangSong")
+                Some("FangSong_GB2312")
             } else if other.contains("ゴシック")
                 && !other.contains("ｍｓ")
                 && !other.contains("ＭＳ")
@@ -2894,13 +3551,16 @@ pub(crate) fn east_asian_line_metrics(
     let canon = canonical_east_asian_declared_font(family)?;
     let metrics = match canon {
         "Malgun Gothic" => (2229.0 / 2048.0, 495.0 / 2048.0, 2724.0 / 2048.0),
-        "Microsoft YaHei" | "DFKai-SB" if minimum_on_grid => {
+        "Microsoft YaHei" | "DFKai-SB" | "FangSong_GB2312" | "KaiTi_GB2312" if minimum_on_grid => {
             (2167.0 / 2048.0, 536.0 / 2048.0, 2703.0 / 2048.0)
         }
-        "Microsoft YaHei" | "DFKai-SB" => (1663.0 / 2048.0, 519.0 / 2048.0, 2703.0 / 2048.0),
+        "Microsoft YaHei" | "DFKai-SB" | "FangSong_GB2312" | "KaiTi_GB2312" => {
+            (1663.0 / 2048.0, 519.0 / 2048.0, 2703.0 / 2048.0)
+        }
         "Meiryo UI" => (1798.0 / 2048.0, 250.0 / 2048.0, 2601.0 / 2048.0),
         "Meiryo" => (1798.0 / 2048.0, 250.0 / 2048.0, 3072.0 / 2048.0),
         "Yu Gothic" => (1802.0 / 2048.0, 246.0 / 2048.0, 2636.0 / 2048.0),
+        "BIZ UDPGothic" => (1802.0 / 2048.0, 246.0 / 2048.0, 1.0),
         "MS Gothic" | "MS PGothic" | "MS UI Gothic" | "MS Mincho" | "MS PMincho" | "SimSun"
         | "NSimSun" | "SimHei" | "PMingLiU" | "FangSong" | "KaiTi" => (220.0 / 256.0, 36.0 / 256.0, 1.0),
         "DengXian" | "DengXian Light" => (1839.0 / 2048.0, 316.0 / 2048.0, 1.0),
@@ -2921,7 +3581,8 @@ fn compute_word_line_vertical(
     marker_item_count: usize,
     para: &ParagraphIR,
     settings: &WordLayoutSettings,
-) -> (f64, f64, f64, f64) {
+    br_run_style: Option<&ResolvedRunStyle>,
+) -> (f64, f64, f64, f64, f64, f64) {
     let p_mark = &para.p_mark_style;
     let rule = para.line_spacing;
     let minimum_on_grid = !para.in_table
@@ -2940,31 +3601,26 @@ fn compute_word_line_vertical(
                 actual
                     .filter(|a| !matches!(*a, "Batang" | "Gungsuh" | "Gulim" | "Dotum"))
                     .unwrap_or("Malgun Gothic")
-            } else if matches!(declared, "FangSong" | "KaiTi" | "DFKai-SB")
+            } else if matches!(
+                declared,
+                "FangSong" | "KaiTi" | "DFKai-SB" | "FangSong_GB2312" | "KaiTi_GB2312"
+            )
                 && actual != Some(declared)
                 && (crate::metrics::is_pure_rust() || !crate::metrics::has_exact_font(declared))
             {
                 actual
-                    .filter(|a| !matches!(*a, "FangSong" | "KaiTi" | "DFKai-SB"))
+                    .filter(|a| {
+                        !matches!(
+                            *a,
+                            "FangSong" | "KaiTi" | "DFKai-SB" | "FangSong_GB2312" | "KaiTi_GB2312"
+                        )
+                    })
                     .unwrap_or("Microsoft YaHei")
-            } else if matches!(declared, "Yu Mincho")
-                && para.doc_grid_line_pitch_pt.is_none()
-                && actual != Some(declared)
-                && !crate::metrics::is_pure_rust()
-                && !crate::metrics::has_exact_font(declared)
-            {
-                "MS Gothic"
             } else if matches!(declared, "Meiryo UI" | "Meiryo")
                 && actual != Some(declared)
                 && (crate::metrics::is_pure_rust() || !crate::metrics::has_exact_font(declared))
             {
-                if let Some(act) = actual {
-                    act
-                } else if crate::metrics::has_exact_font("MS Gothic") {
-                    "MS Gothic"
-                } else {
-                    declared
-                }
+                actual.unwrap_or(declared)
             } else {
                 declared
             }
@@ -2990,7 +3646,7 @@ fn compute_word_line_vertical(
         }
     };
     let mut p_mark_fe_grid_test = 0.0f64;
-    let (p_mark_asc, p_mark_desc, p_mark_single) =
+    let (p_mark_asc, p_mark_desc, p_mark_single, p_mark_glyph_asc, p_mark_glyph_desc) =
         if let Some((fe_asc, fe_desc, fe_nat)) =
             p_mark_fe_face.and_then(|f| east_asian_line_metrics(f, minimum_on_grid))
         {
@@ -3022,7 +3678,10 @@ fn compute_word_line_vertical(
             // `Yu Gothic`) test their natural hhea box.
             p_mark_fe_grid_test = if (mark_on_grid
                 || (fe_nat > 1.2
-                    && !matches!(p_mark_fe_face, Some("Microsoft YaHei" | "DFKai-SB"))))
+                    && !matches!(
+                        p_mark_fe_face,
+                        Some("Microsoft YaHei" | "DFKai-SB" | "Meiryo" | "Meiryo UI")
+                    )))
                 && !p_mark_hyphen_pgothic
             {
                 nat_box
@@ -3030,12 +3689,18 @@ fn compute_word_line_vertical(
                 single
             };
             let extra = (single - nat_box).max(0.0);
-            (fe_asc * sz + extra * 0.5, fe_desc * sz + extra * 0.5, single)
+            (
+                fe_asc * sz + extra * 0.5,
+                fe_desc * sz + extra * 0.5,
+                single,
+                fe_asc * sz,
+                fe_desc * sz,
+            )
         } else {
             let asc = p_mark.win_ascent_ratio * p_mark.size_pt;
             let desc = p_mark.win_descent_ratio * p_mark.size_pt;
             let single = (p_mark.word_single_ratio * p_mark.size_pt).max(asc + desc);
-            (asc, desc, single)
+            (asc, desc, single, asc, desc)
         };
 
     // In modern Western-dominant paragraphs (`compat >= 14`, non-CJK base face, no FE layout),
@@ -3073,7 +3738,9 @@ fn compute_word_line_vertical(
         }
     }
     let mut has_inline_image = false;
+    let mut has_inline_composite = false;
     let mut has_inline_math = false;
+    let mut max_img_run_metrics: Option<(f64, f64, f64)> = None;
     let mut has_cjk_text = false;
     let mut has_fe_segment = false;
     let mut max_fe_natural_box = 0.0f64;
@@ -3084,7 +3751,10 @@ fn compute_word_line_vertical(
 
     let mut max_win_ascent = 0.0f64;
     let mut max_top_with_ext = 0.0f64;
+    let mut max_ext_base_top = 0.0f64;
     let mut max_win_descent = 0.0f64;
+    let mut max_glyph_ascent = 0.0f64;
+    let mut max_glyph_descent = 0.0f64;
     let mut max_typo_descent = 0.0f64;
     let mut max_single = 0.0f64;
     let mut has_body_text = false;
@@ -3094,6 +3764,7 @@ fn compute_word_line_vertical(
     let mut body_single = 0.0f64;
     let mut marker_win_ascent = 0.0f64;
     let mut marker_top_with_ext = 0.0f64;
+    let mut marker_ext_base_top = 0.0f64;
     let mut marker_win_descent = 0.0f64;
     let mut marker_single = 0.0f64;
 
@@ -3166,17 +3837,33 @@ fn compute_word_line_vertical(
                         continue;
                     }
                 }
-                let seg_fe_face = if let Some(ef) = explicit_run_fe {
-                    Some(resolve_effective_fe_face(ef, seg.face_east_asian_family, true))
-                } else if western_dominant_modern {
-                    None
-                } else if seg_is_cjk {
+                // For CJK segments, the `w:eastAsia` slot takes precedence over `w:ascii`/`w:hAnsi`
+                // per ECMA-376 §17.3.2.26 (e.g. runs with `ascii="Meiryo UI"` and `eastAsia="MS Gothic"`
+                // use MS Gothic's line height on pure-CJK lines and Meiryo UI only when visible ASCII runs appear).
+                let seg_fe_face = if seg_is_cjk {
                     st.east_asia_family
                         .as_deref()
                         .and_then(canonical_east_asian_declared_font)
-                        .or_else(|| canonical_east_asian_declared_font(&st.resolved_family))
-                        .map(|f| resolve_effective_fe_face(f, seg.face_east_asian_family, false))
+                        .map(|f| {
+                            resolve_effective_fe_face(
+                                f,
+                                seg.face_east_asian_family,
+                                explicit_run_fe == Some(f),
+                            )
+                        })
+                        .or_else(|| {
+                            explicit_run_fe
+                                .map(|ef| resolve_effective_fe_face(ef, seg.face_east_asian_family, true))
+                        })
+                        .or_else(|| {
+                            canonical_east_asian_declared_font(&st.resolved_family)
+                                .map(|f| resolve_effective_fe_face(f, seg.face_east_asian_family, false))
+                        })
                         .or(seg.face_east_asian_family)
+                } else if let Some(ef) = explicit_run_fe {
+                    Some(resolve_effective_fe_face(ef, seg.face_east_asian_family, true))
+                } else if western_dominant_modern {
+                    None
                 } else if para.p_mark_hint_east_asia
                     && settings.use_fe_layout
                     && (line_latin_chars == 0 || line_cjk_chars > 0)
@@ -3215,7 +3902,10 @@ fn compute_word_line_vertical(
                     // full line height on `docGrid` in MS Word, whereas modern Win10 CJK fonts
                     // (`Yu Mincho`/`Yu Gothic`, `USE_TYPO_METRICS = 1`) use their natural box.
                     let fe_grid_h = if fe_nat > 1.2
-                        && !matches!(seg_fe_face, Some("Microsoft YaHei" | "DFKai-SB"))
+                        && !matches!(
+                            seg_fe_face,
+                            Some("Microsoft YaHei" | "DFKai-SB" | "Meiryo" | "Meiryo UI")
+                        )
                         && !seg_hyphen_pgothic
                     {
                         nat_box
@@ -3228,6 +3918,10 @@ fn compute_word_line_vertical(
                     max_win_ascent = max_win_ascent.max(asc);
                     max_top_with_ext = max_top_with_ext.max((eff_single - desc).max(asc));
                     max_win_descent = max_win_descent.max(desc);
+                    max_glyph_ascent =
+                        max_glyph_ascent.max(fe_asc * sz + st.position_pt.max(0.0));
+                    max_glyph_descent =
+                        max_glyph_descent.max(fe_desc * sz + (-st.position_pt).max(0.0));
                     max_typo_descent = max_typo_descent.max(fe_desc * sz);
                     max_single = max_single.max(eff_single);
                     if !is_marker_item {
@@ -3247,11 +3941,17 @@ fn compute_word_line_vertical(
                     .text
                     .chars()
                     .any(|c| matches!(c as u32, 0x0100..=0x024F | 0x1E00..=0x1EFF));
+                let seg_has_emoji = !is_marker_item
+                    && seg
+                        .text
+                        .chars()
+                        .any(super::font_pool::is_emoji_char);
+                let has_native_emoji = crate::metrics::has_exact_font("Segoe UI Emoji");
                 let use_fallback_floor = !use_face_metrics
                     && seg.is_fallback_face
                     && !crate::metrics::is_pure_rust()
-                    && crate::metrics::has_exact_font(&st.requested_family)
-                    && seg_has_latin_ext
+                    && ((crate::metrics::has_exact_font(&st.requested_family) && seg_has_latin_ext)
+                        || (seg_has_emoji && has_native_emoji))
                     && seg.face_word_single_ratio > 0.1;
                 // In Open-font mode, `Baskerville Old Face` substitutes to `Liberation Serif`
                 // which natively covers Latin Extended-A/B diacritics that Windows `BASKVILL.TTF`
@@ -3261,12 +3961,21 @@ fn compute_word_line_vertical(
                     && crate::metrics::is_pure_rust()
                     && seg_has_latin_ext
                     && st.requested_family.eq_ignore_ascii_case("Baskerville Old Face");
+                // In Open-font mode (or on non-Windows hosts lacking `Segoe UI Emoji`),
+                // emoji fallback uses `Segoe UI Emoji` vertical metrics (`2202/522/2724`
+                // at 2048 upem) as MS Word does on Windows.
+                let use_open_emoji_floor = !use_face_metrics
+                    && !use_fallback_floor
+                    && (crate::metrics::is_pure_rust() || !has_native_emoji)
+                    && seg_has_emoji;
                 let eff_asc_r = if use_face_metrics {
                     seg.face_win_ascent_ratio
                 } else if use_fallback_floor {
                     st.win_ascent_ratio.max(seg.face_win_ascent_ratio)
                 } else if use_open_bask_latin_ext_floor {
                     st.win_ascent_ratio.max(1950.0 / 2048.0)
+                } else if use_open_emoji_floor {
+                    st.win_ascent_ratio.max(2202.0 / 2048.0)
                 } else {
                     st.win_ascent_ratio
                 };
@@ -3276,6 +3985,8 @@ fn compute_word_line_vertical(
                     st.win_descent_ratio.max(seg.face_win_descent_ratio)
                 } else if use_open_bask_latin_ext_floor {
                     st.win_descent_ratio.max(550.0 / 2048.0)
+                } else if use_open_emoji_floor {
+                    st.win_descent_ratio.max(522.0 / 2048.0)
                 } else {
                     st.win_descent_ratio
                 };
@@ -3285,8 +3996,15 @@ fn compute_word_line_vertical(
                     st.word_single_ratio.max(seg.face_word_single_ratio)
                 } else if use_open_bask_latin_ext_floor {
                     st.word_single_ratio.max(2500.0 / 2048.0)
+                } else if use_open_emoji_floor {
+                    st.word_single_ratio.max(2724.0 / 2048.0)
                 } else {
                     st.word_single_ratio
+                };
+                let eff_ext_r = if use_face_metrics {
+                    seg.face_ext_leading_ratio
+                } else {
+                    st.ext_leading_ratio
                 };
                 if st.position_pt.abs() < 1e-3 {
                     // In MS Word, `w:vertAlign` (`superscript`/`subscript`) scales and shifts glyphs
@@ -3295,6 +4013,7 @@ fn compute_word_line_vertical(
                     let asc = eff_asc_r * sz;
                     let desc = eff_desc_r * sz;
                     let single = (eff_single_r * sz).max(asc + desc);
+                    let ext_base_top = asc + eff_ext_r * sz;
                     // A `Courier New` hollow-circle (`'o'`) list bullet has a deep monospace
                     // `winDescent` (`615/2048`) despite a smaller total box (`1.133em`) than body
                     // fonts like `Calibri` (`1.221em`); MS Word does not let it inflate line height.
@@ -3304,6 +4023,7 @@ fn compute_word_line_vertical(
                     if defer_compact_bullet {
                         marker_win_ascent = marker_win_ascent.max(asc);
                         marker_top_with_ext = marker_top_with_ext.max((single - desc).max(asc));
+                        marker_ext_base_top = marker_ext_base_top.max(ext_base_top);
                         marker_win_descent = marker_win_descent.max(desc);
                         marker_single = marker_single.max(single);
                     } else {
@@ -3312,7 +4032,10 @@ fn compute_word_line_vertical(
                         max_text_single = max_text_single.max(single);
                         max_win_ascent = max_win_ascent.max(asc);
                         max_top_with_ext = max_top_with_ext.max((single - desc).max(asc));
+                        max_ext_base_top = max_ext_base_top.max(ext_base_top);
                         max_win_descent = max_win_descent.max(desc);
+                        max_glyph_ascent = max_glyph_ascent.max(asc);
+                        max_glyph_descent = max_glyph_descent.max(desc);
                         max_typo_descent = max_typo_descent.max(st.typo_descent_ratio * sz);
                         max_single = max_single.max(single);
                         if !is_marker_item {
@@ -3345,7 +4068,10 @@ fn compute_word_line_vertical(
                     max_text_single = max_text_single.max(single);
                     max_win_ascent = max_win_ascent.max(asc);
                     max_top_with_ext = max_top_with_ext.max((single - desc).max(asc));
+                    max_ext_base_top = max_ext_base_top.max(asc + eff_ext_r * rsz);
                     max_win_descent = max_win_descent.max(desc);
+                    max_glyph_ascent = max_glyph_ascent.max(asc);
+                    max_glyph_descent = max_glyph_descent.max(desc);
                     max_single = max_single.max(single);
                     if !is_marker_item {
                         has_body_text = true;
@@ -3359,6 +4085,14 @@ fn compute_word_line_vertical(
             PlacedInline::KashidaBar(_) | PlacedInline::ReviewAnchor(_) => {}
             PlacedInline::Image(img) => {
                 has_inline_image = true;
+                if img.height_pt > 0.5
+                    && let Some((ra, rd, rs)) = img.run_line_metrics
+                {
+                    max_img_run_metrics = Some(match max_img_run_metrics {
+                        Some((a, d, s)) => (a.max(ra), d.max(rd), s.max(rs)),
+                        None => (ra, rd, rs),
+                    });
+                }
                 let base_desc = if has_non_ws_text {
                     max_text_descent
                 } else {
@@ -3382,6 +4116,7 @@ fn compute_word_line_vertical(
             }
             PlacedInline::Composite(comp) => {
                 has_inline_image = true;
+                has_inline_composite = true;
                 let desc = if has_non_ws_text {
                     max_text_descent
                 } else {
@@ -3389,6 +4124,8 @@ fn compute_word_line_vertical(
                 };
                 max_win_ascent = max_win_ascent.max(comp.height_pt);
                 max_win_descent = max_win_descent.max(desc);
+                max_glyph_ascent = max_glyph_ascent.max(comp.height_pt);
+                max_glyph_descent = max_glyph_descent.max(desc);
                 max_single = max_single.max(comp.height_pt + desc);
             }
             PlacedInline::Ruby(rb) => {
@@ -3408,6 +4145,23 @@ fn compute_word_line_vertical(
                     body_single = body_single.max(rb.single_pt);
                 }
             }
+            PlacedInline::CombinedText(cb) => {
+                has_visible_text = true;
+                has_non_ws_text = true;
+                max_text_size_pt = max_text_size_pt.max(cb.base_size_pt);
+                max_non_fe_natural = max_non_fe_natural.max(cb.ascent_pt + cb.descent_pt);
+                max_text_descent = max_text_descent.max(cb.descent_pt);
+                max_text_single = max_text_single.max(cb.single_pt);
+                max_win_ascent = max_win_ascent.max(cb.ascent_pt);
+                max_win_descent = max_win_descent.max(cb.descent_pt);
+                max_single = max_single.max(cb.single_pt.max(max_win_ascent + max_win_descent));
+                if !is_marker_item {
+                    has_body_text = true;
+                    body_win_ascent = body_win_ascent.max(cb.ascent_pt);
+                    body_win_descent = body_win_descent.max(cb.descent_pt);
+                    body_single = body_single.max(cb.single_pt);
+                }
+            }
             PlacedInline::Math(m) => {
                 has_inline_math = true;
                 let asc = m.baseline_pt;
@@ -3424,26 +4178,51 @@ fn compute_word_line_vertical(
         max_text_single = max_text_single.max(marker_single);
         max_win_ascent = max_win_ascent.max(marker_win_ascent);
         max_top_with_ext = max_top_with_ext.max(marker_top_with_ext);
+        max_ext_base_top = max_ext_base_top.max(marker_ext_base_top);
         max_win_descent = max_win_descent.max(marker_win_descent);
         max_single = max_single.max(marker_single);
     }
 
     if !has_visible_text {
-        max_text_single = p_mark_single;
-        max_text_size_pt = p_mark.size_pt;
+        // ECMA-376 §17.3.3.1: when a line with no text runs ends in `<w:r><w:br/></w:r>`,
+        // MS Word uses the larger vertical metrics of the `<w:br/>` run and paragraph mark
+        // (e.g. a 0-height inline divider followed by a 12pt `<w:br/>` inside a 9pt header).
+        let (eff_mark_asc, eff_mark_desc, eff_mark_single, eff_mark_g_asc, eff_mark_g_desc, eff_mark_sz) =
+            if let Some(br_st) = br_run_style {
+                let br_asc = br_st.win_ascent_ratio * br_st.size_pt;
+                let br_desc = br_st.win_descent_ratio * br_st.size_pt;
+                let br_single = (br_st.word_single_ratio * br_st.size_pt).max(br_asc + br_desc);
+                if br_single > p_mark_single + 0.05 {
+                    (br_asc, br_desc, br_single, br_asc, br_desc, br_st.size_pt)
+                } else {
+                    (p_mark_asc, p_mark_desc, p_mark_single, p_mark_glyph_asc, p_mark_glyph_desc, p_mark.size_pt)
+                }
+            } else {
+                (p_mark_asc, p_mark_desc, p_mark_single, p_mark_glyph_asc, p_mark_glyph_desc, p_mark.size_pt)
+            };
+        max_text_single = eff_mark_single;
+        max_text_size_pt = eff_mark_sz;
         if has_inline_image && !has_inline_math {
             // A standalone inline image without sibling text sits flush on the bottom of its
-            // line slot in MS Word (no extra `p_mark_desc` below the image); tiny icons still
-            // keep at least the empty paragraph line height.
-            if max_single < p_mark_single {
-                max_win_ascent = max_win_ascent.max(p_mark_asc);
-                max_win_descent = max_win_descent.max(p_mark_desc);
-                max_single = p_mark_single;
+            // line slot in MS Word (no extra `p_mark_desc` below the image); tiny non-zero icons
+            // still keep at least the larger of the empty paragraph/break mark height and the
+            // host drawing run's own `<w:rPr>` line height.
+            let (floor_asc, floor_desc, floor_single) = match max_img_run_metrics {
+                Some((ra, rd, rs)) if rs > eff_mark_single + 0.05 => (ra, rd, rs),
+                _ => (eff_mark_asc, eff_mark_desc, eff_mark_single),
+            };
+            if max_single < floor_single {
+                max_text_single = max_text_single.max(floor_single);
+                max_win_ascent = max_win_ascent.max(floor_asc);
+                max_win_descent = max_win_descent.max(floor_desc);
+                max_single = floor_single;
             }
         } else {
-            max_win_ascent = max_win_ascent.max(p_mark_asc);
-            max_win_descent = max_win_descent.max(p_mark_desc);
-            max_single = max_single.max(p_mark_single);
+            max_win_ascent = max_win_ascent.max(eff_mark_asc);
+            max_win_descent = max_win_descent.max(eff_mark_desc);
+            max_glyph_ascent = max_glyph_ascent.max(eff_mark_g_asc);
+            max_glyph_descent = max_glyph_descent.max(eff_mark_g_desc);
+            max_single = max_single.max(eff_mark_single);
         }
     } else if has_inline_image && !has_non_ws_text && !has_inline_math {
         // A line containing only inline images and inter-image whitespace sits flush on the
@@ -3487,7 +4266,14 @@ fn compute_word_line_vertical(
                 && mult > 1.0
                 && max_single > eff_body_single + 0.05
             {
-                (eff_body_single * mult + (max_single - eff_body_single)).max(1.0)
+                if settings.compatibility_mode >= 15 || !settings.has_settings_xml {
+                    let top = max_top_with_ext.max(max_win_ascent);
+                    let bottom =
+                        (body_win_descent + (mult - 1.0) * eff_body_single).max(max_win_descent);
+                    (top + bottom).max(max_single).max(1.0)
+                } else {
+                    (eff_body_single * mult + (max_single - eff_body_single)).max(1.0)
+                }
             } else {
                 (max_single * mult).max(1.0)
             };
@@ -3500,27 +4286,50 @@ fn compute_word_line_vertical(
             } else {
                 h
             };
-            (h, vis_h, max_win_ascent, max_win_descent)
+            let base_top = max_ext_base_top.max(max_win_ascent);
+            let base = if mult < 1.0
+                && !((has_inline_image || has_inline_math) && max_single > max_text_single + 0.5)
+            {
+                (base_top * mult).min(h)
+            } else {
+                base_top.min(h)
+            };
+            (h, vis_h, base, max_win_descent)
         }
         LineSpacingRule::AtLeast(min_pt) => {
             let h = max_single.max(min_pt).max(1.0);
             let extra_top = (h - max_single).max(0.0);
-            (h, h, max_win_ascent + extra_top, max_win_descent)
+            let base_top = max_ext_base_top.max(max_win_ascent);
+            (h, h, (base_top + extra_top).min(h), max_win_descent)
         }
         LineSpacingRule::Exact(exact_pt) => {
-            let h = exact_pt.max(1.0);
-            let base = if max_win_descent > h * 0.25 {
-                // Complex-script faces with deep diacritic winDescent (e.g. Simplified Arabic)
-                // anchor their Exact baseline near the typographic descent (~0.20 * h from bottom)
-                // rather than pushing the entire line upward by the full winDescent box.
-                let eff_desc = max_win_descent.min(max_typo_descent.max(h * 0.19).min(h * 0.23));
-                (h - eff_desc).clamp(h * 0.65, h)
-            } else if h >= max_single {
-                max_win_ascent + (h - max_single)
+            if has_inline_composite && !has_non_ws_text && max_single > exact_pt {
+                // Standalone DrawingML inline group/shape (`<wpg:wgp>` / `<wpc:wpc>`) reserves
+                // its full inline extent rather than clipping under `lineRule="exact"`.
+                (max_single, max_single, max_win_ascent, max_win_descent)
             } else {
-                (h - max_win_descent).clamp(h * 0.65, h)
-            };
-            (h, h, base, (h - base).max(0.0))
+                let h = exact_pt.max(1.0);
+                let base = if has_inline_image && !has_visible_text {
+                    if h >= max_single {
+                        (max_win_ascent + (h - max_single)).min(h)
+                    } else {
+                        (h - max_win_descent).clamp(h * 0.65, h)
+                    }
+                } else if max_win_descent > h * 0.25 {
+                    // Complex-script faces with deep diacritic winDescent (e.g. Simplified Arabic)
+                    // anchor their Exact baseline near the typographic descent (~0.20 * h from bottom)
+                    // rather than pushing the entire line upward by the full winDescent box.
+                    let eff_desc = max_win_descent.min(max_typo_descent.max(h * 0.19).min(h * 0.23));
+                    (h - eff_desc).clamp(h * 0.65, h)
+                } else if h >= max_single {
+                    // MS Word positions the baseline at ~80% of an Exact line slot (20% below
+                    // baseline), bounded so the font's winDescent still clears the slot bottom.
+                    (h * 0.80).min(h - max_win_descent).clamp(h * 0.65, h)
+                } else {
+                    (h - max_win_descent).clamp(h * 0.65, h)
+                };
+                (h, h, base, (h - base).max(0.0))
+            }
         }
     };
 
@@ -3620,7 +4429,7 @@ fn compute_word_line_vertical(
                     } else {
                         ((grid_test_single / pitch - 1e-9).ceil().max(1.0)) * pitch
                     };
-                    let extra_top = if para.text_alignment_baseline
+                    let extra_top = if (para.text_alignment_baseline || !settings.use_fe_layout)
                         && !para.in_table
                         && matches!(rule, LineSpacingRule::Auto(mult) if mult > 1.0 + 1e-5)
                     {
@@ -3647,7 +4456,35 @@ fn compute_word_line_vertical(
         }
     }
 
-    (h, vis_h, base, desc)
+    let eff_glyph_asc = if max_glyph_ascent > 0.0 {
+        max_glyph_ascent
+    } else {
+        max_win_ascent
+    };
+    let eff_glyph_desc = if max_glyph_descent > 0.0 {
+        max_glyph_descent
+    } else {
+        max_win_descent
+    };
+    let top_extra_lead = (base - eff_glyph_asc).max(0.0).min((h - 1.0).max(0.0));
+    let bot_extra_lead = (h - (base + eff_glyph_desc))
+        .max(0.0)
+        .min((vis_h - 1.0).max(0.0));
+
+    (h, vis_h, base, desc, top_extra_lead, bot_extra_lead)
+}
+
+/// Maps each `InlineIR` index (`0..=para.inlines.len()`) to its starting atomic token index
+/// in `tokenize_paragraph` so anchors positioned mid-paragraph resolve onto their true split page.
+pub fn paragraph_inline_token_offsets(
+    para: &ParagraphIR,
+    avail_width_pt: f64,
+    settings: &WordLayoutSettings,
+    pool: &mut FontPool,
+    math_measurer: &mut dyn MathMeasurer,
+    field_ctx: Option<FieldEvalContext>,
+) -> Vec<usize> {
+    tokenize_paragraph_with_inline_offsets(para, avail_width_pt, settings, pool, math_measurer, field_ctx).1
 }
 
 fn tokenize_paragraph(
@@ -3658,11 +4495,23 @@ fn tokenize_paragraph(
     math_measurer: &mut dyn MathMeasurer,
     field_ctx: Option<FieldEvalContext>,
 ) -> Vec<AtomicToken> {
+    tokenize_paragraph_with_inline_offsets(para, avail_width_pt, settings, pool, math_measurer, field_ctx).0
+}
+
+fn tokenize_paragraph_with_inline_offsets(
+    para: &ParagraphIR,
+    avail_width_pt: f64,
+    settings: &WordLayoutSettings,
+    pool: &mut FontPool,
+    math_measurer: &mut dyn MathMeasurer,
+    field_ctx: Option<FieldEvalContext>,
+) -> (Vec<AtomicToken>, Vec<usize>) {
     enum ResolvedPiece<'a> {
         Text {
             text: String,
             style: &'a ResolvedRunStyle,
             explicit_rtl: bool,
+            border: Option<super::ir::BorderStroke>,
         },
         Footnote {
             footnote_id: i64,
@@ -3677,19 +4526,24 @@ fn tokenize_paragraph(
             style: &'a ResolvedRunStyle,
         },
         LineBreak,
+        StyledLineBreak(&'a ResolvedRunStyle),
+        ClearBreak(LineBreakClear),
         ColumnBreak,
         PageBreak,
         Image(&'a InlineImageIR),
         Composite(&'a InlineCompositeIR),
         Ruby(&'a RubyInlineIR),
+        CombinedText(&'a CombinedTextInlineIR),
         Math(&'a super::math_layout::MathIR),
         MathFallback(&'a MathFallbackIR),
         ReviewAnchor(usize),
     }
 
     let mut pieces: Vec<ResolvedPiece<'_>> = Vec::with_capacity(para.inlines.len());
+    let mut piece_to_inline_idx: Vec<usize> = Vec::with_capacity(para.inlines.len());
     let mut needs_bidi = para.bidi;
-    for inline in &para.inlines {
+    for (inl_idx, inline) in para.inlines.iter().enumerate() {
+        let len_before = pieces.len();
         match inline {
             InlineIR::Text(run) => {
                 if run.style.rtl || run.text.chars().any(is_strong_rtl_char) {
@@ -3699,6 +4553,18 @@ fn tokenize_paragraph(
                     text: run.text.clone(),
                     style: &run.style,
                     explicit_rtl: run.style.rtl,
+                    border: None,
+                });
+            }
+            InlineIR::BorderedText { run, border } => {
+                if run.style.rtl || run.text.chars().any(is_strong_rtl_char) {
+                    needs_bidi = true;
+                }
+                pieces.push(ResolvedPiece::Text {
+                    text: run.text.clone(),
+                    style: &run.style,
+                    explicit_rtl: run.style.rtl,
+                    border: Some(*border),
                 });
             }
             InlineIR::Field {
@@ -3706,10 +4572,9 @@ fn tokenize_paragraph(
                 fallback_text,
                 style,
             } => {
-                let resolved = match (kind, field_ctx) {
-                    (DynamicFieldKind::PageNumber, Some(ctx)) => ctx.page_number.to_string(),
-                    (DynamicFieldKind::NumPages, Some(ctx)) => ctx.total_pages.to_string(),
-                    _ => {
+                let resolved = match field_ctx {
+                    Some(ctx) => ctx.format_field(*kind),
+                    None => {
                         if fallback_text.is_empty() {
                             "1".to_string()
                         } else {
@@ -3724,6 +4589,7 @@ fn tokenize_paragraph(
                     text: resolved,
                     style,
                     explicit_rtl: style.rtl,
+                    border: None,
                 });
             }
             InlineIR::FootnoteRef {
@@ -3748,6 +4614,8 @@ fn tokenize_paragraph(
                 style,
             }),
             InlineIR::LineBreak => pieces.push(ResolvedPiece::LineBreak),
+            InlineIR::StyledLineBreak(st) => pieces.push(ResolvedPiece::StyledLineBreak(st)),
+            InlineIR::ClearBreak(c) => pieces.push(ResolvedPiece::ClearBreak(*c)),
             InlineIR::ColumnBreak => {
                 // In MS Word, `<w:br w:type="column"/>` inside a table cell is a no-op.
                 if !para.in_table {
@@ -3758,9 +4626,13 @@ fn tokenize_paragraph(
             InlineIR::InlineImage(img) => pieces.push(ResolvedPiece::Image(img)),
             InlineIR::InlineComposite(comp) => pieces.push(ResolvedPiece::Composite(comp)),
             InlineIR::Ruby(rb) => pieces.push(ResolvedPiece::Ruby(rb)),
+            InlineIR::CombinedText(cb) => pieces.push(ResolvedPiece::CombinedText(cb)),
             InlineIR::Math(m) => pieces.push(ResolvedPiece::Math(m)),
             InlineIR::MathFallback(m) => pieces.push(ResolvedPiece::MathFallback(m)),
             InlineIR::ReviewAnchor(id) => pieces.push(ResolvedPiece::ReviewAnchor(*id)),
+        }
+        if pieces.len() > len_before {
+            piece_to_inline_idx.push(inl_idx);
         }
     }
 
@@ -3781,6 +4653,8 @@ fn tokenize_paragraph(
                     ranges.push(None);
                 }
                 ResolvedPiece::LineBreak
+                | ResolvedPiece::StyledLineBreak(_)
+                | ResolvedPiece::ClearBreak(_)
                 | ResolvedPiece::ColumnBreak
                 | ResolvedPiece::PageBreak => {
                     flat.push('\n');
@@ -3792,6 +4666,7 @@ fn tokenize_paragraph(
                 ResolvedPiece::Image(_)
                 | ResolvedPiece::Composite(_)
                 | ResolvedPiece::Ruby(_)
+                | ResolvedPiece::CombinedText(_)
                 | ResolvedPiece::Math(_)
                 | ResolvedPiece::MathFallback(_)
                 | ResolvedPiece::Footnote { .. } => {
@@ -3829,18 +4704,27 @@ fn tokenize_paragraph(
         None
     };
     let mut out = Vec::new();
+    let mut inline_tok_starts: Vec<usize> = vec![usize::MAX; para.inlines.len() + 1];
     for (p_idx, piece) in pieces.into_iter().enumerate() {
+        let inl_idx = piece_to_inline_idx[p_idx];
+        if inline_tok_starts[inl_idx] == usize::MAX {
+            inline_tok_starts[inl_idx] = out.len();
+        }
         match piece {
             ResolvedPiece::Text {
                 text,
                 style,
                 explicit_rtl,
+                border,
             } => {
                 if text.is_empty() {
                     continue;
                 }
+                let out_start = out.len();
+                let mut used_bidi = false;
                 if let Some((ref lvls, ref ranges)) = bidi_levels {
                     if let Some((start_b, end_b)) = ranges[p_idx] {
+                        used_bidi = true;
                         let sub_lvls = &lvls[start_b..end_b];
                         let mut pos = 0usize;
                         while pos < text.len() {
@@ -3868,26 +4752,43 @@ fn tokenize_paragraph(
                                 lvl % 2 == 1,
                                 lvl,
                                 eff_char_delta,
+                                para.kinsoku,
                                 legacy_cell_hyphen_budget_pt,
                                 pool,
                                 &mut out,
                             );
                             pos = end;
                         }
-                        continue;
                     }
                 }
-                let eff_char_delta = if style.skip_doc_grid_char_delta { 0.0 } else { char_delta };
-                split_directional_slice(
-                    &text,
-                    style,
-                    false,
-                    0,
-                    eff_char_delta,
-                    legacy_cell_hyphen_budget_pt,
-                    pool,
-                    &mut out,
-                );
+                if !used_bidi {
+                    let eff_char_delta =
+                        if style.skip_doc_grid_char_delta { 0.0 } else { char_delta };
+                    split_directional_slice(
+                        &text,
+                        style,
+                        false,
+                        0,
+                        eff_char_delta,
+                        para.kinsoku,
+                        legacy_cell_hyphen_budget_pt,
+                        pool,
+                        &mut out,
+                    );
+                }
+                if let Some(bdr) = border {
+                    for tok in &mut out[out_start..] {
+                        match tok {
+                            AtomicToken::Word { segments, .. }
+                            | AtomicToken::Spaces { segments, .. } => {
+                                for seg in segments {
+                                    seg.border = Some(bdr);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
             ResolvedPiece::Footnote {
                 footnote_id,
@@ -3943,11 +4844,18 @@ fn tokenize_paragraph(
                 style: style.clone(),
             }),
             ResolvedPiece::LineBreak => out.push(AtomicToken::ForcedLineBreak),
+            ResolvedPiece::StyledLineBreak(st) => {
+                out.push(AtomicToken::ForcedStyledLineBreak(Box::new(st.clone())));
+            }
+            ResolvedPiece::ClearBreak(c) => out.push(AtomicToken::ForcedClearBreak(c)),
             ResolvedPiece::ColumnBreak => out.push(AtomicToken::ForcedColumnBreak),
             ResolvedPiece::PageBreak => out.push(AtomicToken::ForcedPageBreak),
             ResolvedPiece::Image(img) => out.push(AtomicToken::Image(img.clone())),
             ResolvedPiece::Composite(comp) => out.push(AtomicToken::Composite(comp.clone())),
             ResolvedPiece::Ruby(rb) => out.push(AtomicToken::Ruby(shape_ruby_inline(rb, pool))),
+            ResolvedPiece::CombinedText(cb) => {
+                out.push(AtomicToken::CombinedText(shape_combined_text_inline(cb, pool)))
+            }
             ResolvedPiece::ReviewAnchor(id) => out.push(AtomicToken::ReviewAnchor(id)),
             ResolvedPiece::Math(math) => {
                 if let Some(m) = math_measurer.measure_native_math(math, pool) {
@@ -4002,6 +4910,7 @@ fn tokenize_paragraph(
                                             space_count: 0,
                                             shrinkable_count: 0,
                                             shrinkable_w_pt: 0.0,
+                                            is_ideographic: false,
                                         });
                                     }
                                 }
@@ -4020,11 +4929,23 @@ fn tokenize_paragraph(
         }
     }
 
+    let raw_end = out.len();
+    inline_tok_starts[para.inlines.len()] = raw_end;
+    let mut back = raw_end;
+    for slot in inline_tok_starts.iter_mut().rev() {
+        if *slot == usize::MAX {
+            *slot = back;
+        } else {
+            back = *slot;
+        }
+    }
+
     // ECMA-376 §17.3.1.2 (`autoSpaceDE`) & §17.3.1.3 (`autoSpaceDN`): in East Asian layout,
     // MS Word inserts a 1/4-em automatic spacer between adjacent CJK ideographs/kana/hangul
     // and ASCII letters or digits unless explicitly disabled.
     if settings.use_fe_layout && (para.auto_space_de || para.auto_space_dn) && out.len() >= 2 {
         let mut spaced: Vec<AtomicToken> = Vec::with_capacity(out.len() + 8);
+        let mut raw_to_spaced: Vec<usize> = Vec::with_capacity(out.len() + 1);
         let is_cjk_autospace = |c: char| {
             matches!(
                 c,
@@ -4074,22 +4995,29 @@ fn tokenize_paragraph(
                 _ => None,
             };
             if let Some((gap_pt, lvl)) = need_gap {
+                let shrinkable = !settings.compress_cjk_punctuation;
                 spaced.push(AtomicToken::Spaces {
                     rtl: false,
                     bidi_level: lvl,
                     segments: Vec::new(),
                     width_pt: gap_pt,
                     space_count: 1,
-                    shrinkable_count: 0,
-                    shrinkable_w_pt: 0.0,
+                    shrinkable_count: usize::from(shrinkable),
+                    shrinkable_w_pt: if shrinkable { gap_pt } else { 0.0 },
+                    is_ideographic: false,
                 });
             }
+            raw_to_spaced.push(spaced.len());
             spaced.push(tok);
         }
-        return spaced;
+        raw_to_spaced.push(spaced.len());
+        for s in &mut inline_tok_starts {
+            *s = raw_to_spaced[(*s).min(raw_to_spaced.len() - 1)];
+        }
+        return (spaced, inline_tok_starts);
     }
 
-    out
+    (out, inline_tok_starts)
 }
 
 fn split_directional_slice(
@@ -4098,6 +5026,7 @@ fn split_directional_slice(
     rtl: bool,
     bidi_level: u8,
     char_delta_pt: f64,
+    kinsoku: bool,
     legacy_cell_hyphen_budget_pt: Option<f64>,
     pool: &mut FontPool,
     out: &mut Vec<AtomicToken>,
@@ -4147,54 +5076,78 @@ fn split_directional_slice(
                 }
             }
             let sp_str = &rest[..len];
-            let segs = if char_delta_pt.abs() > 1e-4 && sp_str.contains('\u{3000}') {
-                let id_style = ResolvedRunStyle {
-                    tracking_pt: style.tracking_pt + char_delta_pt,
-                    ..style.clone()
-                };
-                let mut parts = Vec::new();
-                let mut s_pos = 0usize;
-                while s_pos < sp_str.len() {
-                    let is_id = sp_str[s_pos..].starts_with('\u{3000}');
-                    let mut s_end = s_pos;
-                    for c in sp_str[s_pos..].chars() {
-                        if (c == '\u{3000}') != is_id {
-                            break;
-                        }
-                        s_end += c.len_utf8();
-                    }
-                    let use_st = if is_id { &id_style } else { style };
-                    parts.extend(shape_text_run(pool, &sp_str[s_pos..s_end], use_st, rtl));
-                    s_pos = s_end;
-                }
-                parts
-            } else {
-                shape_text_run(pool, sp_str, style, rtl)
-            };
+            let segs = shape_text_run(pool, sp_str, style, rtl);
             let w: f64 = segs.iter().map(|s| s.width_pt).sum();
             let sc = sp_str.chars().count();
-            let shrinkable_count = sp_str.chars().filter(|&c| c != '\u{3000}').count();
-            let shrinkable_w_pt = if shrinkable_count == sc {
-                w
-            } else if shrinkable_count == 0 {
-                0.0
-            } else {
-                segs.iter()
-                    .filter(|s| !s.text.contains('\u{3000}'))
-                    .map(|s| s.width_pt)
-                    .sum()
-            };
             out.push(AtomicToken::Spaces {
                 rtl,
                 bidi_level,
                 segments: segs,
                 width_pt: w,
                 space_count: sc,
-                shrinkable_count,
-                shrinkable_w_pt,
+                shrinkable_count: sc,
+                shrinkable_w_pt: w,
+                is_ideographic: false,
             });
             idx += len;
             continue;
+        }
+
+        // Fullwidth ideographic space (U+3000) hangs at line wrap like breakable whitespace
+        // (never overflowing onto a blank continuation line), yet retains its 1em advance
+        // within the line margin on right/center/left final lines and preserves underlining.
+        if first_ch == '\u{3000}' {
+            let tok_str = &rest[..first_ch.len_utf8()];
+            let segs = if char_delta_pt.abs() > 1e-4 {
+                let id_style = ResolvedRunStyle {
+                    tracking_pt: style.tracking_pt + char_delta_pt,
+                    ..style.clone()
+                };
+                shape_text_run(pool, tok_str, &id_style, rtl)
+            } else {
+                shape_text_run(pool, tok_str, style, rtl)
+            };
+            let w: f64 = segs.iter().map(|s| s.width_pt).sum();
+            out.push(AtomicToken::Spaces {
+                rtl,
+                bidi_level,
+                segments: segs,
+                width_pt: w,
+                space_count: 1,
+                shrinkable_count: 0,
+                shrinkable_w_pt: 0.0,
+                is_ideographic: true,
+            });
+            idx += first_ch.len_utf8();
+            continue;
+        }
+
+        // Tibetan syllable segmentation: permit breaks right after tsheg (U+0F0B) or shad (U+0F0D/0F0E)
+        // while keeping subjoined letters and vowel signs attached to the syllable.
+        if is_tibetan_char(first_ch) {
+            let len = next_tibetan_syllable_end(rest);
+            if len > 0 {
+                let tok_str = &rest[..len];
+                push_word_token(tok_str, style, rtl, bidi_level, 0.0, pool, out);
+                idx += len;
+                continue;
+            }
+        }
+
+        // Southeast Asian spaceless scripts (Lao, Khmer, Myanmar): segment contiguous
+        // runs into orthographic syllable tokens so lines break cleanly without splitting
+        // preposed vowels, tone marks, coeng subscripts, or medial stacks.
+        // Thai (`0x0E00..=0x0E7F`) stays grouped between whitespace like standard words in
+        // Word without a Thai dictionary, falling back to cluster-safe syllable splitting in
+        // `emergency_split_word` only when a single contiguous Thai run exceeds the line width.
+        if is_sea_syllable_char(first_ch) && !is_thai_char(first_ch) {
+            let len = next_sea_syllable_end(rest);
+            if len > 0 {
+                let tok_str = &rest[..len];
+                push_word_token(tok_str, style, rtl, bidi_level, 0.0, pool, out);
+                idx += len;
+                continue;
+            }
         }
 
         // When OpenType kerning (`w:kern`) is active on a CJK run, shape contiguous CJK
@@ -4204,10 +5157,10 @@ fn split_directional_slice(
         if kern_enabled
             && !rtl
             && char_delta_pt.abs() < 1e-4
-            && (is_cjk_no_end_punct(first_ch) || is_breakable_cjk(first_ch))
+            && ((kinsoku && is_cjk_no_end_punct(first_ch)) || is_breakable_cjk_char(first_ch, kinsoku))
         {
             if let Some(consumed) =
-                try_push_kerned_cjk_span(rest, style, bidi_level, pool, out)
+                try_push_kerned_cjk_span(rest, style, bidi_level, kinsoku, pool, out)
             {
                 idx += consumed;
                 continue;
@@ -4216,13 +5169,13 @@ fn split_directional_slice(
 
         // CJK kinsoku: opening brackets/quotes (`no-end`) bind to the following glyph so they
         // never dangle at line-end, while closing punctuation/small kana (`no-start`) bind to
-        // the preceding glyph so they never begin a wrapped line.
-        if is_cjk_no_end_punct(first_ch) {
+        // the preceding glyph so they never begin a wrapped line (disabled when `<w:kinsoku w:val="0"/>`).
+        if kinsoku && is_cjk_no_end_punct(first_ch) {
             let mut len = first_ch.len_utf8();
             // Consume any consecutive opening marks plus the first following non-space char.
             let mut attached_base = false;
             for ch in rest[len..].chars() {
-                if ch == '\n' || ch == '\r' || ch == '\t' || is_breakable_space(ch) {
+                if ch == '\n' || ch == '\r' || ch == '\t' || ch == '\u{3000}' || is_breakable_space(ch) {
                     break;
                 }
                 if !attached_base {
@@ -4242,13 +5195,15 @@ fn split_directional_slice(
             continue;
         }
 
-        if is_breakable_cjk(first_ch) {
+        if is_breakable_cjk_char(first_ch, kinsoku) {
             let mut len = first_ch.len_utf8();
-            for ch in rest[len..].chars() {
-                if is_cjk_no_start_punct(ch) {
-                    len += ch.len_utf8();
-                } else {
-                    break;
+            if kinsoku {
+                for ch in rest[len..].chars() {
+                    if is_cjk_no_start_punct(ch) {
+                        len += ch.len_utf8();
+                    } else {
+                        break;
+                    }
                 }
             }
             let tok_str = &rest[..len];
@@ -4287,10 +5242,15 @@ fn split_directional_slice(
             false
         };
         for ch in rest.chars() {
-            if ch == '\n' || ch == '\r' || ch == '\t' || is_breakable_space(ch) {
+            if ch == '\n' || ch == '\r' || ch == '\t' || ch == '\u{3000}' || is_breakable_space(ch) {
                 break;
             }
-            if len > 0 && (is_breakable_cjk(ch) || is_cjk_no_end_punct(ch)) {
+            if len > 0
+                && (is_breakable_cjk_char(ch, kinsoku)
+                    || (kinsoku && is_cjk_no_end_punct(ch))
+                    || is_tibetan_char(ch)
+                    || (is_sea_syllable_char(ch) && !is_thai_char(ch)))
+            {
                 break;
             }
             len += ch.len_utf8();
@@ -4319,6 +5279,54 @@ fn split_directional_slice(
     }
 }
 
+/// In MS Word, a positive `firstLine` indent inside a narrow table cell does not push
+/// a short 1-2 character / single-cluster cell label onto a second line when `firstLine`
+/// exceeds the cell's usable width. Multi-character words wider than the cell itself
+/// (which still wrap across lines even without `firstLine`) keep their native `firstLine`
+/// indent so first-line breaks match MS Word.
+fn effective_first_line_indent_pt(
+    para: &ParagraphIR,
+    tokens: &[AtomicToken],
+    avail_width_pt: f64,
+    eff_ind_right: f64,
+) -> f64 {
+    if !para.in_table || para.ind_first_line_pt <= 0.0 || para.list_marker.is_some() {
+        return para.ind_first_line_pt;
+    }
+    let band_w = if para.bidi {
+        avail_width_pt - para.ind_right_pt - para.ind_left_pt
+    } else {
+        avail_width_pt - eff_ind_right - para.ind_left_pt
+    };
+    if para.ind_first_line_pt <= (band_w - 4.0).max(0.0) {
+        return para.ind_first_line_pt;
+    }
+    let mut total_w = 0.0f64;
+    let mut total_chars = 0usize;
+    for tok in tokens {
+        match tok {
+            AtomicToken::Word {
+                raw_text,
+                width_pt,
+                ..
+            } => {
+                total_w += *width_pt;
+                total_chars += raw_text.chars().count();
+            }
+            AtomicToken::ReviewAnchor(_) => {}
+            _ => return para.ind_first_line_pt,
+        }
+    }
+    if total_chars == 0 {
+        return para.ind_first_line_pt;
+    }
+    if total_w <= band_w + 0.5 || (total_chars <= 2 && total_w <= band_w.max(12.0) + 6.0) {
+        0.0
+    } else {
+        para.ind_first_line_pt
+    }
+}
+
 /// Under `<w:docGrid w:type="linesAndChars"|"snapToChars"/>` with `<w:adjustRightInd/>`,
 /// MS Word rounds the available East Asian line width down to an integer multiple of the
 /// character grid pitch by increasing the effective right indent.
@@ -4327,7 +5335,9 @@ fn effective_right_indent_pt(para: &ParagraphIR, avail_width_pt: f64) -> f64 {
     if !para.bidi && para.snap_to_grid && para.adjust_right_ind {
         if let Some(pitch) = para.character_grid_pitch_pt.filter(|&p| p >= 1.0) {
             let has_cjk = para.inlines.iter().any(|inl| match inl {
-                InlineIR::Text(tr) => tr.text.chars().any(is_east_asian_scalar),
+                InlineIR::Text(tr) | InlineIR::BorderedText { run: tr, .. } => {
+                    tr.text.chars().any(is_east_asian_scalar)
+                }
                 InlineIR::Ruby(_) => true,
                 _ => false,
             });
@@ -4351,6 +5361,7 @@ fn try_push_kerned_cjk_span(
     rest: &str,
     style: &ResolvedRunStyle,
     bidi_level: u8,
+    kinsoku: bool,
     pool: &mut FontPool,
     out: &mut Vec<AtomicToken>,
 ) -> Option<usize> {
@@ -4359,11 +5370,11 @@ fn try_push_kerned_cjk_span(
     while pos < rest.len() {
         let sub = &rest[pos..];
         let ch = sub.chars().next()?;
-        if is_cjk_no_end_punct(ch) {
+        if kinsoku && is_cjk_no_end_punct(ch) {
             let mut len = ch.len_utf8();
             let mut attached_base = false;
             for nc in sub[len..].chars() {
-                if nc == '\n' || nc == '\r' || nc == '\t' || is_breakable_space(nc) {
+                if nc == '\n' || nc == '\r' || nc == '\t' || nc == '\u{3000}' || is_breakable_space(nc) {
                     break;
                 }
                 if !attached_base {
@@ -4379,13 +5390,15 @@ fn try_push_kerned_cjk_span(
             }
             bounds.push((pos, pos + len));
             pos += len;
-        } else if is_breakable_cjk(ch) {
+        } else if is_breakable_cjk_char(ch, kinsoku) {
             let mut len = ch.len_utf8();
-            for nc in sub[len..].chars() {
-                if is_cjk_no_start_punct(nc) {
-                    len += nc.len_utf8();
-                } else {
-                    break;
+            if kinsoku {
+                for nc in sub[len..].chars() {
+                    if is_cjk_no_start_punct(nc) {
+                        len += nc.len_utf8();
+                    } else {
+                        break;
+                    }
                 }
             }
             bounds.push((pos, pos + len));
@@ -4460,8 +5473,10 @@ fn try_push_kerned_cjk_span(
                     face_win_ascent_ratio: seg.face_win_ascent_ratio,
                     face_win_descent_ratio: seg.face_win_descent_ratio,
                     face_word_single_ratio: seg.face_word_single_ratio,
+                    face_ext_leading_ratio: seg.face_ext_leading_ratio,
                     face_east_asian_family: seg.face_east_asian_family,
                     is_fallback_face: seg.is_fallback_face,
+                    border: seg.border,
                 };
                 per_tok[ti].push(ns);
             }
@@ -4512,7 +5527,13 @@ fn try_push_kerned_arabic_span(
     while pos < rest.len() {
         let sub = &rest[pos..];
         let ch = sub.chars().next()?;
-        if ch == '\n' || ch == '\r' || ch == '\t' || is_breakable_cjk(ch) || is_cjk_no_end_punct(ch) {
+        if ch == '\n'
+            || ch == '\r'
+            || ch == '\t'
+            || ch == '\u{3000}'
+            || is_breakable_cjk(ch)
+            || is_cjk_no_end_punct(ch)
+        {
             break;
         }
         if is_breakable_space(ch) {
@@ -4532,6 +5553,7 @@ fn try_push_kerned_arabic_span(
                 if nc == '\n'
                     || nc == '\r'
                     || nc == '\t'
+                    || nc == '\u{3000}'
                     || is_breakable_space(nc)
                     || (len > 0 && (is_breakable_cjk(nc) || is_cjk_no_end_punct(nc)))
                 {
@@ -4634,8 +5656,10 @@ fn try_push_kerned_arabic_span(
                     face_win_ascent_ratio: seg.face_win_ascent_ratio,
                     face_win_descent_ratio: seg.face_win_descent_ratio,
                     face_word_single_ratio: seg.face_word_single_ratio,
+                    face_ext_leading_ratio: seg.face_ext_leading_ratio,
                     face_east_asian_family: seg.face_east_asian_family,
                     is_fallback_face: seg.is_fallback_face,
+                    border: seg.border,
                 };
                 per_tok[ti].push(ns);
             }
@@ -4679,6 +5703,7 @@ fn try_push_kerned_arabic_span(
                 space_count: sc,
                 shrinkable_count,
                 shrinkable_w_pt,
+                is_ideographic: false,
             });
         } else {
             let w: f64 = norm_segs.iter().map(|s| s.width_pt).sum();
@@ -4873,26 +5898,23 @@ fn emergency_split_word(
     rtl: bool,
     bidi_level: u8,
     budget_pt: f64,
+    require_fit: bool,
     pool: &mut FontPool,
 ) -> Option<(AtomicToken, AtomicToken)> {
-    let char_indices: Vec<usize> = raw_text
-        .char_indices()
-        .map(|(i, _)| i)
-        .chain(std::iter::once(raw_text.len()))
-        .collect();
-    if char_indices.len() <= 2 {
+    let boundaries = cluster_boundaries(raw_text);
+    if boundaries.len() <= 2 {
         return None;
     }
 
     let mut lo = 1usize;
-    let mut hi = char_indices.len() - 2;
-    let mut best_k = 1usize;
+    let mut hi = boundaries.len() - 2;
+    let mut best_k = if require_fit { 0usize } else { 1usize };
     while lo <= hi {
         let mid = (lo + hi) / 2;
-        let sub = &raw_text[..char_indices[mid]];
+        let sub = &raw_text[..boundaries[mid]];
         let segs = shape_text_run(pool, sub, style, rtl);
         let w: f64 = segs.iter().map(|s| s.width_pt).sum();
-        if w <= budget_pt {
+        if w <= budget_pt + 1e-3 {
             best_k = mid;
             lo = mid + 1;
         } else if mid == 1 {
@@ -4902,7 +5924,10 @@ fn emergency_split_word(
         }
     }
 
-    let split_byte = char_indices[best_k];
+    if best_k == 0 {
+        return None;
+    }
+    let split_byte = boundaries[best_k];
     let pref_str = &raw_text[..split_byte];
     let rem_str = &raw_text[split_byte..];
     if pref_str.is_empty() || rem_str.is_empty() {
@@ -4961,16 +5986,22 @@ fn detect_hypher_lang(word: &str, lang_hint: Option<&str>) -> Option<hypher::Lan
 fn resolve_list_tab_x(
     after_marker_x: f64,
     ind_left_pt: f64,
+    ind_first_line_pt: f64,
+    skip_hanging_tab: bool,
     tabs: &[TabStopIR],
     default_tab_pt: f64,
 ) -> f64 {
-    // ECMA-376 §17.3.1.38: a paragraph's hanging `ind_left_pt` competes with explicit tab stops
-    // (including numbering `<w:tab w:val="num"/>`), so whichever stop comes first after the marker wins.
+    // ECMA-376 §17.3.1.38: a paragraph's hanging indent (`ind_first_line_pt < 0`) establishes
+    // an implicit numbering tab stop at `ind_left_pt` (unless suppressed by compat settings or
+    // `<w:tab w:val="clear"/>` at `ind_left_pt`), competing with explicit left/num tab stops.
     let explicit_next = tabs
         .iter()
-        .find(|t| t.pos_pt > after_marker_x + 0.01)
+        .find(|t| t.align == TabAlignKind::Left && t.pos_pt > after_marker_x + 0.01)
         .map(|t| t.pos_pt);
-    let hanging_next = (ind_left_pt > after_marker_x + 0.01).then_some(ind_left_pt);
+    let hanging_next = (!skip_hanging_tab
+        && ind_first_line_pt < -0.01
+        && ind_left_pt > after_marker_x + 0.01)
+        .then_some(ind_left_pt);
     match (explicit_next, hanging_next) {
         (Some(ex), Some(hg)) => ex.min(hg),
         (Some(ex), None) => ex,
@@ -4983,17 +6014,20 @@ fn resolve_tab_stop(
     cur_x: f64,
     ind_left_pt: f64,
     ind_first_line_pt: f64,
+    skip_hanging_tab: bool,
     tabs: &[TabStopIR],
     default_tab_pt: f64,
 ) -> TabStopIR {
     // ECMA-376 §17.3.1.38: a hanging indent (`ind_first_line_pt < 0`) establishes an implicit
     // left tab stop at `ind_left_pt` that competes with explicit tab stops and default stops.
-    let implicit_hang = (ind_first_line_pt < -0.5 && ind_left_pt > cur_x + 0.5).then_some(TabStopIR {
-        pos_pt: ind_left_pt,
-        align: TabAlignKind::Left,
-        leader: TabLeaderKind::None,
-    });
-    let explicit_next = tabs.iter().copied().find(|t| t.pos_pt > cur_x + 0.5);
+    let implicit_hang = (!skip_hanging_tab && ind_first_line_pt < -0.5 && ind_left_pt > cur_x + 0.5)
+        .then_some(TabStopIR {
+            pos_pt: ind_left_pt,
+            align: TabAlignKind::Left,
+            leader: TabLeaderKind::None,
+            is_num_tab: false,
+        });
+    let explicit_next = tabs.iter().copied().find(|t| t.pos_pt > cur_x + 0.05);
     match (explicit_next, implicit_hang) {
         (Some(ex), Some(imp)) => {
             if imp.pos_pt < ex.pos_pt {
@@ -5008,6 +6042,7 @@ fn resolve_tab_stop(
             pos_pt: next_default_tab(cur_x, default_tab_pt),
             align: TabAlignKind::Left,
             leader: TabLeaderKind::None,
+            is_num_tab: false,
         },
     }
 }
@@ -5060,8 +6095,238 @@ fn visual_reorder_tokens(tokens: &[AtomicToken], para_bidi: bool) -> Vec<AtomicT
     out
 }
 
+fn trim_trailing_line_spaces(
+    line_tokens: &mut Vec<AtomicToken>,
+    line_avail_w: f64,
+    acc_w: f64,
+    align: ParaAlign,
+    is_last_line: bool,
+    mut trimmed_out: Option<&mut Vec<AtomicToken>>,
+) {
+    let trim_all_ideographic = !is_last_line
+        && matches!(
+            align,
+            ParaAlign::Justify | ParaAlign::Distribute | ParaAlign::Right | ParaAlign::Center
+        );
+    let has_tabs = line_tokens
+        .iter()
+        .any(|t| matches!(t, AtomicToken::Tab { .. } | AtomicToken::PositionalTab { .. }));
+    let mut cur_w = if has_tabs {
+        acc_w
+    } else {
+        line_tokens.iter().map(AtomicToken::natural_width).sum()
+    };
+    while let Some(AtomicToken::Spaces {
+        is_ideographic,
+        width_pt,
+        ..
+    }) = line_tokens.last()
+    {
+        let should_trim = if !*is_ideographic || trim_all_ideographic {
+            true
+        } else {
+            cur_w > line_avail_w + 1e-3
+        };
+        if !should_trim {
+            break;
+        }
+        cur_w = (cur_w - *width_pt).max(0.0);
+        if let Some(sp) = line_tokens.pop() {
+            if let Some(out) = trimmed_out.as_deref_mut() {
+                out.push(sp);
+            }
+        }
+    }
+}
+
 fn is_breakable_space(ch: char) -> bool {
-    matches!(ch, ' ' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{205F}' | '\u{3000}')
+    matches!(ch, ' ' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{205F}')
+}
+
+fn is_indic_virama_or_joiner(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x094D // Devanagari virama
+            | 0x09CD // Bengali virama
+            | 0x0A4D // Gurmukhi virama
+            | 0x0ACD // Gujarati virama
+            | 0x0B4D // Oriya virama
+            | 0x0BCD // Tamil virama
+            | 0x0C4D // Telugu virama
+            | 0x0CCD // Kannada virama
+            | 0x0D4D // Malayalam virama
+            | 0x0DCA // Sinhala al-lakuna
+            | 0x1039 // Myanmar virama
+            | 0x17D2 // Khmer coeng
+            | 0x200D // ZWJ
+    )
+}
+
+fn is_sea_preposed_vowel(ch: char) -> bool {
+    matches!(ch as u32, 0x0E40..=0x0E44 | 0x0EC0..=0x0EC4)
+}
+
+/// Returns cluster-safe byte boundaries (`[0, ..., s.len()]`) that never split inside
+/// Unicode combining sequences, Indic akshara conjuncts (virama + consonant), Khmer coeng
+/// subscripts, Myanmar virama/medial stacks, Tibetan clusters, or Thai/Lao preposed-vowel clusters.
+pub(crate) fn cluster_boundaries(s: &str) -> Vec<usize> {
+    let mut out = Vec::with_capacity(s.len().min(64) + 2);
+    out.push(0);
+    let mut prev: Option<char> = None;
+    for (idx, ch) in s.char_indices() {
+        if let Some(p) = prev {
+            let keep_joined = super::shaper::is_combining_mark(ch)
+                || matches!(ch, '\u{200C}' | '\u{200D}' | '\u{0F0B}')
+                || is_indic_virama_or_joiner(p)
+                || is_sea_preposed_vowel(p)
+                || (is_thai_char(p) && is_thai_lao_following_vowel_or_mark(ch));
+            if !keep_joined {
+                out.push(idx);
+            }
+        }
+        prev = Some(ch);
+    }
+    out.push(s.len());
+    out
+}
+
+fn is_tibetan_char(ch: char) -> bool {
+    matches!(ch as u32, 0x0F00..=0x0FFF)
+}
+
+fn next_tibetan_syllable_end(rest: &str) -> usize {
+    let mut len = 0usize;
+    let mut saw_break_mark = false;
+    for ch in rest.chars() {
+        if !is_tibetan_char(ch) {
+            break;
+        }
+        if saw_break_mark && !matches!(ch, '\u{0F0B}' | '\u{0F0C}' | '\u{0F0D}' | '\u{0F0E}' | '\u{0F14}') {
+            break;
+        }
+        len += ch.len_utf8();
+        if matches!(ch, '\u{0F0B}' | '\u{0F0D}' | '\u{0F0E}' | '\u{0F14}') {
+            saw_break_mark = true;
+        }
+    }
+    len
+}
+
+#[inline]
+fn is_thai_char(ch: char) -> bool {
+    matches!(ch as u32, 0x0E00..=0x0E7F)
+}
+
+fn is_sea_syllable_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0E00..=0x0E7F // Thai
+            | 0x0E80..=0x0EFF // Lao
+            | 0x1000..=0x109F // Myanmar
+            | 0x1780..=0x17FF // Khmer
+            | 0xAA60..=0xAA7F // Myanmar Ext-A
+    )
+}
+
+fn is_thai_lao_following_vowel_or_mark(ch: char) -> bool {
+    super::shaper::is_combining_mark(ch)
+        || matches!(
+            ch as u32,
+            0x0E30 | 0x0E32 | 0x0E33 | 0x0E45 | 0x0E46 | 0x0E2F
+                | 0x0EB0 | 0x0EB2 | 0x0EB3 | 0x0EC6 | 0x0EAF
+        )
+}
+
+fn is_khmer_myanmar_attached(ch: char) -> bool {
+    super::shaper::is_combining_mark(ch)
+        || matches!(
+            ch as u32,
+            0x1039 | 0x103A | 0x17D2 | 0x17D7 | 0x17DC | 0x200C | 0x200D
+        )
+}
+
+/// Segments one orthographic syllable/cluster from a spaceless SEA script run
+/// (Thai, Lao, Khmer, Myanmar) while keeping preposed vowels, tone marks, dependent
+/// vowels, coeng subscripts, and virama conjuncts strictly unbroken.
+pub(crate) fn next_sea_syllable_end(rest: &str) -> usize {
+    let mut chars = rest.char_indices().peekable();
+    let Some((_, first)) = chars.next() else {
+        return 0;
+    };
+    let mut len = first.len_utf8();
+    let mut prev = first;
+
+    // Leading preposed vowel (Thai/Lao เ แ โ ใ ไ / ເ ແ ໂ ໃ ໄ) binds to the following base consonant.
+    if is_sea_preposed_vowel(first) {
+        if let Some(&(_, next_ch)) = chars.peek() {
+            if is_sea_syllable_char(next_ch) && !is_sea_preposed_vowel(next_ch) {
+                chars.next();
+                len += next_ch.len_utf8();
+                prev = next_ch;
+            }
+        }
+    }
+
+    // Consume combining marks, dependent vowels, coeng/virama + subjoined consonant stacks.
+    while let Some(&(_, ch)) = chars.peek() {
+        if !is_sea_syllable_char(ch) && !super::shaper::is_combining_mark(ch) && !matches!(ch, '\u{200C}' | '\u{200D}') {
+            break;
+        }
+        if is_indic_virama_or_joiner(prev) {
+            // Subjoined/conjunct consonant after coeng/virama stays in the same syllable.
+            chars.next();
+            len += ch.len_utf8();
+            prev = ch;
+            continue;
+        }
+        if is_thai_lao_following_vowel_or_mark(ch) || is_khmer_myanmar_attached(ch) {
+            chars.next();
+            len += ch.len_utf8();
+            prev = ch;
+            continue;
+        }
+        break;
+    }
+    len
+}
+
+/// Evenly distributes extra horizontal space across cluster boundaries in `items` for
+/// `w:jc="distribute"` (single-token runs) and `w:jc="thaiDistribute"`, keeping combining
+/// marks attached to their base glyphs.
+fn distribute_line_clusters(items: &mut [(f64, PlacedInline)], text_start_x: f64, avail_w: f64) {
+    let mut total_w = 0.0f64;
+    let mut adv_slots = 0usize;
+    for (_, it) in items.iter() {
+        if let PlacedInline::Text(seg) = it {
+            total_w += seg.width_pt;
+            adv_slots += seg.glyphs.iter().filter(|g| g.x_advance_em > 1e-4).count();
+        }
+    }
+    if adv_slots <= 1 || avail_w <= total_w + 0.5 {
+        return;
+    }
+    let gap_pt = (avail_w - total_w) / (adv_slots - 1) as f64;
+    let mut seen = 0usize;
+    let mut cur_x = text_start_x;
+    for (x, it) in items.iter_mut() {
+        *x = cur_x;
+        if let PlacedInline::Text(seg) = it {
+            let sz = seg.render_size_pt.max(0.5);
+            let gap_em = gap_pt / sz;
+            let mut seg_w = 0.0f64;
+            for g in &mut seg.glyphs {
+                if g.x_advance_em > 1e-4 {
+                    seen += 1;
+                    if seen < adv_slots {
+                        g.x_advance_em += gap_em;
+                    }
+                }
+                seg_w += g.x_advance_em * sz;
+            }
+            seg.width_pt = seg_w;
+            cur_x += seg_w;
+        }
+    }
 }
 
 fn is_strong_rtl_char(ch: char) -> bool {
@@ -5086,6 +6351,23 @@ fn is_east_asian_scalar(ch: char) -> bool {
 }
 
 fn is_breakable_cjk(ch: char) -> bool {
+    is_breakable_cjk_char(ch, true)
+}
+
+fn is_breakable_cjk_char(ch: char, kinsoku: bool) -> bool {
+    let in_cjk = matches!(
+        ch as u32,
+        0x3001..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3400..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF01..=0xFF65
+            | 0x20000..=0x2FA1F
+    );
+    if !kinsoku {
+        return in_cjk;
+    }
     matches!(
         ch as u32,
         0x3040..=0x30FF
@@ -5107,6 +6389,8 @@ fn is_cjk_no_start_punct(ch: char) -> bool {
             | '」' | '』' | '〕' | '〉' | '］' | '｝' | 'ー' | '々' | '・' | '…' | '—' | '～'
             | '·' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ'
             | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ッ' | 'ャ' | 'ュ' | 'ョ' | 'ヮ' | 'ヶ' | 'ヵ'
+            | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' | '〻' | '〜' | '‼' | '⁇' | '⁈' | '⁉'
+            | '°' | '′' | '″' | '℃' | '‰' | '％' | '〗' | '〙' | '〛' | '〞' | '〟' | '｠'
     )
 }
 
@@ -5114,6 +6398,7 @@ fn is_cjk_no_end_punct(ch: char) -> bool {
     matches!(
         ch,
         '（' | '【' | '《' | '「' | '『' | '“' | '‘' | '〔' | '〈' | '［' | '｛' | '￥' | '＄'
+            | '〖' | '〘' | '〚' | '〝' | '｟' | '￡' | '￠'
     )
 }
 
@@ -5340,6 +6625,27 @@ fn is_breakable_after_char(ch: char) -> bool {
     matches!(ch, '-' | '\u{2010}' | '\u{2013}' | '\u{2014}' | '\u{00AD}' | '/' | '\u{200B}')
 }
 
+fn is_cjk_justify_boundary(prev: &AtomicToken, next: &AtomicToken) -> bool {
+    match (prev, next) {
+        (AtomicToken::Word { raw_text: pt, .. }, AtomicToken::Word { raw_text: nt, .. }) => {
+            let Some(last_ch) = pt.chars().last() else {
+                return false;
+            };
+            let Some(first_ch) = nt.chars().next() else {
+                return false;
+            };
+            is_east_asian_scalar(last_ch) || is_east_asian_scalar(first_ch)
+        }
+        (AtomicToken::Word { raw_text: pt, .. }, AtomicToken::Spaces { .. }) => {
+            pt.chars().last().is_some_and(is_east_asian_scalar)
+        }
+        (AtomicToken::Spaces { .. }, AtomicToken::Word { raw_text: nt, .. }) => {
+            nt.chars().next().is_some_and(is_east_asian_scalar)
+        }
+        _ => false,
+    }
+}
+
 fn can_break_between(prev: &AtomicToken, next: &AtomicToken) -> bool {
     use AtomicToken::*;
     match (prev, next) {
@@ -5348,6 +6654,8 @@ fn can_break_between(prev: &AtomicToken, next: &AtomicToken) -> bool {
             | Tab { .. }
             | PositionalTab { .. }
             | ForcedLineBreak
+            | ForcedStyledLineBreak(_)
+            | ForcedClearBreak(_)
             | ForcedColumnBreak
             | ForcedPageBreak
             | ReviewAnchor(_),
@@ -5359,6 +6667,8 @@ fn can_break_between(prev: &AtomicToken, next: &AtomicToken) -> bool {
             | Tab { .. }
             | PositionalTab { .. }
             | ForcedLineBreak
+            | ForcedStyledLineBreak(_)
+            | ForcedClearBreak(_)
             | ForcedColumnBreak
             | ForcedPageBreak
             | ReviewAnchor(_),
@@ -5405,6 +6715,12 @@ fn can_break_between(prev: &AtomicToken, next: &AtomicToken) -> bool {
                 }
                 return true;
             }
+            if matches!(last_ch, '\u{0F0B}' | '\u{0F0D}' | '\u{0F0E}' | '\u{0F14}') {
+                return true;
+            }
+            if is_sea_syllable_char(last_ch) && is_sea_syllable_char(first_ch) {
+                return true;
+            }
             if is_east_asian_scalar(last_ch) || is_east_asian_scalar(first_ch) {
                 return !is_cjk_no_end_punct(last_ch) && !is_cjk_no_start_punct(first_ch);
             }
@@ -5428,11 +6744,11 @@ fn can_break_between(prev: &AtomicToken, next: &AtomicToken) -> bool {
             !nt.starts_with(['.', ',', ';', ':', '!', '?', ')', ']', '}'])
         }
         (Word { raw_text: pt, .. }, Image(_) | Composite(_)) => !pt.ends_with(['(', '[', '{']),
-        (Ruby(_), Word { raw_text: nt, .. }) => nt
+        (Ruby(_) | CombinedText(_), Word { raw_text: nt, .. }) => nt
             .chars()
             .next()
             .is_none_or(|c| !is_cjk_no_start_punct(c)),
-        (Word { raw_text: pt, .. }, Ruby(_)) => pt
+        (Word { raw_text: pt, .. }, Ruby(_) | CombinedText(_)) => pt
             .chars()
             .last()
             .is_none_or(|c| !is_cjk_no_end_punct(c)),
@@ -5617,6 +6933,62 @@ fn shape_ruby_inline(ruby: &RubyInlineIR, pool: &mut FontPool) -> PlacedRuby {
     }
 }
 
+fn shape_combined_text_inline(cb: &CombinedTextInlineIR, pool: &mut FontPool) -> PlacedCombinedText {
+    let mut top_segments = Vec::new();
+    let mut top_w = 0.0f64;
+    for run in &cb.top {
+        for seg in shape_text_run(pool, &run.text, &run.style, false) {
+            top_w += seg.width_pt;
+            top_segments.push(seg);
+        }
+    }
+    let mut bottom_segments = Vec::new();
+    let mut bottom_w = 0.0f64;
+    for run in &cb.bottom {
+        for seg in shape_text_run(pool, &run.text, &run.style, false) {
+            bottom_w += seg.width_pt;
+            bottom_segments.push(seg);
+        }
+    }
+    let (open_str, close_str) = match cb.brackets {
+        CombineBracketsKind::None => (None, None),
+        CombineBracketsKind::Round => (Some("("), Some(")")),
+        CombineBracketsKind::Square => (Some("["), Some("]")),
+        CombineBracketsKind::Angle => (Some("<"), Some(">")),
+        CombineBracketsKind::Curly => (Some("{"), Some("}")),
+    };
+    let mut bracket_style = cb.base_style.clone();
+    bracket_style.east_asian_combine = false;
+    let open_bracket = open_str.and_then(|s| shape_text_run(pool, s, &bracket_style, false).into_iter().next());
+    let close_bracket = close_str.and_then(|s| shape_text_run(pool, s, &bracket_style, false).into_iter().next());
+    let open_w = open_bracket.as_ref().map_or(0.0, |s| s.width_pt);
+    let close_w = close_bracket.as_ref().map_or(0.0, |s| s.width_pt);
+    let inner_w = top_w.max(bottom_w).max(0.5);
+    let width_pt = open_w + inner_w + close_w;
+
+    let sz = cb.base_style.size_pt.max(1.0);
+    let asc = cb.base_style.win_ascent_ratio.max(0.85) * sz;
+    let desc = cb.base_style.win_descent_ratio.max(0.15) * sz;
+    let single = (cb.base_style.word_single_ratio * sz).max(asc + desc);
+
+    PlacedCombinedText {
+        width_pt,
+        open_bracket,
+        close_bracket,
+        top_segments,
+        bottom_segments,
+        inner_x_offset_pt: open_w,
+        top_x_offset_pt: ((inner_w - top_w) * 0.5).max(0.0),
+        bottom_x_offset_pt: ((inner_w - bottom_w) * 0.5).max(0.0),
+        top_raise_pt: sz * 0.42,
+        bottom_drop_pt: sz * 0.12,
+        ascent_pt: asc,
+        descent_pt: desc,
+        single_pt: single,
+        base_size_pt: sz,
+    }
+}
+
 /// Finds the start index `k` of the trailing non-breaking cluster in `line_tokens` attached to
 /// `next_tok`, treating zero-width `ReviewAnchor` markers as completely transparent for line breaks.
 /// Returns `None` when a break is permitted before `next_tok`.
@@ -5779,7 +7151,11 @@ fn single_glyph_char(text: &str, g: &PositionedGlyph) -> Option<char> {
 
 /// Compresses adjacent fullwidth CJK punctuation pairs across token boundaries by half an em
 /// (skipping consecutive middle dots), matching Word's `compressPunctuation` pre-pass.
-fn apply_cjk_punct_pair_compression(tokens: &mut [AtomicToken], is_ja: bool) {
+fn apply_cjk_punct_pair_compression(
+    tokens: &mut [AtomicToken],
+    is_ja: bool,
+    require_kern: bool,
+) {
     #[derive(Clone, Copy)]
     struct PrevPunct {
         tok_idx: usize,
@@ -5792,8 +7168,13 @@ fn apply_cjk_punct_pair_compression(tokens: &mut [AtomicToken], is_ja: bool) {
     let mut prev: Option<PrevPunct> = None;
 
     for tok_idx in 0..tokens.len() {
-        let is_word = matches!(tokens[tok_idx], AtomicToken::Word { .. });
-        if !is_word {
+        let tok_ok = match &tokens[tok_idx] {
+            AtomicToken::Word { style, .. } => {
+                !require_kern || (style.kern_pt > 0.0 && style.size_pt + 1e-4 >= style.kern_pt)
+            }
+            _ => false,
+        };
+        if !tok_ok {
             prev = None;
             continue;
         }
@@ -5940,8 +7321,14 @@ fn available_cjk_punct_shrink_pt(tok: &AtomicToken, is_ja: bool) -> f64 {
     sum
 }
 
-/// Compresses available fullwidth CJK punctuation bearings across `line_tokens` to absorb `overflow_pt`.
-fn compress_cjk_punct_on_line(line_tokens: &mut [AtomicToken], mut overflow_pt: f64, is_ja: bool) {
+/// Compresses available fullwidth CJK punctuation bearings (and Japanese kana bearings under
+/// `compressPunctuationAndJapaneseKana`) across `line_tokens` to absorb `overflow_pt`.
+fn compress_cjk_punct_on_line(
+    line_tokens: &mut [AtomicToken],
+    mut overflow_pt: f64,
+    is_ja: bool,
+    compress_kana: bool,
+) {
     if overflow_pt <= 1e-4 {
         return;
     }
@@ -5973,37 +7360,87 @@ fn compress_cjk_punct_on_line(line_tokens: &mut [AtomicToken], mut overflow_pt: 
         .iter()
         .map(|t| available_cjk_punct_shrink_pt(t, is_ja))
         .sum();
-    if total_avail <= 1e-4 {
-        return;
+    if total_avail > 1e-4 {
+        let ratio = (overflow_pt / total_avail).min(1.0);
+        let mut absorbed_pt = 0.0f64;
+        for tok in line_tokens.iter_mut() {
+            let AtomicToken::Word {
+                segments, width_pt, ..
+            } = tok
+            else {
+                continue;
+            };
+            let mut tok_delta_pt = 0.0f64;
+            for seg in segments.iter_mut() {
+                let mut seg_delta_pt = 0.0f64;
+                let text_ref = &seg.text;
+                let rsz = seg.render_size_pt;
+                for g in seg.glyphs.iter_mut() {
+                    let (l, r) = glyph_remaining_cjk_shrink_em(text_ref, g, is_ja);
+                    if l + r > 0.0 {
+                        let base_em = g.x_advance_em.min(1.0);
+                        let dl = l * base_em * ratio;
+                        let dr = r * base_em * ratio;
+                        g.x_offset_em -= dl;
+                        g.x_advance_em = (g.x_advance_em - dl - dr).max(0.2);
+                        seg_delta_pt += (dl + dr) * rsz;
+                    }
+                }
+                seg.width_pt = (seg.width_pt - seg_delta_pt).max(0.0);
+                tok_delta_pt += seg_delta_pt;
+            }
+            *width_pt = (*width_pt - tok_delta_pt).max(0.0);
+            absorbed_pt += tok_delta_pt;
+        }
+        overflow_pt -= absorbed_pt;
     }
-    let ratio = (overflow_pt / total_avail).min(1.0);
-    for tok in line_tokens.iter_mut() {
-        let AtomicToken::Word {
-            segments, width_pt, ..
-        } = tok
-        else {
-            continue;
+    // Pass 3 (`compressPunctuationAndJapaneseKana`): slightly tighten fullwidth Hiragana/Katakana
+    // side bearings (up to 0.10em per kana) if punctuation compression alone did not absorb overflow.
+    if compress_kana && overflow_pt > 1e-4 {
+        let is_compressible_kana = |c: char| -> bool {
+            matches!(c as u32, 0x3041..=0x3096 | 0x30A1..=0x30FA)
         };
-        let mut tok_delta_pt = 0.0f64;
-        for seg in segments.iter_mut() {
-            let mut seg_delta_pt = 0.0f64;
-            let text_ref = &seg.text;
-            let rsz = seg.render_size_pt;
-            for g in seg.glyphs.iter_mut() {
-                let (l, r) = glyph_remaining_cjk_shrink_em(text_ref, g, is_ja);
-                if l + r > 0.0 {
-                    let base_em = g.x_advance_em.min(1.0);
-                    let dl = l * base_em * ratio;
-                    let dr = r * base_em * ratio;
-                    g.x_offset_em -= dl;
-                    g.x_advance_em = (g.x_advance_em - dl - dr).max(0.2);
-                    seg_delta_pt += (dl + dr) * rsz;
+        let mut kana_avail_pt = 0.0f64;
+        for tok in line_tokens.iter() {
+            if let AtomicToken::Word { segments, .. } = tok {
+                for seg in segments {
+                    for g in &seg.glyphs {
+                        if seg.text.get(g.text_range.clone()).and_then(|s| s.chars().next()).is_some_and(is_compressible_kana) {
+                            let cap = (g.x_advance_em - 0.85).clamp(0.0, 0.10);
+                            kana_avail_pt += cap * seg.render_size_pt;
+                        }
+                    }
                 }
             }
-            seg.width_pt = (seg.width_pt - seg_delta_pt).max(0.0);
-            tok_delta_pt += seg_delta_pt;
         }
-        *width_pt = (*width_pt - tok_delta_pt).max(0.0);
+        if kana_avail_pt > 1e-4 {
+            let ratio = (overflow_pt / kana_avail_pt).min(1.0);
+            for tok in line_tokens.iter_mut() {
+                let AtomicToken::Word { segments, width_pt, .. } = tok else {
+                    continue;
+                };
+                let mut tok_delta_pt = 0.0f64;
+                for seg in segments.iter_mut() {
+                    let mut seg_delta_pt = 0.0f64;
+                    let text_ref = &seg.text;
+                    let rsz = seg.render_size_pt;
+                    for g in seg.glyphs.iter_mut() {
+                        if text_ref.get(g.text_range.clone()).and_then(|s| s.chars().next()).is_some_and(is_compressible_kana) {
+                            let cap = (g.x_advance_em - 0.85).clamp(0.0, 0.10);
+                            let take_em = cap * ratio;
+                            if take_em > 1e-5 {
+                                g.x_offset_em -= take_em * 0.5;
+                                g.x_advance_em = (g.x_advance_em - take_em).max(0.75);
+                                seg_delta_pt += take_em * rsz;
+                            }
+                        }
+                    }
+                    seg.width_pt = (seg.width_pt - seg_delta_pt).max(0.0);
+                    tok_delta_pt += seg_delta_pt;
+                }
+                *width_pt = (*width_pt - tok_delta_pt).max(0.0);
+            }
+        }
     }
 }
 
@@ -6404,7 +7841,6 @@ struct KashidaConnector {
     glyph_id: u16,
     advance_units: f64,
     metric_delta_em: f64,
-    upem: f64,
 }
 
 fn confirm_kashida_site(
@@ -6487,7 +7923,6 @@ fn confirm_kashida_site(
         glyph_id: tatweel.0,
         advance_units: f64::from(jpos.x_advance),
         metric_delta_em,
-        upem,
     })
 }
 
@@ -6529,7 +7964,6 @@ fn emit_rtl_kashida_tokens(
         seg_idx: usize,
         left_glyph_idx: usize,
         render_size_pt: f64,
-        is_legacy_ms_arabic: bool,
         connector: KashidaConnector,
     }
 
@@ -6551,10 +7985,6 @@ fn emit_rtl_kashida_tokens(
                 continue;
             }
             ref_size = ref_size.max(seg.render_size_pt);
-            let actual_fam = pool.get(seg.face.font_id).actual_family.as_str();
-            let is_legacy_ms_arabic =
-                actual_fam.eq_ignore_ascii_case("Simplified Arabic")
-                    || actual_fam.eq_ignore_ascii_case("Traditional Arabic");
 
             for gi in 0..seg.glyphs.len() - 1 {
                 let left = &seg.glyphs[gi];
@@ -6600,7 +8030,6 @@ fn emit_rtl_kashida_tokens(
                         seg_idx: si,
                         left_glyph_idx: gi,
                         render_size_pt: seg.render_size_pt,
-                        is_legacy_ms_arabic,
                         connector,
                     });
                 }
@@ -6638,12 +8067,7 @@ fn emit_rtl_kashida_tokens(
         }
         let share = remaining / (count as f64);
         for site in group.into_iter().take(count) {
-            let mut ins_w = share.min(site.render_size_pt * limit);
-            if modern && site.is_legacy_ms_arabic {
-                let tatweel_pt =
-                    (site.connector.advance_units / site.connector.upem) * site.render_size_pt;
-                ins_w = ins_w.min(tatweel_pt * 6.0);
-            }
+            let ins_w = share.min(site.render_size_pt * limit);
             let delta_pt = site.connector.metric_delta_em * site.render_size_pt;
             let span_pt = ins_w + delta_pt;
             if ins_w > 0.02 && span_pt > 0.05 {

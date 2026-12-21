@@ -109,6 +109,16 @@ pub fn render_paginated_to_pdf(
         .map(decode_asset)
         .collect();
 
+    let mut valid_bar_xs: Vec<f64> = Vec::with_capacity(ir.sections.len() * 2);
+    for s in &ir.sections {
+        let ml = s.margins.left_pt;
+        valid_bar_xs.push(ml - (ml * 0.5).clamp(8.0, 42.0) - 0.375);
+        if ir.settings.mirror_margins {
+            let mr = s.margins.right_pt;
+            valid_bar_xs.push(mr - (mr * 0.5).clamp(8.0, 42.0) - 0.375);
+        }
+    }
+
     for page_ir in &paginated.pages {
         let w = (page_ir.width_pt as f32).max(10.0);
         let h = (page_ir.height_pt as f32).max(10.0);
@@ -133,13 +143,13 @@ pub fn render_paginated_to_pdf(
         }
 
         for cmd in &page_ir.bg_ops {
-            execute_draw_cmd(&mut surface, cmd, pool, &decoded_images, math_bank);
+            execute_draw_cmd(&mut surface, cmd, pool, &decoded_images, math_bank, &valid_bar_xs);
         }
         for cmd in &page_ir.ops {
-            execute_draw_cmd(&mut surface, cmd, pool, &decoded_images, math_bank);
+            execute_draw_cmd(&mut surface, cmd, pool, &decoded_images, math_bank, &valid_bar_xs);
         }
         for cmd in &page_ir.fg_ops {
-            execute_draw_cmd(&mut surface, cmd, pool, &decoded_images, math_bank);
+            execute_draw_cmd(&mut surface, cmd, pool, &decoded_images, math_bank, &valid_bar_xs);
         }
 
         if page_ir.page_transform.is_some() {
@@ -162,11 +172,21 @@ fn execute_draw_cmd(
     pool: &FontPool,
     images: &[Option<DecodedAsset>],
     math_bank: &MathFallbackBank<'_>,
+    valid_bar_xs: &[f64],
 ) {
     match cmd {
         DrawCmd::FillRect { x, y, w, h, color } => {
             if *w > 0.05 && *h > 0.05 {
-                draw_filled_rect(surface, *x as f32, *y as f32, *w as f32, *h as f32, *color);
+                let is_change_bar = *color == RgbColor::BLACK
+                    && (*w - 0.75).abs() < 0.005
+                    && *h > 1.5
+                    && valid_bar_xs.iter().any(|&bx| (*x - bx).abs() < 2.0);
+                let (rx, rw) = if is_change_bar {
+                    (*x - 0.1875, 1.125)
+                } else {
+                    (*x, *w)
+                };
+                draw_filled_rect(surface, rx as f32, *y as f32, rw as f32, *h as f32, *color);
             }
         }
         DrawCmd::StrokeLine {
@@ -298,6 +318,84 @@ fn execute_draw_cmd(
                 );
             }
             surface.set_stroke(None);
+
+            // ECMA-376 §17.3.2.12 (`<w:em w:val="dot|comma|circle|underDot"/>`): draw East Asian
+            // emphasis marks centered above (or below for `underDot`) each non-whitespace cluster.
+            if seg.style.emphasis_mark != super::ir::EmphasisMarkKind::None {
+                let sz = seg.render_size_pt as f32;
+                let mark_fill = Fill {
+                    paint: rgb::Color::new(c.r, c.g, c.b).into(),
+                    opacity: NormalizedF32::ONE,
+                    rule: FillRule::NonZero,
+                };
+                let mark_stroke = Stroke {
+                    paint: rgb::Color::new(c.r, c.g, c.b).into(),
+                    width: (sz * 0.032).clamp(0.25, 1.2),
+                    miter_limit: 4.0,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    opacity: NormalizedF32::ONE,
+                    dash: None,
+                };
+                let mut pen_x = px;
+                for g in &seg.glyphs {
+                    let adv = (g.x_advance_em as f32) * sz;
+                    let is_vis = seg
+                        .text
+                        .get(g.text_range.clone())
+                        .is_some_and(|s| s.chars().any(|ch| !ch.is_whitespace()));
+                    if is_vis && adv > 0.2 {
+                        let cx = pen_x + adv * 0.5;
+                        match seg.style.emphasis_mark {
+                            super::ir::EmphasisMarkKind::Dot => {
+                                let cy = py - sz * 0.96;
+                                let r = (sz * 0.085).clamp(0.55, 2.2);
+                                if let Some(path) = circle_path(cx, cy, r) {
+                                    surface.set_fill(Some(mark_fill.clone()));
+                                    surface.set_stroke(None);
+                                    surface.draw_path(&path);
+                                }
+                            }
+                            super::ir::EmphasisMarkKind::UnderDot => {
+                                let cy = py + sz * 0.24;
+                                let r = (sz * 0.085).clamp(0.55, 2.2);
+                                if let Some(path) = circle_path(cx, cy, r) {
+                                    surface.set_fill(Some(mark_fill.clone()));
+                                    surface.set_stroke(None);
+                                    surface.draw_path(&path);
+                                }
+                            }
+                            super::ir::EmphasisMarkKind::Circle => {
+                                let cy = py - sz * 0.96;
+                                let r = (sz * 0.095).clamp(0.65, 2.4);
+                                if let Some(path) = circle_path(cx, cy, r) {
+                                    surface.set_fill(None);
+                                    surface.set_stroke(Some(mark_stroke.clone()));
+                                    surface.draw_path(&path);
+                                }
+                            }
+                            super::ir::EmphasisMarkKind::Comma => {
+                                let cy = py - sz * 0.96;
+                                let rx = (sz * 0.075).clamp(0.5, 2.0);
+                                let ry = (sz * 0.115).clamp(0.75, 2.8);
+                                let mut pb = PathBuilder::new();
+                                pb.move_to(cx - rx * 0.6, cy - ry);
+                                pb.line_to(cx + rx, cy + ry * 0.7);
+                                pb.line_to(cx - rx * 0.3, cy + ry);
+                                pb.close();
+                                if let Some(path) = pb.finish() {
+                                    surface.set_fill(Some(mark_fill.clone()));
+                                    surface.set_stroke(None);
+                                    surface.draw_path(&path);
+                                }
+                            }
+                            super::ir::EmphasisMarkKind::None => {}
+                        }
+                    }
+                    pen_x += adv;
+                }
+                surface.set_stroke(None);
+            }
         }
         DrawCmd::StretchedGlyph {
             x,
@@ -385,11 +483,14 @@ fn execute_draw_cmd(
             h,
             image_id,
             crop,
+            flip_h,
+            flip_v,
+            opacity,
         } => {
             let Some(Some(asset)) = images.get(*image_id) else {
                 return;
             };
-            if *w <= 0.5 || *h <= 0.5 {
+            if *w <= 0.05 || *h <= 0.05 || *opacity <= 0.001 {
                 return;
             }
             let draw_asset = |surf: &mut Surface<'_>, sz: Size| match asset {
@@ -400,9 +501,24 @@ fn execute_draw_cmd(
                     let _ = surf.draw_svg(tree, sz, SvgSettings::default());
                 }
             };
+            let use_opacity = *opacity < 0.999;
+            if use_opacity {
+                let op = NormalizedF32::new(opacity.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE);
+                surface.push_opacity(op);
+            }
+            let use_flip = *flip_h || *flip_v;
+            if use_flip {
+                let cx = (*x + *w * 0.5) as f32;
+                let cy = (*y + *h * 0.5) as f32;
+                let sx = if *flip_h { -1.0f32 } else { 1.0f32 };
+                let sy = if *flip_v { -1.0f32 } else { 1.0f32 };
+                surface.push_transform(&Transform::from_translate(cx, cy));
+                surface.push_transform(&Transform::from_scale(sx, sy));
+                surface.push_transform(&Transform::from_translate(-cx, -cy));
+            }
             if let Some(cr) = crop {
-                let vis_x_frac = (1.0 - cr.left - cr.right).max(0.05);
-                let vis_y_frac = (1.0 - cr.top - cr.bottom).max(0.05);
+                let vis_x_frac = (1.0 - cr.left - cr.right).max(0.01);
+                let vis_y_frac = (1.0 - cr.top - cr.bottom).max(0.01);
                 let full_w = (*w / vis_x_frac) as f32;
                 let full_h = (*h / vis_y_frac) as f32;
                 let draw_x = (*x - (*w / vis_x_frac) * cr.left) as f32;
@@ -426,6 +542,14 @@ fn execute_draw_cmd(
                 draw_asset(surface, sz);
                 surface.pop();
             }
+            if use_flip {
+                surface.pop();
+                surface.pop();
+                surface.pop();
+            }
+            if use_opacity {
+                surface.pop();
+            }
         }
         DrawCmd::MathBox { x, y, math_id } => {
             if let Some(snippet) = math_bank.get(*math_id) {
@@ -444,7 +568,7 @@ fn execute_draw_cmd(
             surface.push_transform(&Transform::from_translate(*pivot_x as f32, *pivot_y as f32));
             surface.push_transform(&Transform::from_rotate(*angle_deg as f32));
             for inner in ops {
-                execute_draw_cmd(surface, inner, pool, images, math_bank);
+                execute_draw_cmd(surface, inner, pool, images, math_bank, valid_bar_xs);
             }
             surface.pop();
             surface.pop();
@@ -501,7 +625,7 @@ fn execute_draw_cmd(
             };
             surface.push_clip_path(&path, &FillRule::NonZero);
             for inner in ops {
-                execute_draw_cmd(surface, inner, pool, images, math_bank);
+                execute_draw_cmd(surface, inner, pool, images, math_bank, valid_bar_xs);
             }
             surface.pop();
         }
@@ -536,6 +660,22 @@ fn build_rounded_rect_path(
     pb.cubic_to(x + r - c, y1, x, y1 - r + c, x, y1 - r);
     pb.line_to(x, y + r);
     pb.cubic_to(x, y + r - c, x + r - c, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+fn circle_path(cx: f32, cy: f32, r: f32) -> Option<krilla::geom::Path> {
+    if r <= 0.05 {
+        return None;
+    }
+    const KAPPA: f32 = 0.552_284_8;
+    let c = r * KAPPA;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx, cy - r);
+    pb.cubic_to(cx + c, cy - r, cx + r, cy - c, cx + r, cy);
+    pb.cubic_to(cx + r, cy + c, cx + c, cy + r, cx, cy + r);
+    pb.cubic_to(cx - c, cy + r, cx - r, cy + c, cx - r, cy);
+    pb.cubic_to(cx - r, cy - c, cx - c, cy - r, cx, cy - r);
     pb.close();
     pb.finish()
 }
@@ -726,8 +866,12 @@ fn decode_asset(asset: &ImageAsset) -> Option<DecodedAsset> {
             return Some(DecodedAsset::Raster(img));
         }
     } else if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        if let Ok(img) = KrillaImage::from_jpeg(make_data(), true) {
-            return Some(DecodedAsset::Raster(img));
+        // 4-channel CMYK/YCCK JPEGs need explicit RGB conversion via `image` crate so PDF
+        // viewers do not render inverted or corrupted colors from raw JPEG passthrough.
+        if !jpeg_is_four_channel(raw) {
+            if let Ok(img) = KrillaImage::from_jpeg(make_data(), true) {
+                return Some(DecodedAsset::Raster(img));
+            }
         }
     } else if raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a") {
         if let Ok(img) = KrillaImage::from_gif(make_data(), true) {
@@ -759,6 +903,48 @@ fn decode_asset(asset: &ImageAsset) -> Option<DecodedAsset> {
         }
     }
     None
+}
+
+fn jpeg_is_four_channel(raw: &[u8]) -> bool {
+    if raw.len() < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
+        return false;
+    }
+    let mut i = 2usize;
+    while i + 1 < raw.len() {
+        while i < raw.len() && raw[i] != 0xFF {
+            i += 1;
+        }
+        while i < raw.len() && raw[i] == 0xFF {
+            i += 1;
+        }
+        if i >= raw.len() {
+            break;
+        }
+        let marker = raw[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if i + 2 > raw.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([raw[i], raw[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > raw.len() {
+            break;
+        }
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) && seg_len >= 8
+        {
+            return raw[i + 7] == 4;
+        }
+        i += seg_len;
+    }
+    false
 }
 
 fn build_krilla_metadata(core: &DocCoreMeta) -> Metadata {

@@ -128,6 +128,48 @@ fn extract_rich_text(node: Node) -> String {
 }
 
 fn extract_str_points(container: Node) -> Vec<String> {
+    if let Some(ml_cache) = desc_ns(container, C_NS, "multiLvlStrCache") {
+        let pt_count = c_val_attr(ml_cache, "ptCount")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut levels: Vec<Vec<(usize, String)>> = Vec::new();
+        let mut max_idx = pt_count.saturating_sub(1);
+        let mut any_pt = false;
+        for lvl in ml_cache.children().filter(|c| is_ns(*c, C_NS, "lvl")) {
+            let mut pts = Vec::new();
+            for pt in lvl.children().filter(|c| is_ns(*c, C_NS, "pt")) {
+                let idx = pt
+                    .attribute("idx")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(pts.len());
+                let text = child_ns(pt, C_NS, "v")
+                    .and_then(|v| v.text())
+                    .unwrap_or("")
+                    .trim();
+                max_idx = max_idx.max(idx);
+                any_pt = true;
+                pts.push((idx, text.to_owned()));
+            }
+            if !pts.is_empty() {
+                levels.push(pts);
+            }
+        }
+        if any_pt && !levels.is_empty() {
+            let len = (max_idx + 1).max(pt_count);
+            let mut per_cat: Vec<Vec<String>> = vec![Vec::new(); len];
+            for pts in levels {
+                for (i, v) in pts {
+                    if i < len && !v.is_empty() {
+                        per_cat[i].push(v);
+                    }
+                }
+            }
+            return per_cat
+                .into_iter()
+                .map(|parts| parts.join(" "))
+                .collect();
+        }
+    }
     let cache = desc_ns(container, C_NS, "strCache")
         .or_else(|| desc_ns(container, C_NS, "strLit"))
         .or_else(|| desc_ns(container, C_NS, "numCache"))
@@ -1682,5 +1724,51 @@ mod tests {
         </cx:chartSpace>"#;
         let theme = crate::styles::parse_theme(&HashMap::new());
         assert!(render_chart_svg(xml.as_bytes(), &theme, 320.0, 200.0).is_none());
+    }
+
+    #[test]
+    fn multi_level_string_cache_categories_render_hierarchical_labels() {
+        let theme = crate::styles::parse_theme(&HashMap::new());
+        let xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <c:chart>
+    <c:autoTitleDeleted val="1"/>
+    <c:plotArea>
+      <c:barChart>
+        <c:barDir val="col"/><c:grouping val="clustered"/>
+        <c:ser>
+          <c:idx val="0"/><c:order val="0"/>
+          <c:tx><c:v>Revenue</c:v></c:tx>
+          <c:cat><c:multiLvlStrRef><c:multiLvlStrCache>
+            <c:ptCount val="4"/>
+            <c:lvl>
+              <c:pt idx="0"><c:v>Q1</c:v></c:pt>
+              <c:pt idx="1"><c:v>Q2</c:v></c:pt>
+              <c:pt idx="2"><c:v>Q3</c:v></c:pt>
+              <c:pt idx="3"><c:v>Q4</c:v></c:pt>
+            </c:lvl>
+            <c:lvl>
+              <c:pt idx="0"><c:v>2025</c:v></c:pt>
+              <c:pt idx="2"><c:v>2026</c:v></c:pt>
+            </c:lvl>
+          </c:multiLvlStrCache></c:multiLvlStrRef></c:cat>
+          <c:val><c:numRef><c:numCache>
+            <c:pt idx="0"><c:v>10</c:v></c:pt>
+            <c:pt idx="1"><c:v>15</c:v></c:pt>
+            <c:pt idx="2"><c:v>20</c:v></c:pt>
+            <c:pt idx="3"><c:v>25</c:v></c:pt>
+          </c:numCache></c:numRef></c:val>
+        </c:ser>
+        <c:axId val="1"/><c:axId val="2"/>
+      </c:barChart>
+      <c:catAx><c:axId val="1"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx>
+      <c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:crossAx val="1"/></c:valAx>
+    </c:plotArea>
+  </c:chart>
+</c:chartSpace>"#;
+        let svg = render_chart_svg(xml.as_bytes(), &theme, 400.0, 220.0)
+            .expect("multi-level bar chart must render");
+        assert!(svg.contains("Q1 2025"), "expected merged Q1 2025 label: {svg}");
+        assert!(svg.contains("Q3 2026"), "expected merged Q3 2026 label: {svg}");
+        assert!(svg.contains(">Q2<"), "expected Q2 label: {svg}");
     }
 }

@@ -337,7 +337,11 @@ pub fn family_id(name: &str) -> Option<u8> {
         Some(AMASIS_MT_PRO_FAMILY_ID)
     } else if n.eq_ignore_ascii_case("Univers") {
         Some(UNIVERS_FAMILY_ID)
-    } else if n.eq_ignore_ascii_case("BIZ UDPゴシック (embedded metrics)") {
+    } else if n.eq_ignore_ascii_case("BIZ UDPGothic")
+        || n.eq_ignore_ascii_case("BIZ-UDPGothic")
+        || n == "BIZ UDPゴシック"
+        || n.eq_ignore_ascii_case("BIZ UDPゴシック (embedded metrics)")
+    {
         Some(BIZ_UDP_GOTHIC_FAMILY_ID)
     } else if n.eq_ignore_ascii_case("Cascadia Mono") {
         Some(38)
@@ -676,6 +680,10 @@ fn matches_office_substitute(family: u8, actual: &str) -> bool {
             "Yu Gothic",
             "Microsoft JhengHei",
             "Malgun Gothic",
+            "Times New Roman",
+            "Arial",
+            "Calibri",
+            "Segoe UI",
             "DejaVu Sans",
             "DejaVu Serif",
             "Liberation Sans",
@@ -710,9 +718,25 @@ fn matches_office_substitute(family: u8, actual: &str) -> bool {
             "DejaVu Sans",
             "Liberation Serif",
         ],
-        KAITI_FAMILY_ID
-        | FANGSONG_FAMILY_ID
-        | MS_PGOTHIC_FAMILY_ID
+        KAITI_FAMILY_ID | FANGSONG_FAMILY_ID => &[
+            "",
+            "Noto Sans SC",
+            "Noto Sans JP",
+            "Noto Sans TC",
+            "Noto Sans KR",
+            "Times New Roman",
+            "Arial",
+            "Calibri",
+            "Segoe UI",
+            "DejaVu Sans",
+            "DejaVu Serif",
+            "Liberation Sans",
+            "Liberation Serif",
+            "Carlito",
+            "New Computer Modern Math",
+            "Libertinus Serif",
+        ],
+        MS_PGOTHIC_FAMILY_ID
         | MS_UI_GOTHIC_FAMILY_ID
         | MS_PMINCHO_FAMILY_ID
         | SIMHEI_FAMILY_ID => &[
@@ -721,6 +745,16 @@ fn matches_office_substitute(family: u8, actual: &str) -> bool {
             "Noto Sans JP",
             "Noto Sans TC",
             "Noto Sans KR",
+            "SimSun",
+            "Microsoft YaHei",
+            "MS Gothic",
+            "Yu Gothic",
+            "Microsoft JhengHei",
+            "Malgun Gothic",
+            "Times New Roman",
+            "Arial",
+            "Calibri",
+            "Segoe UI",
             "DejaVu Sans",
             "DejaVu Serif",
             "Liberation Sans",
@@ -760,11 +794,19 @@ fn matches_office_substitute(family: u8, actual: &str) -> bool {
             "DejaVu Serif",
             "Times New Roman",
         ],
-        UNIVERS_FAMILY_ID => &["Carlito", "Liberation Sans", "DejaVu Sans"],
+        UNIVERS_FAMILY_ID => &["Calibri", "Arial", "Times New Roman", "Carlito", "Liberation Sans", "DejaVu Sans"],
         BIZ_UDP_GOTHIC_FAMILY_ID => &[
             "",
             "Noto Sans JP",
+            "Yu Gothic",
+            "MS Gothic",
+            "MS PGothic",
+            "Times New Roman",
+            "Arial",
+            "Calibri",
             "Carlito",
+            "Liberation Sans",
+            "Liberation Serif",
             "DejaVu Sans",
         ],
         _ => return family < OFFICE_FIRST_ID,

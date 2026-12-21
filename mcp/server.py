@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "oxdocx-mcp"
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.1.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 VALID_REVISIONS = {"accept", "reject", "markup", "markup-format"}

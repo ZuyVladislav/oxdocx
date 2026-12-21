@@ -518,6 +518,92 @@ fn arrow(svg: &mut String, a: (f64, f64), b: (f64, f64), width: f64, fill: &str)
     );
 }
 
+fn line_end_scale(val: Option<&str>) -> f64 {
+    match val {
+        Some("sm") => 0.7,
+        Some("lg") => 1.45,
+        _ => 1.0,
+    }
+}
+
+/// Renders a DrawingML `<a:headEnd>` or `<a:tailEnd>` marker at `tip` pointing from `prev` to `tip`,
+/// returning the shaft pullback distance along `(tip - prev)`.
+fn draw_line_marker(
+    svg: &mut String,
+    prev: (f64, f64),
+    tip: (f64, f64),
+    end: Node,
+    stroke_w: f64,
+    fill_attr: &str,
+    stroke_css: &str,
+) -> f64 {
+    let Some(kind) = end.attribute("type").filter(|&t| t != "none") else {
+        return 0.0;
+    };
+    let dx = tip.0 - prev.0;
+    let dy = tip.1 - prev.1;
+    let seg_len = dx.hypot(dy);
+    if seg_len < 1e-4 {
+        return 0.0;
+    }
+    let (ux, uy) = (dx / seg_len, dy / seg_len);
+    let base = (stroke_w.max(0.75) * 4.2).clamp(3.0, 22.0);
+    let len = (base * line_end_scale(end.attribute("len"))).min(seg_len * 0.48);
+    let half_w = (base * 0.45 * line_end_scale(end.attribute("w"))).min(seg_len * 0.42);
+    let bx = tip.0 - ux * len;
+    let by = tip.1 - uy * len;
+    let px = -uy * half_w;
+    let py = ux * half_w;
+    match kind {
+        "triangle" => {
+            polygon(svg, &[tip, (bx + px, by + py), (bx - px, by - py)], fill_attr);
+            len * 0.85
+        }
+        "stealth" => {
+            let notch = (tip.0 - ux * len * 0.65, tip.1 - uy * len * 0.65);
+            polygon(
+                svg,
+                &[tip, (bx + px, by + py), notch, (bx - px, by - py)],
+                fill_attr,
+            );
+            len * 0.62
+        }
+        "arrow" => {
+            let _ = write!(
+                svg,
+                r#"<path d="M {:.4} {:.4} L {:.4} {:.4} L {:.4} {:.4}" fill="none" stroke="{stroke_css}" stroke-width="{stroke_w:.4}" stroke-linecap="round" stroke-linejoin="round"/>"#,
+                bx + px,
+                by + py,
+                tip.0,
+                tip.1,
+                bx - px,
+                by - py
+            );
+            stroke_w * 0.4
+        }
+        "diamond" => {
+            let mid = (tip.0 - ux * len * 0.5, tip.1 - uy * len * 0.5);
+            let back = (tip.0 - ux * len, tip.1 - uy * len);
+            polygon(
+                svg,
+                &[tip, (mid.0 + px, mid.1 + py), back, (mid.0 - px, mid.1 - py)],
+                fill_attr,
+            );
+            len * 0.5
+        }
+        "oval" => {
+            let r = (half_w.max(len * 0.35)).max(stroke_w);
+            let _ = write!(
+                svg,
+                r#"<circle cx="{:.4}" cy="{:.4}" r="{r:.4}" {fill_attr}/>"#,
+                tip.0, tip.1
+            );
+            0.0
+        }
+        _ => 0.0,
+    }
+}
+
 fn star_points(b: Box2, geometry: Node) -> Option<Vec<(f64, f64)>> {
     let Box2 { x, y, w, h } = b;
     let (n_pts, default_adj): (usize, f64) = match geometry.attribute("prst")? {
@@ -859,8 +945,461 @@ fn preset(
                 o0.0, o0.1, o1.0, o1.1, wo.0, wo.1, tip.0, tip.1, wi.0, wi.1, i1.0, i1.1, i0.0, i0.1
             );
         }
-        "diamond" => polygon(svg, &[(cx, y), (xr, cy), (cx, yb), (x, cy)], paint),
-        "triangle" => polygon(svg, &[(cx, y), (xr, yb), (x, yb)], paint),
+        "diamond" | "flowChartDecision" => {
+            polygon(svg, &[(cx, y), (xr, cy), (cx, yb), (x, cy)], paint)
+        }
+        "triangle" => {
+            let tip = geom
+                .and_then(|n| adjustment(n, "adj"))
+                .unwrap_or(50_000.0)
+                .clamp(0.0, 100_000.0);
+            polygon(svg, &[(x + w * tip / 100_000.0, y), (xr, yb), (x, yb)], paint);
+        }
+        "rtTriangle" => polygon(svg, &[(x, y), (xr, yb), (x, yb)], paint),
+        "parallelogram" | "flowChartInputOutput" | "flowChartData" => {
+            let adj = geom
+                .and_then(|n| adjustment(n, "adj"))
+                .unwrap_or(25_000.0)
+                .clamp(0.0, 100_000.0);
+            let cut = (w.min(h) * adj / 100_000.0).clamp(0.0, w);
+            polygon(svg, &[(x + cut, y), (xr, y), (xr - cut, yb), (x, yb)], paint);
+        }
+        "trapezoid" => {
+            let adj = geom
+                .and_then(|n| adjustment(n, "adj"))
+                .unwrap_or(25_000.0)
+                .clamp(0.0, 50_000.0);
+            let cut = (w.min(h) * adj / 100_000.0).clamp(0.0, w * 0.5);
+            polygon(svg, &[(x + cut, y), (xr - cut, y), (xr, yb), (x, yb)], paint);
+        }
+        "pentagon" => {
+            let pts: Vec<(f64, f64)> = (0..5)
+                .map(|i| {
+                    let a = -std::f64::consts::FRAC_PI_2 + TAU * f64::from(i) / 5.0;
+                    (cx + w * 0.5 * a.cos(), cy + h * 0.5 * a.sin())
+                })
+                .collect();
+            polygon(svg, &pts, paint);
+        }
+        "octagon" => {
+            let adj = geom
+                .and_then(|n| adjustment(n, "adj"))
+                .unwrap_or(29_289.0)
+                .clamp(0.0, 50_000.0);
+            let cut = (w.min(h) * adj / 100_000.0).min(w * 0.5).min(h * 0.5);
+            polygon(
+                svg,
+                &[
+                    (x + cut, y),
+                    (xr - cut, y),
+                    (xr, y + cut),
+                    (xr, yb - cut),
+                    (xr - cut, yb),
+                    (x + cut, yb),
+                    (x, yb - cut),
+                    (x, y + cut),
+                ],
+                paint,
+            );
+        }
+        "plaque" => {
+            let adj = geom
+                .and_then(|n| adjustment(n, "adj"))
+                .unwrap_or(16_667.0)
+                .clamp(0.0, 50_000.0);
+            let r = (w.min(h) * adj / 100_000.0).min(w * 0.5).min(h * 0.5);
+            let _ = write!(
+                svg,
+                r#"<path d="M {:.4} {y:.4} H {:.4} A {r:.4} {r:.4} 0 0 0 {xr:.4} {:.4} V {:.4} A {r:.4} {r:.4} 0 0 0 {:.4} {yb:.4} H {:.4} A {r:.4} {r:.4} 0 0 0 {x:.4} {:.4} V {:.4} A {r:.4} {r:.4} 0 0 0 {:.4} {y:.4} Z" {paint}/>"#,
+                x + r,
+                xr - r,
+                y + r,
+                yb - r,
+                xr - r,
+                x + r,
+                yb - r,
+                y + r,
+                x + r,
+            );
+        }
+        "snip1Rect" | "snip2SameRect" | "snip2DiagRect" => {
+            let ss = w.min(h);
+            let max_c = (w * 0.5).min(h * 0.5);
+            let cut_v = |name, def: f64| {
+                (ss * geom
+                    .and_then(|n| adjustment(n, name))
+                    .unwrap_or(def)
+                    .clamp(0.0, 50_000.0)
+                    / 100_000.0)
+                    .min(max_c)
+            };
+            let (tl, tr, br, bl) = match mode {
+                "snip1Rect" => (0.0, cut_v("adj", 16_667.0), 0.0, 0.0),
+                "snip2SameRect" => {
+                    let top = cut_v("adj1", 16_667.0);
+                    let bot = cut_v("adj2", 0.0);
+                    (top, top, bot, bot)
+                }
+                _ => {
+                    let d1 = cut_v("adj1", 16_667.0);
+                    let d2 = cut_v("adj2", 0.0);
+                    (d1, d2, d1, d2)
+                }
+            };
+            polygon(
+                svg,
+                &[
+                    (x + tl, y),
+                    (xr - tr, y),
+                    (xr, y + tr),
+                    (xr, yb - br),
+                    (xr - br, yb),
+                    (x + bl, yb),
+                    (x, yb - bl),
+                    (x, y + tl),
+                ],
+                paint,
+            );
+        }
+        "snipRoundRect" => {
+            let ss = w.min(h);
+            let max_c = (w * 0.5).min(h * 0.5);
+            let r = (ss
+                * geom
+                    .and_then(|n| adjustment(n, "adj1"))
+                    .unwrap_or(16_667.0)
+                    .clamp(0.0, 50_000.0)
+                / 100_000.0)
+                .min(max_c);
+            let c = (ss
+                * geom
+                    .and_then(|n| adjustment(n, "adj2"))
+                    .unwrap_or(16_667.0)
+                    .clamp(0.0, 50_000.0)
+                / 100_000.0)
+                .min(max_c);
+            let _ = write!(
+                svg,
+                r#"<path d="M {:.4} {y:.4} H {:.4} L {xr:.4} {:.4} V {yb:.4} H {x:.4} V {:.4} A {r:.4} {r:.4} 0 0 1 {:.4} {y:.4} Z" {paint}/>"#,
+                x + r,
+                xr - c,
+                y + c,
+                y + r,
+                x + r,
+            );
+        }
+        "plus" => {
+            let adj = geom
+                .and_then(|n| adjustment(n, "adj"))
+                .unwrap_or(25_000.0)
+                .clamp(0.0, 50_000.0);
+            let d = (w.min(h) * adj / 100_000.0).min(w * 0.5).min(h * 0.5);
+            polygon(
+                svg,
+                &[
+                    (x + d, y),
+                    (xr - d, y),
+                    (xr - d, y + d),
+                    (xr, y + d),
+                    (xr, yb - d),
+                    (xr - d, yb - d),
+                    (xr - d, yb),
+                    (x + d, yb),
+                    (x + d, yb - d),
+                    (x, yb - d),
+                    (x, y + d),
+                    (x + d, y + d),
+                ],
+                paint,
+            );
+        }
+        "foldedCorner" => {
+            let adj = geom
+                .and_then(|n| adjustment(n, "adj"))
+                .unwrap_or(16_667.0)
+                .clamp(0.0, 50_000.0);
+            let d = (w.min(h) * adj / 100_000.0).min(w * 0.5).min(h * 0.5);
+            polygon(
+                svg,
+                &[(x, y), (xr, y), (xr, yb - d), (xr - d, yb), (x, yb)],
+                paint,
+            );
+            let stroke = outline.svg();
+            let _ = write!(
+                svg,
+                r#"<path d="M {:.4} {yb:.4} L {:.4} {:.4} L {xr:.4} {:.4}" fill="none" {stroke}/>"#,
+                xr - d,
+                xr - d * 0.8,
+                yb - d * 0.8,
+                yb - d
+            );
+        }
+        "flowChartOffpageConnector" => {
+            polygon(
+                svg,
+                &[(x, y), (xr, y), (xr, y + h * 0.8), (cx, yb), (x, y + h * 0.8)],
+                paint,
+            );
+        }
+        "flowChartTerminator" => {
+            let r = (h * 0.5).min(w * 0.5);
+            rect(svg, b, r, paint);
+        }
+        "flowChartManualInput" => {
+            polygon(svg, &[(x, y + h * 0.2), (xr, y), (xr, yb), (x, yb)], paint);
+        }
+        "flowChartPreparation" => {
+            let cut = (w * 0.2).min(h * 0.5);
+            polygon(
+                svg,
+                &[
+                    (x + cut, y),
+                    (xr - cut, y),
+                    (xr, cy),
+                    (xr - cut, yb),
+                    (x + cut, yb),
+                    (x, cy),
+                ],
+                paint,
+            );
+        }
+        "flowChartDelay" => {
+            let r = (h * 0.5).min(w * 0.5);
+            let _ = write!(
+                svg,
+                r#"<path d="M {x:.4} {y:.4} H {:.4} A {r:.4} {r:.4} 0 0 1 {:.4} {yb:.4} H {x:.4} Z" {paint}/>"#,
+                xr - r,
+                xr - r,
+            );
+        }
+        "flowChartDocument" => {
+            let wave = h * 0.14;
+            let _ = write!(
+                svg,
+                r#"<path d="M {x:.4} {y:.4} H {xr:.4} V {:.4} C {:.4} {:.4} {:.4} {:.4} {x:.4} {:.4} Z" {paint}/>"#,
+                yb - wave,
+                x + w * 0.65,
+                yb - wave * 2.1,
+                x + w * 0.35,
+                yb + wave * 0.7,
+                yb - wave * 0.5,
+            );
+        }
+        "wedgeRectCallout" | "wedgeRoundRectCallout" => {
+            let adj1 = geom.and_then(|n| adjustment(n, "adj1")).unwrap_or(-20_833.0) / 100_000.0;
+            let adj2 = geom.and_then(|n| adjustment(n, "adj2")).unwrap_or(62_500.0) / 100_000.0;
+            let tip_x = cx + w * adj1;
+            let tip_y = cy + h * adj2;
+            let r = if mode == "wedgeRoundRectCallout" {
+                let adj3 = geom
+                    .and_then(|n| adjustment(n, "adj3"))
+                    .unwrap_or(16_667.0)
+                    .clamp(0.0, 50_000.0);
+                (w.min(h) * adj3 / 100_000.0).min(w * 0.25).min(h * 0.25)
+            } else {
+                0.0
+            };
+            // Attach wedge tail to whichever side the tip lies outside.
+            let tail_span_x = (w * 0.16).min((w - 2.0 * r).max(2.0) * 0.5);
+            let tail_span_y = (h * 0.16).min((h - 2.0 * r).max(2.0) * 0.5);
+            let rel_x = (tip_x - cx) / w.max(1.0);
+            let rel_y = (tip_y - cy) / h.max(1.0);
+            let mut d = String::new();
+            let _ = write!(d, "M {:.4} {y:.4} ", x + r);
+            if rel_y < -0.5 && rel_y.abs() >= rel_x.abs() {
+                let a = (cx - tail_span_x * 0.5).clamp(x + r, xr - r);
+                let b_pt = (cx + tail_span_x * 0.5).clamp(x + r, xr - r);
+                let _ = write!(d, "H {a:.4} L {tip_x:.4} {tip_y:.4} L {b_pt:.4} {y:.4} ");
+            }
+            let _ = write!(d, "H {:.4} ", xr - r);
+            if r > 0.0 {
+                let _ = write!(d, "A {r:.4} {r:.4} 0 0 1 {xr:.4} {:.4} ", y + r);
+            }
+            if rel_x > 0.5 && rel_x.abs() > rel_y.abs() {
+                let a = (cy - tail_span_y * 0.5).clamp(y + r, yb - r);
+                let b_pt = (cy + tail_span_y * 0.5).clamp(y + r, yb - r);
+                let _ = write!(d, "V {a:.4} L {tip_x:.4} {tip_y:.4} L {xr:.4} {b_pt:.4} ");
+            }
+            let _ = write!(d, "V {:.4} ", yb - r);
+            if r > 0.0 {
+                let _ = write!(d, "A {r:.4} {r:.4} 0 0 1 {:.4} {yb:.4} ", xr - r);
+            }
+            if rel_y >= -0.5 && !(rel_x.abs() > 0.5 && rel_x.abs() > rel_y.abs()) {
+                let tx_base = tip_x.clamp(x + r + tail_span_x, xr - r - tail_span_x);
+                let a = (tx_base + tail_span_x * 0.5).clamp(x + r, xr - r);
+                let b_pt = (tx_base - tail_span_x * 0.5).clamp(x + r, xr - r);
+                let _ = write!(d, "H {a:.4} L {tip_x:.4} {tip_y:.4} L {b_pt:.4} {yb:.4} ");
+            }
+            let _ = write!(d, "H {:.4} ", x + r);
+            if r > 0.0 {
+                let _ = write!(d, "A {r:.4} {r:.4} 0 0 1 {x:.4} {:.4} ", yb - r);
+            }
+            if rel_x < -0.5 && rel_x.abs() > rel_y.abs() {
+                let a = (cy + tail_span_y * 0.5).clamp(y + r, yb - r);
+                let b_pt = (cy - tail_span_y * 0.5).clamp(y + r, yb - r);
+                let _ = write!(d, "V {a:.4} L {tip_x:.4} {tip_y:.4} L {x:.4} {b_pt:.4} ");
+            }
+            let _ = write!(d, "V {:.4} ", y + r);
+            if r > 0.0 {
+                let _ = write!(d, "A {r:.4} {r:.4} 0 0 1 {:.4} {y:.4} ", x + r);
+            }
+            d.push('Z');
+            let _ = write!(svg, r#"<path d="{d}" {paint}/>"#);
+        }
+        "wedgeEllipseCallout" => {
+            let adj1 = geom.and_then(|n| adjustment(n, "adj1")).unwrap_or(-20_833.0) / 100_000.0;
+            let adj2 = geom.and_then(|n| adjustment(n, "adj2")).unwrap_or(62_500.0) / 100_000.0;
+            let tip_x = cx + w * adj1;
+            let tip_y = cy + h * adj2;
+            let rx = w * 0.5;
+            let ry = h * 0.5;
+            let ang = (tip_y - cy).atan2(tip_x - cx);
+            let spread = 0.22;
+            let p1 = geometry::ellipse_point((rx, ry), ang - spread);
+            let p2 = geometry::ellipse_point((rx, ry), ang + spread);
+            let _ = write!(
+                svg,
+                r#"<path d="M {:.4} {:.4} A {rx:.4} {ry:.4} 0 1 0 {:.4} {:.4} L {tip_x:.4} {tip_y:.4} Z" {paint}/>"#,
+                cx + p1.0,
+                cy + p1.1,
+                cx + p2.0,
+                cy + p2.1,
+            );
+        }
+        "bracketPair" => {
+            let r = (w.min(h)
+                * geom
+                    .and_then(|n| adjustment(n, "adj"))
+                    .unwrap_or(16_667.0)
+                    .clamp(0.0, 50_000.0)
+                / 100_000.0)
+                .min(w * 0.5)
+                .min(h * 0.5);
+            let stroke = outline.svg();
+            let _ = write!(
+                svg,
+                r#"<path d="M {:.4} {yb:.4} A {r:.4} {r:.4} 0 0 1 {x:.4} {:.4} V {:.4} A {r:.4} {r:.4} 0 0 1 {:.4} {y:.4} M {:.4} {y:.4} A {r:.4} {r:.4} 0 0 1 {xr:.4} {:.4} V {:.4} A {r:.4} {r:.4} 0 0 1 {:.4} {yb:.4}" fill="none" {stroke}/>"#,
+                x + r,
+                yb - r,
+                y + r,
+                x + r,
+                xr - r,
+                y + r,
+                yb - r,
+                xr - r,
+            );
+        }
+        "leftBracket" | "rightBracket" => {
+            let r = (w.min(h)
+                * geom
+                    .and_then(|n| adjustment(n, "adj"))
+                    .unwrap_or(8_333.0)
+                    .clamp(0.0, 50_000.0)
+                / 100_000.0)
+                .min(h * 0.5);
+            let stroke = outline.svg();
+            if mode == "leftBracket" {
+                let _ = write!(
+                    svg,
+                    r#"<path d="M {xr:.4} {yb:.4} A {w:.4} {r:.4} 0 0 1 {x:.4} {:.4} V {:.4} A {w:.4} {r:.4} 0 0 1 {xr:.4} {y:.4}" fill="none" {stroke}/>"#,
+                    yb - r,
+                    y + r,
+                );
+            } else {
+                let _ = write!(
+                    svg,
+                    r#"<path d="M {x:.4} {y:.4} A {w:.4} {r:.4} 0 0 1 {xr:.4} {:.4} V {:.4} A {w:.4} {r:.4} 0 0 1 {x:.4} {yb:.4}" fill="none" {stroke}/>"#,
+                    y + r,
+                    yb - r,
+                );
+            }
+        }
+        "leftBrace" | "rightBrace" | "bracePair" => {
+            let r = (w.min(h)
+                * geom
+                    .and_then(|n| adjustment(n, "adj1").or_else(|| adjustment(n, "adj")))
+                    .unwrap_or(8_333.0)
+                    .clamp(0.0, 25_000.0)
+                / 100_000.0)
+                .min(h * 0.25);
+            let stroke = outline.svg();
+            let draw_one = |out: &mut String, lx: f64, rx_e: f64, is_left: bool| {
+                let mid_x = (lx + rx_e) * 0.5;
+                let rx_a = ((rx_e - lx).abs() * 0.5).max(0.5);
+                if is_left {
+                    let _ = write!(
+                        out,
+                        r#"<path d="M {rx_e:.4} {y:.4} A {rx_a:.4} {r:.4} 0 0 0 {mid_x:.4} {:.4} V {:.4} A {rx_a:.4} {r:.4} 0 0 1 {lx:.4} {cy:.4} A {rx_a:.4} {r:.4} 0 0 1 {mid_x:.4} {:.4} V {:.4} A {rx_a:.4} {r:.4} 0 0 0 {rx_e:.4} {yb:.4}" fill="none" {stroke}/>"#,
+                        y + r,
+                        cy - r,
+                        cy + r,
+                        yb - r,
+                    );
+                } else {
+                    let _ = write!(
+                        out,
+                        r#"<path d="M {lx:.4} {y:.4} A {rx_a:.4} {r:.4} 0 0 1 {mid_x:.4} {:.4} V {:.4} A {rx_a:.4} {r:.4} 0 0 0 {rx_e:.4} {cy:.4} A {rx_a:.4} {r:.4} 0 0 0 {mid_x:.4} {:.4} V {:.4} A {rx_a:.4} {r:.4} 0 0 1 {lx:.4} {yb:.4}" fill="none" {stroke}/>"#,
+                        y + r,
+                        cy - r,
+                        cy + r,
+                        yb - r,
+                    );
+                }
+            };
+            match mode {
+                "leftBrace" => draw_one(svg, x, xr, true),
+                "rightBrace" => draw_one(svg, x, xr, false),
+                _ => {
+                    let wing = (r * 2.0).min(w * 0.35);
+                    draw_one(svg, x, x + wing, true);
+                    draw_one(svg, xr - wing, xr, false);
+                }
+            }
+        }
+        "can" => {
+            let adj = geom
+                .and_then(|n| adjustment(n, "adj"))
+                .unwrap_or(25_000.0)
+                .clamp(0.0, 50_000.0);
+            let ry = (w.min(h) * adj / 100_000.0 * 0.5).min(h * 0.25);
+            let rx = w * 0.5;
+            let _ = write!(
+                svg,
+                r#"<path d="M {x:.4} {:.4} A {rx:.4} {ry:.4} 0 0 1 {xr:.4} {:.4} V {:.4} A {rx:.4} {ry:.4} 0 0 1 {x:.4} {:.4} Z" {paint}/>"#,
+                y + ry,
+                y + ry,
+                yb - ry,
+                yb - ry,
+            );
+            let stroke = outline.svg();
+            let _ = write!(
+                svg,
+                r#"<path d="M {x:.4} {:.4} A {rx:.4} {ry:.4} 0 0 0 {xr:.4} {:.4}" fill="none" {stroke}/>"#,
+                y + ry,
+                y + ry,
+            );
+        }
+        "cube" => {
+            let adj = geom
+                .and_then(|n| adjustment(n, "adj"))
+                .unwrap_or(25_000.0)
+                .clamp(0.0, 50_000.0);
+            let d = (w.min(h) * adj / 100_000.0).min(w * 0.5).min(h * 0.5);
+            polygon(
+                svg,
+                &[(x, y + d), (x + d, y), (xr, y), (xr, yb - d), (xr - d, yb), (x, yb)],
+                paint,
+            );
+            let stroke = outline.svg();
+            let _ = write!(
+                svg,
+                r#"<path d="M {x:.4} {:.4} H {:.4} V {yb:.4} M {:.4} {:.4} L {xr:.4} {y:.4}" fill="none" {stroke}/>"#,
+                y + d,
+                xr - d,
+                xr - d,
+                y + d,
+            );
+        }
         "hexagon" => {
             let adj = geom.and_then(|n| adjustment(n, "adj")).unwrap_or(25_000.0);
             let cut = (w.min(h) * adj / 100_000.0).clamp(0.0, w / 2.0);
@@ -889,35 +1428,95 @@ fn preset(
             polygon(svg, &points, paint);
         }
         n if n == "line" || n == "lineInv" || n.contains("Connector") => {
-            let tail = ln
-                .and_then(|l| child_ns(l, A_NS, "tailEnd"))
-                .and_then(|n| n.attribute("type"));
-            let from = if n == "lineInv" { (x, yb) } else { (x, y) };
-            let to = if n == "lineInv" { (xr, y) } else { (xr, yb) };
-            if tail.is_some_and(|t| t != "none") && !n.starts_with("bent") {
-                arrow(svg, from, to, outline.width, &outline.fill.css());
-                return;
-            }
+            let (from, to) = if matches!(n, "line" | "lineInv" | "straightConnector1")
+                && h <= 1.0
+                && w > 4.0
+            {
+                ((x, cy), (xr, cy))
+            } else if matches!(n, "line" | "lineInv" | "straightConnector1")
+                && w <= 1.0
+                && h > 4.0
+            {
+                if n == "lineInv" {
+                    ((cx, yb), (cx, y))
+                } else {
+                    ((cx, y), (cx, yb))
+                }
+            } else if n == "lineInv" {
+                ((x, yb), (xr, y))
+            } else {
+                ((x, y), (xr, yb))
+            };
             let adj = |key| geom.and_then(|g| adjustment(g, key)).unwrap_or(50_000.0) / 100_000.0;
             let x1 = x + w * adj("adj1");
             let y1 = y + h * adj("adj2");
             let x2 = x + w * adj("adj3");
-            let d = match n {
-                "bentConnector2" => format!("M {x:.4} {y:.4} H {xr:.4} V {yb:.4}"),
-                "bentConnector3" => format!("M {x:.4} {y:.4} H {x1:.4} V {yb:.4} H {xr:.4}"),
-                "bentConnector4" => {
-                    format!("M {x:.4} {y:.4} H {x1:.4} V {y1:.4} H {xr:.4} V {yb:.4}")
-                }
-                "bentConnector5" => {
-                    format!("M {x:.4} {y:.4} H {x1:.4} V {y1:.4} H {x2:.4} V {yb:.4} H {xr:.4}")
-                }
-                n if n.starts_with("curved") => {
-                    format!("M {x:.4} {y:.4} C {x1:.4} {y:.4} {x1:.4} {yb:.4} {xr:.4} {yb:.4}")
-                }
-                _ => format!("M {:.4} {:.4} L {:.4} {:.4}", from.0, from.1, to.0, to.1),
-            };
+            let head_end = ln.and_then(|l| child_ns(l, A_NS, "headEnd"));
+            let tail_end = ln.and_then(|l| child_ns(l, A_NS, "tailEnd"));
+            let has_stroke = !matches!(outline.fill, paint::Fill::None) && outline.width > 0.0;
+            let stroke_css = outline.fill.css();
+            let marker_fill = outline.fill.attr("fill");
             let stroke = outline.svg();
-            let _ = write!(svg, r#"<path d="{d}" fill="none" {stroke}/>"#);
+
+            if n.starts_with("curved") {
+                let mut markers = String::new();
+                if has_stroke {
+                    if let Some(he) = head_end {
+                        let _ = draw_line_marker(&mut markers, (x1, y), (x, y), he, outline.width, &marker_fill, &stroke_css);
+                    }
+                    if let Some(te) = tail_end {
+                        let _ = draw_line_marker(&mut markers, (x1, yb), (xr, yb), te, outline.width, &marker_fill, &stroke_css);
+                    }
+                }
+                let _ = write!(
+                    svg,
+                    r#"<path d="M {x:.4} {y:.4} C {x1:.4} {y:.4} {x1:.4} {yb:.4} {xr:.4} {yb:.4}" fill="none" {stroke}/>{markers}"#
+                );
+                return;
+            }
+
+            let mut pts: Vec<(f64, f64)> = match n {
+                "bentConnector2" => vec![(x, y), (xr, y), (xr, yb)],
+                "bentConnector3" => vec![(x, y), (x1, y), (x1, yb), (xr, yb)],
+                "bentConnector4" => vec![(x, y), (x1, y), (x1, y1), (xr, y1), (xr, yb)],
+                "bentConnector5" => vec![(x, y), (x1, y), (x1, y1), (x2, y1), (x2, yb), (xr, yb)],
+                _ => vec![from, to],
+            };
+            // Deduplicate consecutive identical points so marker tangents remain well-defined.
+            pts.dedup_by(|a, b| (a.0 - b.0).hypot(a.1 - b.1) < 1e-4);
+            if pts.len() < 2 {
+                pts = vec![from, to];
+            }
+            let mut markers = String::new();
+            if has_stroke && pts.len() >= 2 {
+                if let Some(he) = head_end {
+                    let p0 = pts[0];
+                    let p1 = pts[1];
+                    let pull = draw_line_marker(&mut markers, p1, p0, he, outline.width, &marker_fill, &stroke_css);
+                    let seg = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+                    if pull > 0.0 && seg > 1e-4 {
+                        let t = (pull / seg).min(0.45);
+                        pts[0] = (p0.0 + (p1.0 - p0.0) * t, p0.1 + (p1.1 - p0.1) * t);
+                    }
+                }
+                if let Some(te) = tail_end {
+                    let last = pts.len() - 1;
+                    let p_prev = pts[last - 1];
+                    let p_tip = pts[last];
+                    let pull = draw_line_marker(&mut markers, p_prev, p_tip, te, outline.width, &marker_fill, &stroke_css);
+                    let seg = (p_tip.0 - p_prev.0).hypot(p_tip.1 - p_prev.1);
+                    if pull > 0.0 && seg > 1e-4 {
+                        let t = (pull / seg).min(0.45);
+                        pts[last] = (p_tip.0 - (p_tip.0 - p_prev.0) * t, p_tip.1 - (p_tip.1 - p_prev.1) * t);
+                    }
+                }
+            }
+            let mut d = String::new();
+            for (idx, &(px, py)) in pts.iter().enumerate() {
+                let op = if idx == 0 { 'M' } else { 'L' };
+                let _ = write!(d, "{op} {px:.4} {py:.4} ");
+            }
+            let _ = write!(svg, r#"<path d="{}" fill="none" {stroke}/>{markers}"#, d.trim_end());
         }
         _ => rect(svg, b, 0.0, paint),
     }
@@ -1020,7 +1619,25 @@ fn standalone_body_inline(drawing: Node) -> bool {
     let Some(paragraph) = drawing
         .ancestors()
         .find(|node| is_w(*node, "p"))
-        .filter(|p| p.parent().is_some_and(|parent| is_w(parent, "body")))
+        .filter(|p| {
+            let mut cur = p.parent();
+            while let Some(parent) = cur {
+                if is_w(parent, "body") {
+                    return true;
+                }
+                if is_w(parent, "sdtContent")
+                    || is_w(parent, "sdt")
+                    || is_w(parent, "customXml")
+                    || is_w(parent, "ins")
+                    || is_w(parent, "moveTo")
+                {
+                    cur = parent.parent();
+                } else {
+                    return false;
+                }
+            }
+            false
+        })
     else {
         return false;
     };

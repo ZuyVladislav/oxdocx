@@ -99,12 +99,16 @@ impl<'a> Field<'a> {
 /// A bibliography or other content control can also contain a TOC field.
 /// Only the TOC gallery owns the visible cached contents of its control.
 pub(super) fn is_gallery_toc(marker: Node) -> bool {
-    marker.ancestors().find(|&n| is_w(n, "sdt"))
-        .and_then(|sdt| child_w(sdt, "sdtPr"))
-        .and_then(|pr| child_w(pr, "docPartObj"))
-        .and_then(|obj| child_w(obj, "docPartGallery"))
-        .and_then(|gallery| attr_w(gallery, "val"))
-        .is_some_and(|name| name.eq_ignore_ascii_case("Table of Contents"))
+    marker
+        .ancestors()
+        .filter(|&n| is_w(n, "sdt"))
+        .any(|sdt| {
+            child_w(sdt, "sdtPr")
+                .and_then(|pr| child_w(pr, "docPartObj"))
+                .and_then(|obj| child_w(obj, "docPartGallery"))
+                .and_then(|gallery| attr_w(gallery, "val"))
+                .is_some_and(|name| name.eq_ignore_ascii_case("Table of Contents"))
+        })
 }
 
 pub(super) fn hidden(node: Node<'_, '_>) -> bool {

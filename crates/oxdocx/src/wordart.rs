@@ -79,11 +79,26 @@ pub(crate) fn svg(
     height: f64,
     angle: f64,
 ) -> Option<(String, f64, f64)> {
+    svg_styled(text, family, color, alpha, width, height, angle, false, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn svg_styled(
+    text: &str,
+    family: &str,
+    color: &str,
+    alpha: f64,
+    width: f64,
+    height: f64,
+    angle: f64,
+    bold: bool,
+    italic: bool,
+) -> Option<(String, f64, f64)> {
     // Limit the vector path to the short text a watermark is designed to carry.
     if text.len() > 4096 {
         return None;
     }
-    let (file, _) = find_font_file_or_open(&family.to_ascii_lowercase(), false, false)?;
+    let (file, _) = find_font_file_or_open(&family.to_ascii_lowercase(), bold, italic)?;
     let font = std::fs::read(file).ok()?;
     let face = Face::from_slice(&font, 0)?;
     let mut input = UnicodeBuffer::new();
@@ -187,7 +202,7 @@ pub(crate) fn svg(
         (0.0, 0.0)
     };
     let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width:.4}pt" height="{height:.4}pt" viewBox="0 0 {width:.4} {height:.4}"><g transform="translate({tx:.5} {ty:.5}) scale({sx:.7} {:.7})" fill="#{color}" opacity="{alpha:.6}">{content}</g></svg>"##,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width:.4}pt" height="{height:.4}pt" viewBox="0 0 {width:.4} {height:.4}"><g transform="translate({tx:.5} {ty:.5}) scale({sx:.7} {:.7})" fill="#{color}" fill-opacity="{alpha:.6}">{content}</g></svg>"##,
         -sy
     );
     Some((svg, dx_center, dy_center))

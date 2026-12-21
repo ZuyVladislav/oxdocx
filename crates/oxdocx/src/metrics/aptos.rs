@@ -128,6 +128,7 @@ impl Family {
                 "Caladea",
                 "Liberation Serif",
                 "DejaVu Serif",
+                "Cambria",
             ],
         }
     }

@@ -3,6 +3,7 @@ use super::{has_exact_font, is_pure_rust};
 
 pub(crate) const CHINESE_CLOUD_FAMILIES: &[(&str, &[&str])] = &[
     ("STZhongsong", &["stzhongsong", "华文中宋", "華文中宋"]),
+    ("STKaiti", &["stkaiti", "华文楷体", "華文楷體"]),
 ];
 
 pub(crate) fn chinese_cloud_aliases(family: &str) -> impl Iterator<Item = &'static str> {

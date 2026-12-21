@@ -5,7 +5,8 @@ mod moves;
 mod table_changes;
 
 pub(crate) use margin::{
-    MarginCard, MarginComments, insert_soft_breaks, margin_anchor_id, print_transform_pt,
+    CommentRun, MarginCard, MarginComments, insert_soft_breaks, margin_anchor_id,
+    print_transform_pt,
 };
 
 use crate::xml_util::{M_NS, W_NS, attr_w, child_w, in_selected_alternate_content, is_w};
@@ -72,6 +73,7 @@ struct Comment {
     initials: String,
     date: String,
     paragraphs: Vec<String>,
+    rich_paragraphs: Vec<Vec<CommentRun>>,
     para_ids: Vec<String>,
     order: usize,
     resolved: bool,
@@ -140,8 +142,9 @@ impl AuthorPalette {
         if key.is_empty() {
             return AUTHOR_COLORS[0];
         }
+        let norm = key.to_lowercase();
         let next = self.indices.len();
-        let idx = *self.indices.entry(key.to_owned()).or_insert(next);
+        let idx = *self.indices.entry(norm).or_insert(next);
         AUTHOR_COLORS[idx % AUTHOR_COLORS.len()]
     }
 }
@@ -168,34 +171,130 @@ fn parse_comments(bytes: &[u8]) -> HashMap<String, Comment> {
         .filter_map(|(order, n)| {
             let id = attr_w(n, "id")?.to_owned();
             let author = attr_w(n, "author").unwrap_or("").to_owned();
-            let initials = attr_w(n, "initials").filter(|s| !s.is_empty()).map_or_else(
-                || {
-                    author
-                        .split_whitespace()
-                        .take(3)
-                        .filter_map(|s| s.chars().next())
-                        .collect::<String>()
-                        .to_uppercase()
-                },
-                str::to_owned,
-            );
-            let paragraphs = n
+            let initials = attr_w(n, "initials")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || {
+                        author
+                            .split_whitespace()
+                            .take(3)
+                            .filter_map(|s| s.chars().next())
+                            .collect::<String>()
+                            .to_uppercase()
+                    },
+                    str::to_owned,
+                );
+            let rich_paragraphs: Vec<Vec<CommentRun>> = n
                 .descendants()
-                .filter(|p| is_w(*p, "p"))
+                .filter(|p| is_w(*p, "p") && in_selected_alternate_content(*p))
                 .map(|p| {
-                    p.descendants()
-                        .filter_map(|r| {
-                            if r.tag_name().namespace() != Some(W_NS) {
-                                return None;
+                    let mut runs: Vec<CommentRun> = Vec::new();
+                    for r in p.descendants().filter(|el| is_w(*el, "r")) {
+                        if !in_selected_alternate_content(r)
+                            || r.ancestors().skip(1).find(|a| is_w(*a, "p")) != Some(p)
+                        {
+                            continue;
+                        }
+                        if r.ancestors().take_while(|a| *a != p).any(|a| {
+                            is_removed_revision(a)
+                                || (is_w(a, "r")
+                                    && child_w(a, "rPr")
+                                        .is_some_and(|pr| onoff_child(Some(pr), "vanish")))
+                        }) {
+                            continue;
+                        }
+                        let mut text = String::new();
+                        for sub in r.descendants() {
+                            if sub.tag_name().namespace() != Some(W_NS)
+                                || !in_selected_alternate_content(sub)
+                                || sub.ancestors().skip(1).find(|a| is_w(*a, "r")) != Some(r)
+                            {
+                                continue;
                             }
-                            match r.tag_name().name() {
-                                "t" => r.text(),
-                                "tab" => Some("\t"),
-                                "br" | "cr" => Some("\n"),
-                                _ => None,
+                            match sub.tag_name().name() {
+                                "t" => {
+                                    if let Some(t) = sub.text() {
+                                        text.push_str(t);
+                                    }
+                                }
+                                "tab" => text.push('\t'),
+                                "br" | "cr" => text.push('\n'),
+                                "noBreakHyphen" => text.push('\u{2011}'),
+                                "sym" => {
+                                    if let Some(hex) = attr_w(sub, "char")
+                                        && let Ok(code) = u32::from_str_radix(hex, 16)
+                                        && let Some(ch) = char::from_u32(code & 0xFFFF)
+                                    {
+                                        text.push(ch);
+                                    }
+                                }
+                                _ => {}
                             }
-                        })
-                        .collect()
+                        }
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let rpr = child_w(r, "rPr");
+                        let in_hyperlink = r
+                            .ancestors()
+                            .skip(1)
+                            .take_while(|a| *a != p)
+                            .any(|a| is_w(a, "hyperlink"));
+                        let bold = onoff_child(rpr, "b");
+                        let italic = onoff_child(rpr, "i");
+                        let explicit_u = rpr
+                            .and_then(|pr| child_w(pr, "u"))
+                            .and_then(|u| attr_w(u, "val"));
+                        let underline = match explicit_u {
+                            Some(v) => !v.eq_ignore_ascii_case("none"),
+                            None => in_hyperlink,
+                        };
+                        let strike = onoff_child(rpr, "strike") || onoff_child(rpr, "dstrike");
+                        let color = rpr
+                            .and_then(|pr| child_w(pr, "color"))
+                            .and_then(|c| attr_w(c, "val"))
+                            .filter(|v| v.len() == 6 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                            .map(|v| v.to_ascii_uppercase())
+                            .or_else(|| in_hyperlink.then(|| "0563C1".to_owned()));
+                        let font = rpr
+                            .and_then(|pr| child_w(pr, "rFonts"))
+                            .and_then(|f| attr_w(f, "ascii").or_else(|| attr_w(f, "hAnsi")))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        if let Some(prev) = runs.last_mut()
+                            && prev.bold == bold
+                            && prev.italic == italic
+                            && prev.underline == underline
+                            && prev.strike == strike
+                            && prev.color == color
+                            && prev.font == font
+                        {
+                            prev.text.push_str(&text);
+                        } else {
+                            runs.push(CommentRun {
+                                text,
+                                bold,
+                                italic,
+                                underline,
+                                strike,
+                                color,
+                                font,
+                            });
+                        }
+                    }
+                    runs
+                })
+                .collect();
+            let paragraphs: Vec<String> = rich_paragraphs
+                .iter()
+                .map(|runs| {
+                    let mut s = String::new();
+                    for run in runs {
+                        s.push_str(&run.text);
+                    }
+                    s
                 })
                 .collect();
             let para_ids = n
@@ -212,6 +311,7 @@ fn parse_comments(bytes: &[u8]) -> HashMap<String, Comment> {
                     initials,
                     date,
                     paragraphs,
+                    rich_paragraphs,
                     para_ids,
                     order,
                     resolved: false,
@@ -617,6 +717,17 @@ fn paragraph_has_para_level_revision(p: Node, inherited: Option<Revision>) -> bo
     }) {
         return true;
     }
+    if child_w(ppr, "sectPr").is_some_and(|s| child_w(s, "sectPrChange").is_some()) {
+        return true;
+    }
+    if child_w(ppr, "numPr").is_some_and(|num| {
+        num.children().any(|c| {
+            c.tag_name().namespace() == Some(W_NS)
+                && matches!(c.tag_name().name(), "numberingChange" | "ins" | "del")
+        })
+    }) {
+        return true;
+    }
     child_w(ppr, "rPr").is_some_and(|rpr| {
         rpr.children().any(|c| {
             c.tag_name().namespace() == Some(W_NS)
@@ -628,35 +739,33 @@ fn paragraph_has_para_level_revision(p: Node, inherited: Option<Revision>) -> bo
     })
 }
 
-fn row_has_structural_revision(row: Node, inherited: Option<Revision>) -> bool {
-    if inherited.is_some() || row_revision(row).is_some() {
-        return true;
-    }
-    if child_w(row, "trPr").is_some_and(|pr| {
-        pr.children().any(|c| {
-            c.tag_name().namespace() == Some(W_NS)
-                && matches!(c.tag_name().name(), "trPrChange" | "ins" | "del")
-        })
-    }) {
-        return true;
-    }
-    row.children().filter(|c| is_w(*c, "tc")).any(|tc| {
-        child_w(tc, "tcPr").is_some_and(|pr| {
-            pr.children().any(|c| {
-                c.tag_name().namespace() == Some(W_NS)
-                    && matches!(
-                        c.tag_name().name(),
-                        "tcPrChange" | "cellIns" | "cellDel" | "cellMerge"
-                    )
-            })
-        })
+fn paragraph_has_visible_content(p: Node) -> bool {
+    p.descendants().skip(1).any(|n| {
+        if !in_selected_alternate_content(n) {
+            return false;
+        }
+        if n.tag_name().namespace() == Some(M_NS)
+            && matches!(n.tag_name().name(), "oMath" | "oMathPara")
+        {
+            return true;
+        }
+        if n.tag_name().namespace() != Some(W_NS) {
+            return false;
+        }
+        match n.tag_name().name() {
+            "t" | "delText" => n.text().is_some_and(|t| !t.is_empty()),
+            "drawing" | "pict" | "object" | "sym" | "tab" | "ptab" | "noBreakHyphen"
+                | "footnoteReference" | "endnoteReference" => true,
+            _ => false,
+        }
     })
 }
+
 fn paragraph_has_revision(p: Node, inherited: Option<Revision>) -> bool {
     if inherited.is_some() {
         return true;
     }
-    p.descendants().skip(1).any(|n| {
+    let has_rev = p.descendants().skip(1).any(|n| {
         n.tag_name().namespace() == Some(W_NS)
             && matches!(
                 n.tag_name().name(),
@@ -665,7 +774,19 @@ fn paragraph_has_revision(p: Node, inherited: Option<Revision>) -> bool {
             )
             && n.ancestors().skip(1).find(|a| is_w(*a, "p")) == Some(p)
             && in_selected_alternate_content(n)
-    })
+    });
+    if !has_rev {
+        return false;
+    }
+    // Do not force a change bar on completely empty vanished paragraphs (which would
+    // disable `is_vanished` collapsing in layout and add spurious lines/pages).
+    let mark_vanished = child_w(p, "pPr")
+        .and_then(|pr| child_w(pr, "rPr"))
+        .is_some_and(|rpr| onoff_child(Some(rpr), "vanish"));
+    if mark_vanished && !paragraph_has_visible_content(p) {
+        return false;
+    }
+    true
 }
 
 fn row_revision<'a>(node: Node<'a, '_>) -> Option<Revision<'a>> {
@@ -700,7 +821,8 @@ fn row_has_revision(row: Node, inherited: Option<Revision>) -> bool {
             && matches!(
                 n.tag_name().name(),
                 "ins" | "del" | "moveFrom" | "moveTo" | "rPrChange" | "pPrChange"
-                    | "trPrChange" | "tcPrChange" | "cellIns" | "cellDel" | "cellMerge"
+                    | "trPrChange" | "tcPrChange" | "tblPrExChange" | "numberingChange"
+                    | "sectPrChange" | "cellIns" | "cellDel" | "cellMerge"
             )
             && !n.ancestors().take_while(|a| *a != row).any(|a| is_w(a, "txbxContent"))
             && in_selected_alternate_content(n)
@@ -717,7 +839,7 @@ fn is_removed_revision(node: Node) -> bool {
 struct StoryFields {
     removed_marker: bool,
     open: Vec<FieldMarkers>,
-    original_open: Vec<NodeId>,
+    original_open: Vec<(NodeId, bool)>,
 }
 
 struct FieldMarkers {
@@ -753,7 +875,7 @@ fn markup_field_markers(root: Node) -> HashSet<NodeId> {
         }
         match kind {
             Some("begin") => {
-                fields.original_open.push(marker.id());
+                fields.original_open.push((marker.id(), removed));
                 if !removed {
                     fields.open.push(FieldMarkers {
                         begin: marker.id(),
@@ -763,22 +885,38 @@ fn markup_field_markers(root: Node) -> HashSet<NodeId> {
                 }
             }
             Some("separate") => {
-                if let Some(field) = fields.open.last_mut() {
-                    if removed {
-                        field.removed_separator |= fields.original_open.last() == Some(&field.begin);
-                    } else {
-                        field.separators.push(marker.id());
+                if let Some(&(orig_id, orig_removed)) = fields.original_open.last() {
+                    if orig_removed {
+                        if !removed {
+                            hidden.insert(marker.id());
+                            fields.removed_marker = true;
+                        }
+                    } else if let Some(field) = fields.open.iter_mut().rev().find(|f| f.begin == orig_id) {
+                        if removed {
+                            field.removed_separator = true;
+                        } else {
+                            field.separators.push(marker.id());
+                        }
                     }
                 }
             }
             Some("end") => {
-                fields.original_open.pop();
-                if !removed
-                    && let Some(field) = fields.open.pop()
-                    && field.removed_separator
-                    && field.separators.is_empty()
-                {
-                    hidden.extend([field.begin, marker.id()]);
+                if let Some((orig_id, orig_removed)) = fields.original_open.pop() {
+                    if orig_removed {
+                        if !removed {
+                            hidden.insert(marker.id());
+                            fields.removed_marker = true;
+                        }
+                    } else if !removed
+                        && let Some(pos) = fields.open.iter().rposition(|f| f.begin == orig_id)
+                    {
+                        let field = fields.open.remove(pos);
+                        if field.removed_separator && field.separators.is_empty() {
+                            hidden.extend([field.begin, marker.id()]);
+                        }
+                    }
+                } else if !removed && fields.removed_marker {
+                    hidden.insert(marker.id());
                 }
             }
             _ => {}
@@ -1315,6 +1453,91 @@ impl Annotations {
     }
 }
 
+fn synthesize_markup_tbl_grid(tbl_grid: Node) -> Option<String> {
+    let tbl = tbl_grid.parent_element().filter(|p| is_w(*p, "tbl"))?;
+    let has_cell_rev = tbl.descendants().any(|n| {
+        (is_w(n, "cellDel") || is_w(n, "cellIns"))
+            && n.ancestors().find(|a| is_w(*a, "tbl")) == Some(tbl)
+    });
+    if !has_cell_rev {
+        return None;
+    }
+    let cur_cols: Vec<i64> = tbl_grid
+        .children()
+        .filter(|c| is_w(*c, "gridCol"))
+        .map(|c| attr_w(c, "w").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0))
+        .collect();
+    let mut max_cols = cur_cols.len();
+    let mut col_tc_widths: HashMap<usize, i64> = HashMap::new();
+    for tr in crate::xml_util::structural_children(tbl).filter(|n| is_w(*n, "tr")) {
+        let tr_pr = child_w(tr, "trPr");
+        let before = tr_pr
+            .and_then(|p| child_w(p, "gridBefore"))
+            .and_then(|n| attr_w(n, "val"))
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let after = tr_pr
+            .and_then(|p| child_w(p, "gridAfter"))
+            .and_then(|n| attr_w(n, "val"))
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut cursor = before;
+        for tc in crate::xml_util::structural_children(tr).filter(|n| is_w(*n, "tc")) {
+            let tc_pr = child_w(tc, "tcPr");
+            let span = tc_pr
+                .and_then(|p| child_w(p, "gridSpan"))
+                .and_then(|n| attr_w(n, "val"))
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1)
+                .max(1);
+            if span == 1
+                && let Some(tcw) = tc_pr.and_then(|p| child_w(p, "tcW"))
+                && matches!(attr_w(tcw, "type"), None | Some("dxa"))
+                && let Some(w) = attr_w(tcw, "w").and_then(|v| v.parse::<i64>().ok())
+                && w > 0
+            {
+                col_tc_widths.entry(cursor).or_insert(w);
+            }
+            cursor = cursor.saturating_add(span);
+        }
+        max_cols = max_cols.max(cursor.saturating_add(after));
+    }
+    if max_cols <= cur_cols.len() {
+        return None;
+    }
+    // Leave existing `<w:tblGridChange>` intact when it already supplies `max_cols`.
+    let prev_matches = child_w(tbl_grid, "tblGridChange")
+        .and_then(|chg| child_w(chg, "tblGrid"))
+        .is_some_and(|g| g.children().filter(|c| is_w(*c, "gridCol")).count() == max_cols);
+    if prev_matches {
+        return None;
+    }
+    let avg = {
+        let non_zero: Vec<i64> = cur_cols
+            .iter()
+            .copied()
+            .chain(col_tc_widths.values().copied())
+            .filter(|&w| w > 0)
+            .collect();
+        if non_zero.is_empty() {
+            1440
+        } else {
+            non_zero.iter().sum::<i64>() / non_zero.len() as i64
+        }
+    };
+    let mut out = format!(r#"<dcw:tblGrid xmlns:dcw="{W_NS}">"#);
+    for col in 0..max_cols {
+        let w = col_tc_widths
+            .get(&col)
+            .copied()
+            .or_else(|| cur_cols.get(col).copied().filter(|&v| v > 0))
+            .unwrap_or(avg);
+        let _ = write!(out, r#"<dcw:gridCol dcw:w="{w}"/>"#);
+    }
+    out.push_str("</dcw:tblGrid>");
+    Some(out)
+}
+
 struct Story<'a, 'b> {
     xml: &'a str,
     mode: RevisionsMode,
@@ -1353,15 +1576,23 @@ impl<'a> Story<'a, '_> {
         {
             // Numbering (direct or style-linked) inherits paragraph-mark formatting.
             // Keep the revision local to that mark so ordinary runs retain their own properties.
-            if self.mode == RevisionsMode::Markup && kind == "pPr"
-                && (child_w(node, "numPr")
+            if self.mode == RevisionsMode::Markup && kind == "pPr" {
+                let has_list_or_style = child_w(node, "numPr")
                     .is_some_and(|num| child_w(num, "numId").and_then(|id| attr_w(id, "val")) != Some("0"))
-                    || child_w(node, "pStyle").is_some())
-                && let Some(mark) = child_w(node, "rPr")
-                && let Some(rev) = mark.children().find_map(|change| self.revision(change))
-            {
-                let color = self.annotations.palette.color_for(rev.author).accent;
-                decorate(self.xml, node, Some((rev, color)), None, false, self.mode, &mut self.edits);
+                    || child_w(node, "pStyle").is_some();
+                if has_list_or_style {
+                    let mark_rev = child_w(node, "rPr")
+                        .and_then(|mark| mark.children().find_map(|change| self.revision(change)))
+                        .or_else(|| {
+                            child_w(node, "numPr")
+                                .and_then(|num| num.children().find_map(|c| self.revision(c)))
+                        })
+                        .or(inherited);
+                    if let Some(rev) = mark_rev {
+                        let color = self.annotations.palette.color_for(rev.author).accent;
+                        decorate(self.xml, node, Some((rev, color)), None, false, self.mode, &mut self.edits);
+                    }
+                }
             }
             if self.mode == RevisionsMode::Reject
                 && let Some(restored) = match kind {
@@ -1378,21 +1609,76 @@ impl<'a> Story<'a, '_> {
                     replacement.insert_str(name_end, &ns);
                 }
                 self.edits.push((node.range(), replacement));
+            } else if matches!(self.mode, RevisionsMode::Markup | RevisionsMode::Accept) {
+                // Strip historical *Change snapshots in Markup/Accept so downstream
+                // descendant queries never read stale sectPr/framePr/properties.
+                // Preserve tblGridChange (used by table layout for deleted columns) and cellMerge.
+                match kind {
+                    "pPr" => {
+                        if let Some(chg) = child_w(node, "pPrChange") {
+                            self.edits.push((chg.range(), String::new()));
+                        }
+                        if let Some(sect) = child_w(node, "sectPr")
+                            && let Some(chg) = child_w(sect, "sectPrChange")
+                        {
+                            self.edits.push((chg.range(), String::new()));
+                        }
+                        if let Some(num) = child_w(node, "numPr")
+                            && let Some(chg) = child_w(num, "numberingChange")
+                        {
+                            self.edits.push((chg.range(), String::new()));
+                        }
+                    }
+                    "trPr" => {
+                        if let Some(chg) = child_w(node, "trPrChange") {
+                            self.edits.push((chg.range(), String::new()));
+                        }
+                    }
+                    "tcPr" => {
+                        if let Some(chg) = child_w(node, "tcPrChange") {
+                            self.edits.push((chg.range(), String::new()));
+                        }
+                    }
+                    "tblPr" => {
+                        if let Some(chg) = child_w(node, "tblPrChange") {
+                            self.edits.push((chg.range(), String::new()));
+                        }
+                    }
+                    "tblPrEx" => {
+                        if let Some(chg) = child_w(node, "tblPrExChange") {
+                            self.edits.push((chg.range(), String::new()));
+                        }
+                    }
+                    "tblGrid" if self.mode == RevisionsMode::Markup => {
+                        if let Some(expanded) = synthesize_markup_tbl_grid(node) {
+                            self.edits.push((node.range(), expanded));
+                        }
+                    }
+                    _ => {}
+                }
             }
             return;
         }
         let wrapper = self.revision(node);
         let row = row_revision(node);
+        let cell = cell_revision(node);
         // Select the structural version before rendering paragraphs and fields.
-        let revision = wrapper.or(row).or_else(|| cell_revision(node));
-        if revision.is_some_and(|r| r.hidden(self.mode)) {
+        let structural = wrapper.or(row).or(cell);
+        if structural.is_some_and(|r| r.hidden(self.mode)) {
             self.edits.push((node.range(), String::new()));
             return;
         }
+        // In All Markup, `<w:trPr><w:ins/>`/`<w:del/>` marks the row boundary
+        // (left change bar) without overriding unrevised inline text runs inside cells.
+        let inline_rev = if self.mode == RevisionsMode::Markup {
+            wrapper.or(cell)
+        } else {
+            structural
+        };
         let revision = if inherited.is_some_and(|r| r.is_removed()) {
             inherited
         } else {
-            revision.or(inherited)
+            inline_rev.or(inherited)
         };
         let removed_field = self.mode == RevisionsMode::Markup
             && revision.is_some_and(Revision::is_removed);
@@ -1416,30 +1702,6 @@ impl<'a> Story<'a, '_> {
                     || child_w(node, "rPr")
                         .and_then(|r| child_w(r, "rPrChange"))
                         .is_some();
-            }
-            // A square-wrapped picture anchor removed together with its host
-            // paragraph mark does not push subsequent body paragraphs onto an
-            // extra page in Word All Markup; floating text boxes keep wrapping.
-            if removed_field
-                && kind == "drawing"
-                && node
-                    .ancestors()
-                    .find(|a| is_w(*a, "p"))
-                    .and_then(|p| child_w(p, "pPr"))
-                    .and_then(|pr| child_w(pr, "rPr"))
-                    .is_some_and(|m| m.children().filter_map(|c| self.revision(c)).any(Revision::is_removed))
-            {
-                for anc in node.descendants().filter(|n| n.tag_name().name() == "anchor") {
-                    if anc.descendants().any(|n| is_w(n, "txbxContent")) {
-                        continue;
-                    }
-                    for ch in anc.children().filter(|c| c.tag_name().name() == "wrapSquare") {
-                        self.edits.push((
-                            ch.range(),
-                            r#"<wp:wrapNone xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"/>"#.to_owned(),
-                        ));
-                    }
-                }
             }
             if self.hidden_field_markers.contains(&node.id())
                 || (removed_field && matches!(kind, "instrText" | "delInstrText"))
@@ -1503,7 +1765,9 @@ impl<'a> Story<'a, '_> {
                 self.edits.push((node.range(), replacement));
                 return;
             }
-            if revision.is_some_and(|r| r.is_removed()) && matches!(kind, "delText" | "delInstrText") {
+            if (revision.is_some_and(|r| r.is_removed()) && matches!(kind, "delText" | "delInstrText"))
+                || (self.mode == RevisionsMode::Markup && kind == "delText")
+            {
                 let tag = if kind == "delText" {
                     "dcw:t"
                 } else {
@@ -1516,7 +1780,7 @@ impl<'a> Story<'a, '_> {
                 ));
                 return;
             }
-            if kind == "r" && node.first_element_child().is_some() {
+            if kind == "r" && node.first_element_child().is_some() && in_selected_alternate_content(node) {
                 let marked = revision
                     .filter(|_| self.mode == RevisionsMode::Markup)
                     .map(|rev| {
@@ -1525,8 +1789,19 @@ impl<'a> Story<'a, '_> {
                     });
                 let has_text = node.children().any(|n| {
                     n.tag_name().namespace() == Some(W_NS)
-                        && matches!(n.tag_name().name(),
-                            "t" | "delText" | "sym" | "noBreakHyphen" | "tab" | "br")
+                        && matches!(
+                            n.tag_name().name(),
+                            "t" | "delText"
+                                | "sym"
+                                | "noBreakHyphen"
+                                | "softHyphen"
+                                | "tab"
+                                | "ptab"
+                                | "br"
+                                | "cr"
+                                | "footnoteReference"
+                                | "endnoteReference"
+                        )
                 });
                 let is_anchor_only_run = self.annotations.mode == CommentsMode::Margin
                     && !has_text
@@ -1549,6 +1824,28 @@ impl<'a> Story<'a, '_> {
                     self.mode,
                     &mut self.edits,
                 );
+            }
+        } else if node.tag_name().namespace() == Some(M_NS)
+            && kind == "ctrlPr"
+            && self.mode == RevisionsMode::Markup
+            && node.first_element_child().is_some()
+        {
+            let ctrl_rev = child_w(node, "rPr")
+                .and_then(|rpr| rpr.children().find_map(|c| self.revision(c)))
+                .or_else(|| node.children().find_map(|c| self.revision(c)))
+                .or(revision);
+            if let Some(rev) = ctrl_rev {
+                let color = self.annotations.palette.color_for(rev.author).accent;
+                decorate(
+                    self.xml,
+                    node,
+                    Some((rev, color)),
+                    None,
+                    false,
+                    self.mode,
+                    &mut self.edits,
+                );
+                return;
             }
         } else if node.tag_name().namespace() == Some(M_NS)
             && kind == "r"
@@ -1632,7 +1929,7 @@ impl<'a> Story<'a, '_> {
                 if p_chg && paragraph_has_para_level_revision(node, revision) {
                     extra_attrs.push_str(r#" dcr:pchanged="1""#);
                 }
-                if tr_chg && row_has_structural_revision(node, revision) {
+                if tr_chg {
                     extra_attrs.push_str(r#" dcr:trchanged="1""#);
                 }
                 if run_has_rev_attr {
@@ -1833,13 +2130,16 @@ pub(crate) fn prepare_parts(
     let revisions = if show_formatting { RevisionsMode::Markup } else { revisions };
     let only_rows = revisions == RevisionsMode::Accept && comments == CommentsMode::Hide;
     let mut annotations = Annotations {
-        threads: parts
-            .get("word/comments.xml")
+        threads: crate::styles::document_rel_part(parts, "/comments", "word/comments.xml")
             .filter(|_| comments != CommentsMode::Hide)
             .map_or_else(CommentThreads::default, |bytes| {
                 CommentThreads::load(
                     bytes,
-                    parts.get("word/commentsExtended.xml").map(Vec::as_slice),
+                    crate::styles::document_rel_part(
+                        parts,
+                        "/commentsExtended",
+                        "word/commentsExtended.xml",
+                    ),
                 )
             }),
         palette: AuthorPalette::default(),
@@ -1860,7 +2160,7 @@ pub(crate) fn prepare_parts(
             }),
         next_note: 1,
     };
-    let mut names: Vec<_> = parts
+    let mut names_set: HashSet<String> = parts
         .keys()
         .filter(|p| {
             p.ends_with(".xml")
@@ -1870,6 +2170,36 @@ pub(crate) fn prepare_parts(
         })
         .cloned()
         .collect();
+    if let Some(rels_doc) = parts.get("word/_rels/document.xml.rels").and_then(|b| parse(b)) {
+        for rel in rels_doc
+            .root_element()
+            .children()
+            .filter(|n| n.tag_name().name() == "Relationship")
+        {
+            let rtype = rel.attribute("Type").unwrap_or("");
+            if rtype.ends_with("/header")
+                || rtype.ends_with("/footer")
+                || rtype.ends_with("/footnotes")
+                || rtype.ends_with("/endnotes")
+            {
+                let Some(target) = rel.attribute("Target") else {
+                    continue;
+                };
+                let normalized = target.replace('\\', "/");
+                let path = if let Some(abs) = normalized.strip_prefix('/') {
+                    abs.to_owned()
+                } else if normalized.starts_with("word/") {
+                    normalized
+                } else {
+                    format!("word/{normalized}")
+                };
+                if parts.contains_key(&path) {
+                    names_set.insert(path);
+                }
+            }
+        }
+    }
+    let mut names: Vec<_> = names_set.into_iter().collect();
     names.sort_by(|a, b| (a != MAIN, a).cmp(&(b != MAIN, b)));
     annotations.margin.show_formatting = show_formatting;
     for name in names {
@@ -1899,6 +2229,39 @@ pub(crate) fn prepare_parts(
             .filter_map(|n| attr_w(n, "id").map(str::to_owned))
             .collect();
         let xml = doc.input_text();
+        if revisions == RevisionsMode::Markup {
+            for n in root.descendants().filter(Node::is_element) {
+                if n.tag_name().namespace() == Some(W_NS)
+                    && in_selected_alternate_content(n)
+                {
+                    let tname = n.tag_name().name();
+                    if matches!(
+                        tname,
+                        "ins" | "del" | "moveFrom" | "moveTo"
+                            | "moveFromRangeStart" | "moveToRangeStart"
+                            | "rPrChange" | "pPrChange" | "sectPrChange"
+                            | "tblPrChange" | "tblGridChange" | "trPrChange"
+                            | "tcPrChange" | "tblPrExChange" | "numberingChange"
+                            | "cellIns" | "cellDel" | "cellMerge"
+                    ) {
+                        if let Some(author) = attr_w(n, "author").filter(|a| !a.trim().is_empty()) {
+                            annotations.palette.color_for(author);
+                        }
+                    } else if matches!(tname, "commentRangeStart" | "commentRangeEnd" | "commentReference")
+                        && comments != CommentsMode::Hide
+                        && let Some(cid) = attr_w(n, "id")
+                        && let Some(root_id) = annotations.threads.roots.get(cid).cloned()
+                        && let Some(entries) = annotations.threads.bodies.get(&root_id)
+                    {
+                        for (c, _) in entries {
+                            if !c.author.trim().is_empty() {
+                                annotations.palette.color_for(&c.author);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let hidden_field_markers = if revisions == RevisionsMode::Markup {
             markup_field_markers(root)
         } else {
@@ -1993,3 +2356,193 @@ pub(crate) fn prepare_parts(
     annotations.margin
 }
 
+#[cfg(test)]
+mod direct_tests {
+    use super::*;
+
+    fn run_prepare(
+        body: &str,
+        extra_parts: &[(&str, &str)],
+        revisions: RevisionsMode,
+        comments: CommentsMode,
+    ) -> (HashMap<String, Vec<u8>>, MarginComments) {
+        let doc = format!(
+            r#"<w:document xmlns:w="{W_NS}" xmlns:m="{M_NS}"><w:body>{body}</w:body></w:document>"#
+        );
+        let mut parts: HashMap<String, Vec<u8>> = HashMap::from([(MAIN.to_owned(), doc.into_bytes())]);
+        for (name, xml) in extra_parts {
+            parts.insert((*name).to_owned(), xml.as_bytes().to_vec());
+        }
+        let margin = prepare_parts(&mut parts, revisions, comments);
+        (parts, margin)
+    }
+
+    #[test]
+    fn author_palette_matches_case_insensitively() {
+        let mut palette = AuthorPalette::default();
+        let first = palette.color_for("Ada Zhang");
+        let second = palette.color_for("  ada zhang  ");
+        let third = palette.color_for("ADA ZHANG");
+        let other = palette.color_for("Bob Lee");
+        assert_eq!(first, second);
+        assert_eq!(first, third);
+        assert_ne!(first, other);
+    }
+
+    #[test]
+    fn parse_comments_skips_deleted_vanished_fallback_and_trims_initials() {
+        let mc = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+        let wps = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
+        let xml = format!(
+            r#"<w:comments xmlns:w="{W_NS}" xmlns:mc="{mc}" xmlns:wps="{wps}">
+              <w:comment w:id="1" w:author="Ada Zhang" w:initials="  AZ  ">
+                <w:p>
+                  <w:r><w:t>Keep </w:t></w:r>
+                  <w:del w:id="2" w:author="Ada"><w:r><w:delText>DropDel</w:delText></w:r></w:del>
+                  <w:r><w:rPr><w:vanish/></w:rPr><w:t>DropVanish</w:t></w:r>
+                  <w:r><w:noBreakHyphen/><w:t>end</w:t></w:r>
+                  <mc:AlternateContent>
+                    <mc:Choice Requires="wps"><w:r><w:t> Choice</w:t></w:r></mc:Choice>
+                    <mc:Fallback><w:r><w:t> Fallback</w:t></w:r></mc:Fallback>
+                  </mc:AlternateContent>
+                </w:p>
+              </w:comment>
+            </w:comments>"#
+        );
+        let parsed = parse_comments(xml.as_bytes());
+        let c = &parsed["1"];
+        assert_eq!(c.initials, "AZ");
+        let joined = c.paragraphs.join("\n");
+        assert!(joined.contains("Keep "));
+        assert!(joined.contains("\u{2011}end"));
+        assert!(joined.contains(" Choice"));
+        assert!(!joined.contains("DropDel"));
+        assert!(!joined.contains("DropVanish"));
+        assert!(!joined.contains("Fallback"));
+    }
+
+    #[test]
+    fn markup_field_markers_hides_orphaned_separate_and_end_of_deleted_field() {
+        let xml = format!(
+            r#"<w:document xmlns:w="{W_NS}"><w:body><w:p>
+              <w:del w:id="1" w:author="Ada"><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:del>
+              <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+              <w:r><w:t>Visible result</w:t></w:r>
+              <w:r><w:fldChar w:fldCharType="end"/></w:r>
+            </w:p></w:body></w:document>"#
+        );
+        let doc = Document::parse(&xml).unwrap();
+        let hidden = markup_field_markers(doc.root_element());
+        let fld_chars: Vec<_> = doc
+            .descendants()
+            .filter(|n| is_w(*n, "fldChar"))
+            .collect();
+        assert_eq!(fld_chars.len(), 3);
+        for fc in fld_chars {
+            assert!(
+                hidden.contains(&fc.id()),
+                "deleted field begin must also hide orphaned separate/end markers"
+            );
+        }
+    }
+
+    #[test]
+    fn markup_decorates_omml_ctrl_pr_and_skips_self_closing_ctrl_pr() {
+        let body = r#"<w:p><m:oMath>
+            <m:f>
+              <m:fPr><m:ctrlPr><w:rPr><w:ins w:id="1" w:author="Ada"/></w:rPr></m:ctrlPr></m:fPr>
+              <m:num><m:r><m:t>a</m:t></m:r></m:num>
+              <m:den><m:r><m:t>b</m:t></m:r></m:den>
+            </m:f>
+            <m:sup><m:supPr><m:ctrlPr/></m:supPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:sup>
+        </m:oMath></w:p>"#;
+        let (parts, _) = run_prepare(body, &[], RevisionsMode::Markup, CommentsMode::Hide);
+        let out = std::str::from_utf8(&parts[MAIN]).unwrap();
+        let doc = Document::parse(out).unwrap();
+        let ctrls: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.tag_name().namespace() == Some(M_NS) && n.tag_name().name() == "ctrlPr")
+            .collect();
+        assert_eq!(ctrls.len(), 2);
+        let rpr0 = child_w(ctrls[0], "rPr").expect("decorated ctrlPr must keep rPr");
+        assert!(child_w(rpr0, "color").is_some());
+        assert!(child_w(rpr0, "u").is_some());
+        assert!(child_w(ctrls[1], "rPr").is_none(), "self-closing ctrlPr must stay untouched");
+    }
+
+    #[test]
+    fn markup_synthesizes_tbl_grid_for_cell_del_without_matching_grid_change() {
+        let body = r#"<w:tbl>
+            <w:tblGrid><w:gridCol w:w="2400"/><w:gridCol w:w="2400"/></w:tblGrid>
+            <w:tr>
+              <w:tc><w:tcPr><w:tcW w:w="2400" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc>
+              <w:tc><w:tcPr><w:tcW w:w="1800" w:type="dxa"/><w:cellDel w:id="1" w:author="Ada"/></w:tcPr><w:p><w:r><w:delText>B</w:delText></w:r></w:p></w:tc>
+              <w:tc><w:tcPr><w:tcW w:w="2400" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>C</w:t></w:r></w:p></w:tc>
+            </w:tr>
+        </w:tbl>"#;
+        let (parts, _) = run_prepare(body, &[], RevisionsMode::Markup, CommentsMode::Hide);
+        let out = std::str::from_utf8(&parts[MAIN]).unwrap();
+        let doc = Document::parse(out).unwrap();
+        let grid = doc.descendants().find(|n| is_w(*n, "tblGrid")).unwrap();
+        let widths: Vec<_> = grid
+            .children()
+            .filter(|c| is_w(*c, "gridCol"))
+            .filter_map(|c| attr_w(c, "w"))
+            .collect();
+        assert_eq!(widths, vec!["2400", "1800", "2400"]);
+    }
+
+    #[test]
+    fn markup_strips_historical_property_change_snapshots_while_keeping_tbl_grid_change() {
+        let body = r#"<w:p>
+            <w:pPr>
+              <w:jc w:val="center"/>
+              <w:pPrChange w:id="1" w:author="Ada"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange>
+            </w:pPr>
+            <w:r><w:t>Paragraph</w:t></w:r>
+        </w:p>
+        <w:tbl>
+            <w:tblPr><w:tblPrChange w:id="2" w:author="Ada"><w:tblPr/></w:tblPrChange></w:tblPr>
+            <w:tblGrid>
+              <w:gridCol w:w="3000"/>
+              <w:tblGridChange w:id="3" w:author="Ada"><w:tblGrid><w:gridCol w:w="1500"/><w:gridCol w:w="1500"/></w:tblGrid></w:tblGridChange>
+            </w:tblGrid>
+            <w:tr>
+              <w:trPr><w:trPrChange w:id="4" w:author="Ada"><w:trPr/></w:trPrChange></w:trPr>
+              <w:tc><w:tcPr><w:tcPrChange w:id="5" w:author="Ada"><w:tcPr/></w:tcPrChange></w:tcPr><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc>
+              <w:tc><w:tcPr><w:cellDel w:id="6" w:author="Ada"/></w:tcPr><w:p><w:r><w:delText>Old</w:delText></w:r></w:p></w:tc>
+            </w:tr>
+        </w:tbl>"#;
+        let (parts, _) = run_prepare(body, &[], RevisionsMode::Markup, CommentsMode::Hide);
+        let out = std::str::from_utf8(&parts[MAIN]).unwrap();
+        assert!(!out.contains("pPrChange"));
+        assert!(!out.contains("tblPrChange"));
+        assert!(!out.contains("trPrChange"));
+        assert!(!out.contains("tcPrChange"));
+        assert!(out.contains("tblGridChange"), "matching tblGridChange must remain intact");
+    }
+
+    #[test]
+    fn markup_preserves_bare_del_text_and_resolves_custom_rels_story_parts() {
+        let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="custom_hdr.xml"/>
+        </Relationships>"#;
+        let hdr = format!(
+            r#"<w:hdr xmlns:w="{W_NS}"><w:p><w:del w:id="1" w:author="Ada"><w:r><w:delText>HdrDel</w:delText></w:r></w:del></w:p></w:hdr>"#
+        );
+        let body = r#"<w:p><w:r><w:delText>BareDeleted</w:delText></w:r></w:p>"#;
+        let (parts, _) = run_prepare(
+            body,
+            &[
+                ("word/_rels/document.xml.rels", rels),
+                ("word/custom_hdr.xml", &hdr),
+            ],
+            RevisionsMode::Markup,
+            CommentsMode::Hide,
+        );
+        let main_out = std::str::from_utf8(&parts[MAIN]).unwrap();
+        assert!(main_out.contains("BareDeleted") && !main_out.contains("delText"));
+        let hdr_out = std::str::from_utf8(&parts["word/custom_hdr.xml"]).unwrap();
+        assert!(hdr_out.contains("HdrDel") && hdr_out.contains("dcw:strike"));
+    }
+}

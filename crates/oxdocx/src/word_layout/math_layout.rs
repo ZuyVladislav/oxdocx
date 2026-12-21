@@ -4,7 +4,7 @@
 //! and growable `variants` / `GlyphAssembly` constructions directly via `ttf-parser`, emitting
 //! vector primitives ([`CompiledMathSnippet`]) for `krilla::Surface` with zero Typst calls.
 
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 
 use krilla::text::Font as KrillaFont;
@@ -416,16 +416,28 @@ pub fn parse_omml_element(
     base_size_pt: f64,
     base_color: RgbColor,
 ) -> Option<MathIR> {
+    let empty_theme = HashMap::new();
+    parse_omml_element_with_theme(node, base_size_pt, base_color, &empty_theme)
+}
+
+/// Parses an `<m:oMath>` or `<m:oMathPara>` XML element directly into a [`MathIR`],
+/// resolving `<w:color w:themeColor="..." w:themeTint="..." w:themeShade="..."/>` against `theme_colors`.
+pub fn parse_omml_element_with_theme(
+    node: Node,
+    base_size_pt: f64,
+    base_color: RgbColor,
+    theme_colors: &HashMap<String, String>,
+) -> Option<MathIR> {
     let display = node.tag_name().name() == "oMathPara";
     let mut nodes = Vec::new();
     if display {
         for ch in node.children().filter(|c| c.is_element()) {
             if is_m(ch, "oMath") {
-                parse_omml_children(ch, &mut nodes, 0);
+                parse_omml_children(ch, &mut nodes, 0, theme_colors);
             }
         }
     } else {
-        parse_omml_children(node, &mut nodes, 0);
+        parse_omml_children(node, &mut nodes, 0, theme_colors);
     }
     if nodes.is_empty() {
         return None;
@@ -503,14 +515,19 @@ fn resolve_omml_base_size_pt(node: Node, base_size_pt: f64) -> f64 {
     base_size_pt
 }
 
-fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
+fn parse_omml_children(
+    parent: Node,
+    out: &mut Vec<MathNode>,
+    depth: usize,
+    theme_colors: &HashMap<String, String>,
+) {
     if depth >= MAX_MATH_DEPTH {
         return;
     }
     for ch in parent.children().filter(|c| c.is_element()) {
         if ch.tag_name().name() == "AlternateContent" {
             if let Some(branch) = alternate_content_branch(ch) {
-                parse_omml_children(branch, out, depth + 1);
+                parse_omml_children(branch, out, depth + 1, theme_colors);
             }
             continue;
         }
@@ -519,15 +536,15 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
         if ns == Some(W_NS) {
             match name {
                 "ins" | "moveTo" | "smartTag" | "hyperlink" => {
-                    parse_omml_children(ch, out, depth + 1);
+                    parse_omml_children(ch, out, depth + 1, theme_colors);
                 }
                 "sdt" => {
                     if let Some(sc) = child_w(ch, "sdtContent") {
-                        parse_omml_children(sc, out, depth + 1);
+                        parse_omml_children(sc, out, depth + 1, theme_colors);
                     }
                 }
                 "r" => {
-                    if let Some(run) = parse_word_run_in_math(ch) {
+                    if let Some(run) = parse_word_run_in_math(ch, theme_colors) {
                         out.push(MathNode::Run(run));
                     }
                 }
@@ -540,7 +557,7 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
         }
         match name {
             "r" => {
-                if let Some(run) = parse_math_run(ch) {
+                if let Some(run) = parse_math_run(ch, theme_colors) {
                     out.push(MathNode::Run(run));
                 }
             }
@@ -555,8 +572,8 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                         _ => FracKind::Bar,
                     })
                     .unwrap_or(FracKind::Bar);
-                let num = parse_m_sub(ch, "num", depth + 1);
-                let den = parse_m_sub(ch, "den", depth + 1);
+                let num = parse_m_sub(ch, "num", depth + 1, theme_colors);
+                let den = parse_m_sub(ch, "den", depth + 1, theme_colors);
                 out.push(MathNode::Fraction { kind, num, den });
             }
             "rad" => {
@@ -566,15 +583,15 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                 let deg = if deg_hide {
                     None
                 } else {
-                    let d = parse_m_sub(ch, "deg", depth + 1);
+                    let d = parse_m_sub(ch, "deg", depth + 1, theme_colors);
                     (!d.is_empty()).then_some(d)
                 };
-                let base = parse_m_sub(ch, "e", depth + 1);
+                let base = parse_m_sub(ch, "e", depth + 1, theme_colors);
                 out.push(MathNode::Radical { deg, base });
             }
             "sSub" => {
-                let base = parse_m_sub(ch, "e", depth + 1);
-                let sub = parse_m_sub(ch, "sub", depth + 1);
+                let base = parse_m_sub(ch, "e", depth + 1, theme_colors);
+                let sub = parse_m_sub(ch, "sub", depth + 1, theme_colors);
                 out.push(MathNode::Sub { base, sub });
             }
             "sSup" => {
@@ -585,8 +602,8 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                     .and_then(|s| int_attr(Some(s), "val"))
                     .filter(|&v| v > 0)
                     .map(|v| (v as f64 / 2.0).clamp(4.0, 96.0));
-                let base = parse_m_sub(ch, "e", depth + 1);
-                let sup = parse_m_sub(ch, "sup", depth + 1);
+                let base = parse_m_sub(ch, "e", depth + 1, theme_colors);
+                let sup = parse_m_sub(ch, "sup", depth + 1, theme_colors);
                 out.push(MathNode::Sup {
                     base,
                     sup,
@@ -601,9 +618,9 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                     .and_then(|s| int_attr(Some(s), "val"))
                     .filter(|&v| v > 0)
                     .map(|v| (v as f64 / 2.0).clamp(4.0, 96.0));
-                let base = parse_m_sub(ch, "e", depth + 1);
-                let sub = parse_m_sub(ch, "sub", depth + 1);
-                let sup = parse_m_sub(ch, "sup", depth + 1);
+                let base = parse_m_sub(ch, "e", depth + 1, theme_colors);
+                let sub = parse_m_sub(ch, "sub", depth + 1, theme_colors);
+                let sup = parse_m_sub(ch, "sup", depth + 1, theme_colors);
                 out.push(MathNode::SubSup {
                     base,
                     sub,
@@ -612,9 +629,9 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                 });
             }
             "sPre" => {
-                let sub = parse_m_sub(ch, "sub", depth + 1);
-                let sup = parse_m_sub(ch, "sup", depth + 1);
-                let base = parse_m_sub(ch, "e", depth + 1);
+                let sub = parse_m_sub(ch, "sub", depth + 1, theme_colors);
+                let sup = parse_m_sub(ch, "sup", depth + 1, theme_colors);
+                let base = parse_m_sub(ch, "e", depth + 1, theme_colors);
                 out.push(MathNode::PreSubSup { sub, sup, base });
             }
             "nary" => {
@@ -645,16 +662,16 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                 let sub = if sub_hide {
                     None
                 } else {
-                    let s = parse_m_sub(ch, "sub", depth + 1);
+                    let s = parse_m_sub(ch, "sub", depth + 1, theme_colors);
                     (!s.is_empty()).then_some(s)
                 };
                 let sup = if sup_hide {
                     None
                 } else {
-                    let s = parse_m_sub(ch, "sup", depth + 1);
+                    let s = parse_m_sub(ch, "sup", depth + 1, theme_colors);
                     (!s.is_empty()).then_some(s)
                 };
-                let expr = parse_m_sub(ch, "e", depth + 1);
+                let expr = parse_m_sub(ch, "e", depth + 1, theme_colors);
                 out.push(MathNode::Nary {
                     chr,
                     lim_loc,
@@ -684,7 +701,7 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                 let mut elements = Vec::new();
                 for e in ch.children().filter(|c| is_m(*c, "e")) {
                     let mut el = Vec::new();
-                    parse_omml_children(e, &mut el, depth + 1);
+                    parse_omml_children(e, &mut el, depth + 1, theme_colors);
                     elements.push(el);
                 }
                 out.push(MathNode::Delim {
@@ -708,8 +725,8 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                             let align = child_m(mc_pr, "mcJc")
                                 .and_then(|j| attr_m(j, "val"))
                                 .map(|v| match v.to_ascii_lowercase().as_str() {
-                                    "left" => ParaAlign::Left,
-                                    "right" => ParaAlign::Right,
+                                    "left" | "start" => ParaAlign::Left,
+                                    "right" | "end" => ParaAlign::Right,
                                     _ => ParaAlign::Center,
                                 })
                                 .unwrap_or(ParaAlign::Center);
@@ -724,7 +741,7 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                     let mut row = Vec::new();
                     for e in mr.children().filter(|c| is_m(*c, "e")) {
                         let mut cell = Vec::new();
-                        parse_omml_children(e, &mut cell, depth + 1);
+                        parse_omml_children(e, &mut cell, depth + 1, theme_colors);
                         row.push(cell);
                     }
                     rows.push(row);
@@ -735,7 +752,7 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                 let mut rows = Vec::new();
                 for e in ch.children().filter(|c| is_m(*c, "e")) {
                     let mut row = Vec::new();
-                    parse_omml_children(e, &mut row, depth + 1);
+                    parse_omml_children(e, &mut row, depth + 1, theme_colors);
                     rows.push(row);
                 }
                 out.push(MathNode::EqArr { rows });
@@ -746,7 +763,7 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                     .and_then(|c| attr_m(c, "val"))
                     .and_then(|s| s.chars().next())
                     .unwrap_or('\u{0302}'); // combining circumflex
-                let base = parse_m_sub(ch, "e", depth + 1);
+                let base = parse_m_sub(ch, "e", depth + 1, theme_colors);
                 out.push(MathNode::Accent { chr, base });
             }
             "bar" => {
@@ -761,26 +778,26 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                         }
                     })
                     .unwrap_or(BarPos::Top);
-                let base = parse_m_sub(ch, "e", depth + 1);
+                let base = parse_m_sub(ch, "e", depth + 1, theme_colors);
                 out.push(MathNode::Bar { pos, base });
             }
             "limLow" => {
-                let base = parse_m_sub(ch, "e", depth + 1);
-                let lim = parse_m_sub(ch, "lim", depth + 1);
+                let base = parse_m_sub(ch, "e", depth + 1, theme_colors);
+                let lim = parse_m_sub(ch, "lim", depth + 1, theme_colors);
                 out.push(MathNode::LimLow { base, lim });
             }
             "limUpp" => {
-                let base = parse_m_sub(ch, "e", depth + 1);
-                let lim = parse_m_sub(ch, "lim", depth + 1);
+                let base = parse_m_sub(ch, "e", depth + 1, theme_colors);
+                let lim = parse_m_sub(ch, "lim", depth + 1, theme_colors);
                 out.push(MathNode::LimUpp { base, lim });
             }
             "func" => {
-                let name = parse_m_sub(ch, "fName", depth + 1);
-                let arg = parse_m_sub(ch, "e", depth + 1);
+                let name = parse_m_sub(ch, "fName", depth + 1, theme_colors);
+                let arg = parse_m_sub(ch, "e", depth + 1, theme_colors);
                 out.push(MathNode::Func { name, arg });
             }
             "box" => {
-                let base = parse_m_sub(ch, "e", depth + 1);
+                let base = parse_m_sub(ch, "e", depth + 1, theme_colors);
                 out.push(MathNode::Box { base });
             }
             "borderBox" => {
@@ -799,7 +816,7 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                     strike_bltr: flag("strikeBLTR"),
                     strike_tlbr: flag("strikeTLBR"),
                 };
-                let base = parse_m_sub(ch, "e", depth + 1);
+                let base = parse_m_sub(ch, "e", depth + 1, theme_colors);
                 out.push(MathNode::BorderBox { flags, base });
             }
             "groupChr" => {
@@ -831,7 +848,7 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                         }
                     })
                     .unwrap_or(BarPos::Top);
-                let base = parse_m_sub(ch, "e", depth + 1);
+                let base = parse_m_sub(ch, "e", depth + 1, theme_colors);
                 out.push(MathNode::GroupChr {
                     chr,
                     pos,
@@ -853,7 +870,7 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                 let zero_desc = pr
                     .and_then(|p| child_m(p, "zeroDesc"))
                     .is_some_and(|n| m_onoff(Some(n), true));
-                let base = parse_m_sub(ch, "e", depth + 1);
+                let base = parse_m_sub(ch, "e", depth + 1, theme_colors);
                 out.push(MathNode::Phantom {
                     base,
                     show,
@@ -863,22 +880,27 @@ fn parse_omml_children(parent: Node, out: &mut Vec<MathNode>, depth: usize) {
                 });
             }
             "oMath" | "e" => {
-                parse_omml_children(ch, out, depth + 1);
+                parse_omml_children(ch, out, depth + 1, theme_colors);
             }
             _ => {}
         }
     }
 }
 
-fn parse_m_sub(parent: Node, tag: &str, depth: usize) -> Vec<MathNode> {
+fn parse_m_sub(
+    parent: Node,
+    tag: &str,
+    depth: usize,
+    theme_colors: &HashMap<String, String>,
+) -> Vec<MathNode> {
     let mut out = Vec::new();
     if let Some(sub) = child_m(parent, tag) {
-        parse_omml_children(sub, &mut out, depth);
+        parse_omml_children(sub, &mut out, depth, theme_colors);
     }
     out
 }
 
-fn parse_math_run(r_el: Node) -> Option<MathRun> {
+fn parse_math_run(r_el: Node, theme_colors: &HashMap<String, String>) -> Option<MathRun> {
     let mut text = String::new();
     for ch in r_el.children().filter(|c| c.is_element()) {
         if is_m(ch, "t") || is_w(ch, "t") {
@@ -922,8 +944,8 @@ fn parse_math_run(r_el: Node) -> Option<MathRun> {
     let w_rpr = child_w(r_el, "rPr");
     let color = w_rpr
         .and_then(|p| child_w(p, "color"))
-        .and_then(|c| attr_w(c, "val"))
-        .and_then(RgbColor::parse_hex);
+        .and_then(|c| crate::styles::resolve_color_node(c, theme_colors))
+        .and_then(|hex| RgbColor::parse_hex(&hex));
     let size_pt = w_rpr
         .and_then(|p| child_w(p, "sz"))
         .and_then(|s| int_attr(Some(s), "val"))
@@ -979,7 +1001,10 @@ fn parse_math_rpr_decorations(w_rpr: Option<Node>) -> (bool, bool, bool, bool) {
     (underline, double_underline, strike, double_strike)
 }
 
-fn parse_word_run_in_math(r_el: Node) -> Option<MathRun> {
+fn parse_word_run_in_math(
+    r_el: Node,
+    theme_colors: &HashMap<String, String>,
+) -> Option<MathRun> {
     let mut text = String::new();
     for ch in r_el.children().filter(|c| c.is_element()) {
         if is_w(ch, "t") {
@@ -994,8 +1019,8 @@ fn parse_word_run_in_math(r_el: Node) -> Option<MathRun> {
     let w_rpr = child_w(r_el, "rPr");
     let color = w_rpr
         .and_then(|p| child_w(p, "color"))
-        .and_then(|c| attr_w(c, "val"))
-        .and_then(RgbColor::parse_hex);
+        .and_then(|c| crate::styles::resolve_color_node(c, theme_colors))
+        .and_then(|hex| RgbColor::parse_hex(&hex));
     let size_pt = w_rpr
         .and_then(|p| child_w(p, "sz"))
         .and_then(|s| int_attr(Some(s), "val"))
@@ -1292,6 +1317,7 @@ struct StyleCtx {
     para_size_pt: f64,
     size_pt: f64,
     display: bool,
+    in_display_frac: bool,
     cramped: bool,
     script_level: u8,
     color: RgbColor,
@@ -1311,6 +1337,7 @@ impl StyleCtx {
             para_size_pt: self.para_size_pt,
             size_pt: (self.root_size_pt * scale).max(4.0),
             display: false,
+            in_display_frac: self.in_display_frac,
             cramped,
             script_level: next_lvl,
             color: self.color,
@@ -1324,6 +1351,7 @@ impl StyleCtx {
             para_size_pt: self.para_size_pt,
             size_pt: (self.root_size_pt * consts.script_script_scale).max(4.0),
             display: false,
+            in_display_frac: self.in_display_frac,
             cramped: true,
             script_level: 2,
             color: self.color,
@@ -1593,11 +1621,13 @@ impl<'a> MathTypesetter<'a> {
         let mut out = MathBox::empty();
         let mut cur_x = 0.0_f64;
         let mut prev_cls: Option<MathAtomClass> = None;
+        let mut prev_was_frac = false;
 
         for node in nodes {
             match node {
                 MathNode::Run(run) => {
                     self.layout_run_into(run, ctx, &mut cur_x, &mut prev_cls, &mut out);
+                    prev_was_frac = false;
                 }
                 _ => {
                     let next_cls = match node {
@@ -1606,7 +1636,15 @@ impl<'a> MathTypesetter<'a> {
                         _ => MathAtomClass::Ord,
                     };
                     if let Some(p) = prev_cls {
-                        cur_x += math_pair_space_em(p, next_cls, ctx.script_level) * ctx.size_pt;
+                        let mut sp = math_pair_space_em(p, next_cls, ctx.script_level);
+                        if prev_was_frac
+                            && matches!(node, MathNode::Delim { .. })
+                            && ctx.script_level == 0
+                            && sp < 3.0 / 18.0
+                        {
+                            sp = 3.0 / 18.0;
+                        }
+                        cur_x += sp * ctx.size_pt;
                     }
                     let child = self.layout_node(node, ctx, depth + 1);
                     out.push_shifted(&child, cur_x, 0.0);
@@ -1619,6 +1657,7 @@ impl<'a> MathTypesetter<'a> {
                         MathNode::Delim { .. } => MathAtomClass::Close,
                         _ => MathAtomClass::Ord,
                     });
+                    prev_was_frac = matches!(node, MathNode::Fraction { .. });
                 }
             }
         }
@@ -1689,6 +1728,17 @@ impl<'a> MathTypesetter<'a> {
         }
 
         let chars: Vec<char> = run.text.chars().collect();
+        // MS Word Equation Builder encodes explicit display-math quad separators (`\quad`/`\qquad`)
+        // as plain (`<m:sty m:val="p"/>`) multi-space runs (`"  "`) outside `<m:nor/>`, where each
+        // ASCII space advances a full 1em quad.
+        if !run.normal_text
+            && run.sty == MathSty::Plain
+            && chars.len() >= 2
+            && chars.iter().all(|&c| c == ' ')
+        {
+            *cur_x += size_pt * (chars.len() as f64);
+            return;
+        }
         let mut run_start_x: Option<f64> = None;
         for &raw_ch in &chars {
             if matches!(
@@ -1708,7 +1758,11 @@ impl<'a> MathTypesetter<'a> {
                 *cur_x += size_pt * sp_em;
                 continue;
             }
-            if raw_ch == '\u{2009}' {
+            if raw_ch == '\u{200A}' {
+                *cur_x += size_pt * (1.0 / 18.0);
+                continue;
+            }
+            if raw_ch == '\u{2006}' || raw_ch == '\u{2009}' {
                 *cur_x += size_pt * (3.0 / 18.0);
                 continue;
             }
@@ -1720,7 +1774,11 @@ impl<'a> MathTypesetter<'a> {
                 *cur_x += size_pt * (5.0 / 18.0);
                 continue;
             }
-            if raw_ch == '\u{2003}' {
+            if raw_ch == '\u{2000}' || raw_ch == '\u{2002}' {
+                *cur_x += size_pt * 0.5;
+                continue;
+            }
+            if raw_ch == '\u{2001}' || raw_ch == '\u{2003}' {
                 *cur_x += size_pt;
                 continue;
             }
@@ -1729,6 +1787,16 @@ impl<'a> MathTypesetter<'a> {
                 '-' => '\u{2212}', // mathematical minus
                 '\'' => '\u{2032}', // prime
                 '*' => '\u{2217}', // mathematical asterisk operator
+                // MS Word renders horizontal ellipsis (`…`) after a binary/relational operator
+                // as a midline horizontal ellipsis (`⋯`) with standard binary spacing.
+                '\u{2026}'
+                    if matches!(
+                        *prev_cls,
+                        Some(MathAtomClass::Bin | MathAtomClass::Rel)
+                    ) =>
+                {
+                    '\u{22EF}'
+                }
                 other => other,
             };
             let mut atom_cls = classify_math_char(norm_ch);
@@ -2168,7 +2236,15 @@ impl<'a> MathTypesetter<'a> {
         }
 
         let (num_ctx, den_ctx) = if ctx.display {
-            (ctx.with_display(false), ctx.with_display(false).with_cramped(true))
+            let mut n = ctx.with_display(false);
+            n.in_display_frac = true;
+            let mut d = n.with_cramped(true);
+            d.in_display_frac = true;
+            (n, d)
+        } else if ctx.in_display_frac && ctx.script_level == 0 {
+            // In Word OMML display equations (`<m:oMathPara>`), nested fractions inside a display
+            // fraction retain the base body font size while using compact non-display shifts.
+            (ctx.with_cramped(ctx.cramped), ctx.with_cramped(true))
         } else {
             (
                 ctx.to_script(&c, ctx.cramped),
@@ -2457,6 +2533,8 @@ impl<'a> MathTypesetter<'a> {
                 sp.ascent.max(sup_ctx.size_pt * 0.76)
             } else if combined_nested_script {
                 sp.ascent.max(sup_ctx.size_pt * 0.70)
+            } else if ctx.in_display_frac && !ctx.cramped && ctx.script_level == 0 && sub_box.is_none() {
+                sp.ascent.max(sup_ctx.size_pt * 0.85)
             } else {
                 sp.ascent
             };
@@ -3059,8 +3137,22 @@ impl<'a> MathTypesetter<'a> {
             return out;
         }
 
-        // Wide hat / tilde over multi-char bases via horizontal variants.
-        let spacing_ch = match chr {
+        // Normalize spacing accent codepoints (`^`, `~`, etc.) to their OpenType MATH
+        // combining accent glyphs for narrow bases so native math faces (e.g. Cambria Math)
+        // use the compact mathematical accent rather than a tall text punctuation glyph,
+        // while keeping spacing forms for wide horizontal-variant stretching.
+        let combining_ch = match chr {
+            '^' => '\u{0302}',
+            '~' => '\u{0303}',
+            '\u{02D9}' => '\u{0307}',
+            '\u{00A8}' => '\u{0308}',
+            '\u{02C7}' => '\u{030C}',
+            '\u{02D8}' => '\u{0306}',
+            '\u{00B4}' => '\u{0301}',
+            '`' => '\u{0300}',
+            other => other,
+        };
+        let spacing_ch = match combining_ch {
             '\u{0302}' => '^',
             '\u{0303}' => '~',
             '\u{0307}' => '\u{02D9}',
@@ -3071,11 +3163,12 @@ impl<'a> MathTypesetter<'a> {
             '\u{0300}' => '`',
             other => other,
         };
-        let acc_glyph_ch = if base.width > sz * 0.75 && matches!(chr, '\u{0302}' | '\u{0303}') {
-            spacing_ch
-        } else {
-            chr
-        };
+        let acc_glyph_ch =
+            if base.width > sz * 0.75 && matches!(combining_ch, '\u{0302}' | '\u{0303}') {
+                spacing_ch
+            } else {
+                combining_ch
+            };
 
         let mut out = MathBox::empty();
         out.push_shifted(&base, 0.0, 0.0);
@@ -3852,6 +3945,7 @@ pub fn layout_math_ir(ir: &MathIR, pool: &mut FontPool) -> Option<CompiledMathSn
         para_size_pt: ir.para_size_pt,
         size_pt: ir.size_pt,
         display: ir.display,
+        in_display_frac: false,
         cramped: false,
         script_level: 0,
         color: ir.color,

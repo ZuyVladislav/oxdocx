@@ -28,7 +28,7 @@ pub struct BorderDef {
     pub dash: Option<String>,
 }
 
-fn resolve_theme_color(
+pub(crate) fn resolve_theme_color(
     node: Node,
     colors: &HashMap<String, String>,
     [name, tint, shade]: [&str; 3],
@@ -38,6 +38,8 @@ fn resolve_theme_color(
         "light1" => "lt1",
         "dark2" => "dk2",
         "light2" => "lt2",
+        "hyperlink" => "hlink",
+        "followedHyperlink" => "folHlink",
         name => name,
     };
     let color = colors.get(name)?;
@@ -74,9 +76,209 @@ fn resolve_theme_color(
     Some(format!("#{r:02X}{g:02X}{b:02X}"))
 }
 
+fn parse_hex_rgb_channels(hex: &str) -> Option<[f64; 3]> {
+    let raw = hex.strip_prefix('#')?;
+    if raw.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(raw, 16).ok()?;
+    Some([
+        f64::from((v >> 16) & 0xFF),
+        f64::from((v >> 8) & 0xFF),
+        f64::from(v & 0xFF),
+    ])
+}
+
+fn blend_hex_rgb(fg_hex: &str, bg_hex: &str, fg_weight: f64) -> Option<String> {
+    let fg = parse_hex_rgb_channels(fg_hex)?;
+    let bg = parse_hex_rgb_channels(bg_hex)?;
+    let p = fg_weight.clamp(0.0, 1.0);
+    let r = (fg[0] * p + bg[0] * (1.0 - p)).round().clamp(0.0, 255.0) as u8;
+    let g = (fg[1] * p + bg[1] * (1.0 - p)).round().clamp(0.0, 255.0) as u8;
+    let b = (fg[2] * p + bg[2] * (1.0 - p)).round().clamp(0.0, 255.0) as u8;
+    Some(format!("#{r:02X}{g:02X}{b:02X}"))
+}
+
+fn shading_pattern_weight(val: &str) -> Option<f64> {
+    match val {
+        "pct5" => Some(0.05),
+        "pct10" => Some(0.10),
+        "pct12" => Some(0.125),
+        "pct15" => Some(0.15),
+        "pct20" => Some(0.20),
+        "pct25" => Some(0.25),
+        "pct30" => Some(0.30),
+        "pct35" => Some(0.35),
+        "pct37" => Some(0.375),
+        "pct40" => Some(0.40),
+        "pct45" => Some(0.45),
+        "pct50" => Some(0.50),
+        "pct55" => Some(0.55),
+        "pct60" => Some(0.60),
+        "pct62" => Some(0.625),
+        "pct65" => Some(0.65),
+        "pct70" => Some(0.70),
+        "pct75" => Some(0.75),
+        "pct80" => Some(0.80),
+        "pct85" => Some(0.85),
+        "pct87" => Some(0.875),
+        "pct90" => Some(0.90),
+        "pct95" => Some(0.95),
+        "thinhorzstripe" | "thinvertstripe" | "thinreversediagstripe" | "thindiagstripe" => {
+            Some(0.15)
+        }
+        "horzstripe" | "vertstripe" | "reversediagstripe" | "diagstripe" => Some(0.25),
+        "thinhorzcross" | "thindiagcross" => Some(0.25),
+        "horzcross" | "diagcross" => Some(0.35),
+        _ => None,
+    }
+}
+
 pub(crate) fn shading_fill(node: Node, colors: &HashMap<String, String>) -> Option<String> {
-    resolve_theme_color(node, colors, ["themeFill", "themeFillTint", "themeFillShade"])
-        .or_else(|| parse_color(attr_w(node, "fill"), Some(colors)))
+    let val = attr_w(node, "val").unwrap_or("clear").trim().to_ascii_lowercase();
+    if matches!(val.as_str(), "nil" | "none") {
+        return None;
+    }
+    let bg = resolve_theme_color(node, colors, ["themeFill", "themeFillTint", "themeFillShade"])
+        .or_else(|| parse_color(attr_w(node, "fill"), Some(colors)));
+    let fg = resolve_theme_color(node, colors, ["themeColor", "themeTint", "themeShade"])
+        .or_else(|| parse_color(attr_w(node, "color"), Some(colors)));
+    if val == "solid" {
+        if let Some(c) = fg {
+            return Some(c);
+        }
+        if attr_w(node, "color").is_some_and(|c| c.eq_ignore_ascii_case("auto")) {
+            return Some("#000000".to_owned());
+        }
+        return bg.or_else(|| Some("#000000".to_owned()));
+    }
+    if let Some(weight) = shading_pattern_weight(&val) {
+        let fg_hex = fg.as_deref().unwrap_or("#000000");
+        let bg_hex = bg.as_deref().unwrap_or("#FFFFFF");
+        return blend_hex_rgb(fg_hex, bg_hex, weight);
+    }
+    bg
+}
+
+pub(crate) fn shading_clears_background(node: Node, colors: &HashMap<String, String>) -> bool {
+    shading_fill(node, colors).is_none()
+        && matches!(
+            attr_w(node, "val").unwrap_or("clear").trim().to_ascii_lowercase().as_str(),
+            "" | "nil" | "none" | "clear"
+        )
+}
+
+pub(crate) fn resolve_color_node(node: Node, colors: &HashMap<String, String>) -> Option<String> {
+    resolve_theme_color(node, colors, ["themeColor", "themeTint", "themeShade"])
+        .or_else(|| parse_color(attr_w(node, "val"), Some(colors)))
+}
+
+fn parse_w14_text_fill_color(node: Node, colors: &HashMap<String, String>) -> Option<String> {
+    const W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+    fn read_w14_attr<'a>(el: Node<'a, '_>, name: &str) -> Option<&'a str> {
+        el.attribute((W14, name)).or_else(|| el.attribute(name))
+    }
+    let resolve_clr_el = |clr_el: Node| -> Option<String> {
+        let base_hex = match clr_el.tag_name().name() {
+            "srgbClr" => parse_color(read_w14_attr(clr_el, "val"), Some(colors))?,
+            "schemeClr" => {
+                let raw_key = read_w14_attr(clr_el, "val")?;
+                let (mapped_key, fallback_key) = match raw_key {
+                    "tx1" | "text1" => ("t1", "dk1"),
+                    "bg1" | "background1" => ("bg1", "lt1"),
+                    "tx2" | "text2" => ("t2", "dk2"),
+                    "bg2" | "background2" => ("bg2", "lt2"),
+                    "dark1" => ("dark1", "dk1"),
+                    "light1" => ("light1", "lt1"),
+                    "dark2" => ("dark2", "dk2"),
+                    "light2" => ("light2", "lt2"),
+                    "hyperlink" => ("hyperlink", "hlink"),
+                    "followedHyperlink" => ("followedHyperlink", "folHlink"),
+                    other => (other, other),
+                };
+                colors
+                    .get(mapped_key)
+                    .or_else(|| colors.get(fallback_key))?
+                    .clone()
+            }
+            _ => return None,
+        };
+        let mut rgb = parse_hex_rgb_channels(&base_hex)?;
+        let mut channels = [rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0];
+        let mut lum_mod: Option<f64> = None;
+        let mut lum_off: Option<f64> = None;
+        let mut tint: Option<f64> = None;
+        let mut shade: Option<f64> = None;
+        let mut alpha: Option<f64> = None;
+        for m in clr_el.children().filter(|c| c.is_element()) {
+            let v = read_w14_attr(m, "val").and_then(|s| s.parse::<f64>().ok());
+            match m.tag_name().name() {
+                "lumMod" => lum_mod = v.map(|x| x / 100_000.0),
+                "lumOff" => lum_off = v.map(|x| x / 100_000.0),
+                "tint" => tint = v.map(|x| x / 100_000.0),
+                "shade" => shade = v.map(|x| x / 100_000.0),
+                "alpha" => alpha = v.map(|x| (x / 100_000.0).clamp(0.0, 1.0)),
+                _ => {}
+            }
+        }
+        if lum_mod.is_some() || lum_off.is_some() {
+            let (h, s, mut l) = crate::xml_util::rgb_to_hsl(channels);
+            if let Some(lm) = lum_mod {
+                l *= lm;
+            }
+            if let Some(lo) = lum_off {
+                l += lo;
+            }
+            channels = crate::xml_util::hsl_to_rgb(h, s, l.clamp(0.0, 1.0));
+        }
+        if let Some(t) = tint {
+            for c in &mut channels {
+                *c = (*c * t + (1.0 - t)).clamp(0.0, 1.0);
+            }
+        }
+        if let Some(sh) = shade {
+            for c in &mut channels {
+                *c = (*c * sh).clamp(0.0, 1.0);
+            }
+        }
+        rgb = [channels[0] * 255.0, channels[1] * 255.0, channels[2] * 255.0];
+        if let Some(a) = alpha {
+            for c in &mut rgb {
+                *c = (*c * a + 255.0 * (1.0 - a)).clamp(0.0, 255.0);
+            }
+        }
+        Some(format!(
+            "#{:02X}{:02X}{:02X}",
+            rgb[0].round() as u8,
+            rgb[1].round() as u8,
+            rgb[2].round() as u8
+        ))
+    };
+
+    if let Some(sf) = node
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "solidFill")
+    {
+        return sf
+            .children()
+            .filter(|c| c.is_element())
+            .find_map(resolve_clr_el);
+    }
+    if let Some(gf) = node
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "gradFill")
+    {
+        if let Some(gslst) = gf
+            .children()
+            .find(|c| c.is_element() && c.tag_name().name() == "gsLst")
+        {
+            return gslst
+                .children()
+                .filter(|c| c.is_element() && c.tag_name().name() == "gs")
+                .find_map(|gs| gs.children().filter(|c| c.is_element()).find_map(resolve_clr_el));
+        }
+    }
+    None
 }
 
 fn border_color(node: Node, colors: &HashMap<String, String>) -> String {
@@ -182,6 +384,7 @@ pub struct Theme {
     minor_ea_default: Option<String>,
     ea_script: Option<String>,
     has_settings_ea_jpan: bool,
+    compat_mode: u32,
     declared_fonts: Option<HashSet<String>>,
     pub colors: HashMap<String, String>,
 }
@@ -214,7 +417,16 @@ impl Theme {
                 return Some(face.as_str());
             }
         }
-        def
+        if def.is_some() {
+            return def;
+        }
+        // ECMA-376 §17.15.1.88 / Word 2013+: when `<a:fontScheme>` leaves `<a:ea typeface=""/>`
+        // empty and omits `<a:font script="Jpan"/>` under `ja-*` `themeFontLang`, Word 2013+
+        // resolves `majorEastAsia`/`minorEastAsia` to the modern Japanese Gothic theme default.
+        if self.has_font_scheme && self.has_settings_ea_jpan && self.compat_mode >= 15 {
+            return Some("Yu Gothic");
+        }
+        None
     }
 
     pub(crate) fn resolve_minor_east_asia_for_lang(&self, lang: Option<&str>) -> Option<&str> {
@@ -230,7 +442,13 @@ impl Theme {
                 return Some(face.as_str());
             }
         }
-        self.minor_ea_default.as_deref()
+        if self.minor_ea_default.is_some() {
+            return self.minor_ea_default.as_deref();
+        }
+        if self.has_font_scheme && self.has_settings_ea_jpan && self.compat_mode >= 15 {
+            return Some("Yu Gothic");
+        }
+        None
     }
 }
 
@@ -310,14 +528,25 @@ pub fn parse_theme(parts: &HashMap<String, Vec<u8>>) -> Theme {
     ] {
         colors.insert(k.to_string(), v.to_string());
     }
-    let settings_ea_script = document_rel_part(parts, "/settings", "word/settings.xml")
+    let settings_doc = document_rel_part(parts, "/settings", "word/settings.xml")
         .and_then(|raw| std::str::from_utf8(raw).ok())
-        .and_then(|txt| Document::parse(txt).ok())
-        .and_then(|doc| {
-            child_w(doc.root_element(), "themeFontLang")
-                .and_then(|n| attr_w(n, "eastAsia"))
-                .and_then(Theme::ea_script_for_lang)
-        });
+        .and_then(|txt| Document::parse(txt).ok());
+    let settings_ea_script = settings_doc.as_ref().and_then(|doc| {
+        child_w(doc.root_element(), "themeFontLang")
+            .and_then(|n| attr_w(n, "eastAsia"))
+            .and_then(Theme::ea_script_for_lang)
+    });
+    let compat_mode = settings_doc
+        .as_ref()
+        .and_then(|doc| child_w(doc.root_element(), "compat"))
+        .and_then(|compat| {
+            compat.children().find_map(|c| {
+                (is_w(c, "compatSetting") && attr_w(c, "name") == Some("compatibilityMode"))
+                    .then(|| attr_w(c, "val").and_then(|v| v.trim().parse::<u32>().ok()))
+                    .flatten()
+            })
+        })
+        .unwrap_or(12);
     let has_settings_ea_jpan = settings_ea_script == Some("Jpan");
     let ea_script = settings_ea_script
         .or_else(|| {
@@ -347,6 +576,7 @@ pub fn parse_theme(parts: &HashMap<String, Vec<u8>>) -> Theme {
         minor_ea_default: None,
         ea_script,
         has_settings_ea_jpan,
+        compat_mode,
         declared_fonts: document_rel_part(parts, "/fontTable", "word/fontTable.xml").and_then(|bytes| {
             let doc = Document::parse(std::str::from_utf8(bytes).ok()?).ok()?;
             let root = doc.root_element();
@@ -437,10 +667,25 @@ pub fn parse_theme(parts: &HashMap<String, Vec<u8>>) -> Theme {
                 if !v.is_empty() {
                     theme.colors.insert(tag, format!("#{}", v.to_ascii_uppercase()));
                 }
-            } else if let Some(v) = child_ns(ch, drawing_ns, "sysClr").and_then(|n| n.attribute("lastClr"))
-            {
-                if !v.is_empty() {
-                    theme.colors.insert(tag, format!("#{}", v.to_ascii_uppercase()));
+            } else if let Some(sys) = child_ns(ch, drawing_ns, "sysClr") {
+                let resolved = sys
+                    .attribute("lastClr")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| format!("#{}", v.to_ascii_uppercase()))
+                    .or_else(|| {
+                        match sys.attribute("val").unwrap_or("") {
+                            "windowText" | "captionText" | "menuText" | "btnText" | "infoText" => {
+                                Some("#000000".to_string())
+                            }
+                            "window" | "highlightText" => Some("#FFFFFF".to_string()),
+                            "grayText" => Some("#808080".to_string()),
+                            "btnFace" | "menu" | "scrollBar" => Some("#F0F0F0".to_string()),
+                            "highlight" => Some("#0078D7".to_string()),
+                            _ => None,
+                        }
+                    });
+                if let Some(hex) = resolved {
+                    theme.colors.insert(tag, hex);
                 }
             }
         }
@@ -453,6 +698,47 @@ pub fn parse_theme(parts: &HashMap<String, Vec<u8>>) -> Theme {
         theme.colors.insert("text2".to_string(), dk2);
         theme.colors.insert("background2".to_string(), lt2);
     }
+    // ECMA-376 §17.15.1.20: apply `<w:clrSchemeMapping>` from `word/settings.xml`
+    // so logical theme color references (`background1`, `text1`, `accent1`..`accent6`,
+    // `hyperlink`, `followedHyperlink`) resolve through the document's active color map.
+    if let Some(mapping) = settings_doc
+        .as_ref()
+        .and_then(|doc| child_w(doc.root_element(), "clrSchemeMapping"))
+    {
+        let base_slots = theme.colors.clone();
+        let resolve_slot = |raw: &str| -> Option<String> {
+            let key = match raw {
+                "dark1" | "dk1" => "dk1",
+                "light1" | "lt1" => "lt1",
+                "dark2" | "dk2" => "dk2",
+                "light2" | "lt2" => "lt2",
+                "hyperlink" | "hlink" => "hlink",
+                "followedHyperlink" | "folHlink" => "folHlink",
+                other => other,
+            };
+            base_slots.get(key).cloned()
+        };
+        for (attr_name, targets) in [
+            ("bg1", &["background1", "bg1"][..]),
+            ("t1", &["text1", "tx1"][..]),
+            ("bg2", &["background2", "bg2"][..]),
+            ("t2", &["text2", "tx2"][..]),
+            ("accent1", &["accent1"][..]),
+            ("accent2", &["accent2"][..]),
+            ("accent3", &["accent3"][..]),
+            ("accent4", &["accent4"][..]),
+            ("accent5", &["accent5"][..]),
+            ("accent6", &["accent6"][..]),
+            ("hyperlink", &["hlink", "hyperlink"][..]),
+            ("followedHyperlink", &["folHlink", "followedHyperlink"][..]),
+        ] {
+            if let Some(hex) = attr_w(mapping, attr_name).and_then(resolve_slot) {
+                for &dst in targets {
+                    theme.colors.insert(dst.to_string(), hex.clone());
+                }
+            }
+        }
+    }
     theme
 }
 
@@ -463,6 +749,7 @@ pub struct ComplexScriptStyle {
     pub size_pt: Option<f64>,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
+    pub(crate) pre_cs_font: Option<String>,
 }
 
 /// Optional OpenType features selected by w14:ligatures. The required
@@ -525,6 +812,7 @@ pub struct RPr {
     pub color: Option<String>,
     pub highlight: Option<String>,
     pub bg: Option<String>,
+    pub border: Option<ParaBorder>,
     pub tracking_pt: f64,
     /// True when `expands_japanese_grid_tracking` already doubled `tracking_pt`.
     pub grid_tracking_doubled: bool,
@@ -537,6 +825,13 @@ pub struct RPr {
     pub east_asia_font: Option<String>,
     pub language: Option<String>,
     pub east_asia_language: Option<String>,
+    pub bidi_language: Option<String>,
+    pub emphasis_mark: Option<String>,
+    pub east_asian_combine: bool,
+    pub east_asian_combine_brackets: Option<String>,
+    pub east_asian_vert: bool,
+    pub east_asian_vert_compress: bool,
+    pub east_asian_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -559,6 +854,7 @@ pub struct RPrPatch {
     pub color: Option<Option<String>>,
     pub highlight: Option<Option<String>>,
     pub bg: Option<Option<String>>,
+    pub border: Option<Option<ParaBorder>>,
     pub tracking_pt: Option<f64>,
     pub position_pt: Option<f64>,
     pub kern_pt: Option<f64>,
@@ -569,6 +865,13 @@ pub struct RPrPatch {
     pub east_asia_font: Option<String>,
     pub language: Option<String>,
     pub east_asia_language: Option<String>,
+    pub bidi_language: Option<String>,
+    pub emphasis_mark: Option<Option<String>>,
+    pub east_asian_combine: Option<bool>,
+    pub east_asian_combine_brackets: Option<Option<String>>,
+    pub east_asian_vert: Option<bool>,
+    pub east_asian_vert_compress: Option<bool>,
+    pub east_asian_id: Option<Option<i64>>,
 }
 
 fn resolve_david_face(font: &str) -> String {
@@ -621,6 +924,21 @@ fn resolve_east_asia_face(font: &str, is_para_style: bool, theme: &Theme) -> Str
         if theme_major_is_ms_gothic {
             return "MS Gothic".to_owned();
         }
+    }
+    // Under Word 2013+ with `ja-*` `themeFontLang` and an empty East Asian font scheme
+    // (`<a:ea typeface=""/>` with no `<a:font script="Jpan"/>`), paragraph styles declaring
+    // the optional UI-only `Meiryo UI` face resolve East Asian runs to `Yu Gothic`.
+    if is_para_style
+        && trimmed.eq_ignore_ascii_case("Meiryo UI")
+        && theme.has_settings_ea_jpan
+        && theme.compat_mode >= 15
+        && theme.has_font_scheme
+        && theme.major_ea_default.is_none()
+        && theme.minor_ea_default.is_none()
+        && !theme.major_ea.contains_key("jpan")
+        && !theme.minor_ea.contains_key("jpan")
+    {
+        return "Yu Gothic".to_owned();
     }
     // Keep the Korean system fallback's metrics on portable hosts. Noto
     // Sans KR draws precomposed Hangul in a 0.92em cell, versus Malgun's 1em.
@@ -832,6 +1150,9 @@ impl RPrPatch {
             if let Some(val) = attr_w(lang, "val") {
                 p.language = Some(val.to_owned());
             }
+            if let Some(bidi) = attr_w(lang, "bidi") {
+                p.bidi_language = Some(bidi.to_owned());
+            }
         }
         p.rtl = last_child_w(node, "rtl").map(|n| onoff(Some(n), false));
         p.complex.force = last_child_w(node, "cs").map(|n| onoff(Some(n), false));
@@ -890,8 +1211,16 @@ impl RPrPatch {
                 "magenta" => Some("#FF00FF"),
                 "blue" => Some("#0000FF"),
                 "red" => Some("#FF0000"),
-                "lightgray" => Some("#D3D3D3"),
-                "darkgray" => Some("#A9A9A9"),
+                "darkblue" => Some("#000080"),
+                "darkcyan" => Some("#008080"),
+                "darkgreen" => Some("#008000"),
+                "darkmagenta" => Some("#800080"),
+                "darkred" => Some("#800000"),
+                "darkyellow" => Some("#808000"),
+                "darkgray" => Some("#808080"),
+                "lightgray" => Some("#C0C0C0"),
+                "black" => Some("#000000"),
+                "white" => Some("#FFFFFF"),
                 _ => None,
             };
             p.highlight = Some(mapped.map(|s| s.to_string()));
@@ -899,11 +1228,24 @@ impl RPrPatch {
         for shd in node.children().filter(|c| is_w(*c, "shd")) {
             if let Some(fill) = shading_fill(shd, &theme.colors) {
                 p.bg = Some(Some(fill));
-            } else if matches!(
-                attr_w(shd, "val").unwrap_or("").to_ascii_lowercase().as_str(),
-                "nil" | "none" | "clear"
-            ) {
+            } else if shading_clears_background(shd, &theme.colors) {
                 p.bg = Some(None);
+            }
+        }
+        if let Some(bdr) = last_child_w(node, "bdr") {
+            let bval = attr_w(bdr, "val").unwrap_or("none").to_ascii_lowercase();
+            if matches!(bval.as_str(), "none" | "nil") {
+                p.border = Some(None);
+            } else {
+                let sz = (int_attr(Some(bdr), "sz").unwrap_or(4) as f64) / 8.0;
+                let clr = border_color(bdr, &theme.colors);
+                let sp = int_attr(Some(bdr), "space").unwrap_or(0).max(0) as f64;
+                p.border = Some(Some(ParaBorder {
+                    style: bval,
+                    pt: sz.clamp(0.25, 6.0),
+                    color: clr,
+                    space_pt: sp,
+                }));
             }
         }
         if let Some(sp) = last_child_w(node, "spacing") {
@@ -920,6 +1262,11 @@ impl RPrPatch {
         p.ligatures = node.children().filter(|c| is_ns(*c, W14, "ligatures"))
             .filter_map(|c| c.attribute((W14, "val")).and_then(Ligatures::parse))
             .next_back();
+        if let Some(tf) = node.children().filter(|c| is_ns(*c, W14, "textFill")).next_back() {
+            if let Some(hex) = parse_w14_text_fill_color(tf, &theme.colors) {
+                p.color = Some(Some(hex));
+            }
+        }
         if let Some(krn) = last_child_w(node, "kern") {
             if let Some(kv) = int_attr(Some(krn), "val") {
                 p.kern_pt = Some(kv as f64 / 2.0);
@@ -930,6 +1277,39 @@ impl RPrPatch {
                 if (10..=600).contains(&wv) {
                     p.text_scale_pct = Some(wv as u16);
                 }
+            }
+        }
+        if let Some(em_el) = last_child_w(node, "em") {
+            let val = attr_w(em_el, "val").unwrap_or("none").trim().to_ascii_lowercase();
+            if val.is_empty() || val == "none" {
+                p.emphasis_mark = Some(None);
+            } else {
+                p.emphasis_mark = Some(Some(val));
+            }
+        }
+        if let Some(eal) = last_child_w(node, "eastAsianLayout") {
+            if let Some(c_val) = attr_w(eal, "combine") {
+                let on = !matches!(c_val.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off");
+                p.east_asian_combine = Some(on);
+            }
+            if let Some(br) = attr_w(eal, "combineBrackets") {
+                let low = br.trim().to_ascii_lowercase();
+                if low.is_empty() || low == "none" {
+                    p.east_asian_combine_brackets = Some(None);
+                } else {
+                    p.east_asian_combine_brackets = Some(Some(low));
+                }
+            }
+            if let Some(v_val) = attr_w(eal, "vert") {
+                let on = !matches!(v_val.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off");
+                p.east_asian_vert = Some(on);
+            }
+            if let Some(vc_val) = attr_w(eal, "vertCompress") {
+                let on = !matches!(vc_val.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off");
+                p.east_asian_vert_compress = Some(on);
+            }
+            if let Some(id_v) = int_attr(Some(eal), "id") {
+                p.east_asian_id = Some(Some(id_v));
             }
         }
         p.mixed_symbol_bullet = p.font.as_deref()
@@ -998,6 +1378,9 @@ impl RPrPatch {
         if let Some(ref v) = self.bg {
             base.bg = v.clone();
         }
+        if let Some(ref v) = self.border {
+            base.border = v.clone();
+        }
         if let Some(v) = self.tracking_pt {
             base.tracking_pt = v;
         }
@@ -1037,8 +1420,29 @@ impl RPrPatch {
         if let Some(ref language) = self.language {
             base.language = Some(language.clone());
         }
+        if let Some(ref bidi_lang) = self.bidi_language {
+            base.bidi_language = Some(bidi_lang.clone());
+        }
         if let Some(ref f) = self.east_asia_font {
             base.east_asia_font = Some(f.clone());
+        }
+        if let Some(ref em) = self.emphasis_mark {
+            base.emphasis_mark = em.clone();
+        }
+        if let Some(v) = self.east_asian_combine {
+            base.east_asian_combine = v;
+        }
+        if let Some(ref br) = self.east_asian_combine_brackets {
+            base.east_asian_combine_brackets = br.clone();
+        }
+        if let Some(v) = self.east_asian_vert {
+            base.east_asian_vert = v;
+        }
+        if let Some(v) = self.east_asian_vert_compress {
+            base.east_asian_vert_compress = v;
+        }
+        if let Some(id) = self.east_asian_id {
+            base.east_asian_id = id;
         }
     }
 }
@@ -1063,11 +1467,18 @@ impl RPr {
             && self.color == other.color
             && self.highlight == other.highlight
             && self.bg == other.bg
+            && self.border == other.border
             && self.tracking_pt == other.tracking_pt
             && self.position_pt == other.position_pt
             && self.kern_pt == other.kern_pt
             && self.ligatures == other.ligatures
             && self.text_scale_pct == other.text_scale_pct
+            && self.emphasis_mark == other.emphasis_mark
+            && self.east_asian_combine == other.east_asian_combine
+            && self.east_asian_combine_brackets == other.east_asian_combine_brackets
+            && self.east_asian_vert == other.east_asian_vert
+            && self.east_asian_vert_compress == other.east_asian_vert_compress
+            && self.east_asian_id == other.east_asian_id
     }
 
     /// An explicit hint overrides the language for ambiguous punctuation.
@@ -1096,6 +1507,7 @@ impl RPr {
     }
 
     fn apply_complex_script_style(&mut self, declared_fonts: Option<&HashSet<String>>) {
+        self.complex.pre_cs_font = Some(self.font.clone());
         if let Some(ref font) = self.complex.font {
             // If the exporter omitted a missing complex face from its font
             // table, use the run's native ordinary face when one is available.
@@ -1179,9 +1591,12 @@ pub struct PPr {
     pub auto_space_dn: bool,
     pub word_wrap: bool,
     pub overflow_punct: bool,
+    pub kinsoku: bool,
+    pub top_line_punct: bool,
     pub text_alignment: Option<String>,
     pub outline_lvl: Option<i64>,
     pub tabs: HashMap<i64, TabStop>,
+    pub cleared_tabs: HashSet<i64>,
     pub bg: Option<String>,
     pub borders: HashMap<String, ParaBorder>,
     pub num_id: Option<i64>,
@@ -1408,6 +1823,8 @@ pub struct PPrPatch {
     pub auto_space_dn: Option<bool>,
     pub word_wrap: Option<bool>,
     pub overflow_punct: Option<bool>,
+    pub kinsoku: Option<bool>,
+    pub top_line_punct: Option<bool>,
     pub text_alignment: Option<String>,
     pub outline_lvl: Option<i64>,
     pub tab_ops: Vec<(i64, Option<TabStop>)>,
@@ -1577,6 +1994,12 @@ impl PPrPatch {
         if let Some(op) = last_child_w(node, "overflowPunct") {
             p.overflow_punct = Some(onoff(Some(op), true));
         }
+        if let Some(ks) = last_child_w(node, "kinsoku") {
+            p.kinsoku = Some(onoff(Some(ks), true));
+        }
+        if let Some(tlp) = last_child_w(node, "topLinePunct") {
+            p.top_line_punct = Some(onoff(Some(tlp), false));
+        }
         if let Some(ta) = last_child_w(node, "textAlignment") {
             if let Some(val) = attr_w(ta, "val") {
                 p.text_alignment = Some(val.to_string());
@@ -1647,7 +2070,12 @@ impl PPrPatch {
                 let Some(pos) = int_attr(Some(tab), "pos") else {
                     continue;
                 };
-                let val = attr_w(tab, "val").unwrap_or("left").to_ascii_lowercase();
+                let raw_val = attr_w(tab, "val").unwrap_or("left").to_ascii_lowercase();
+                let val = match raw_val.as_str() {
+                    "start" => "left".to_owned(),
+                    "end" => "right".to_owned(),
+                    _ => raw_val,
+                };
                 let leader = attr_w(tab, "leader").unwrap_or("none").to_ascii_lowercase();
                 let pos_pt = pos as f64 / 20.0;
                 let key = (pos_pt * 100.0).round() as i64;
@@ -1667,6 +2095,22 @@ impl PPrPatch {
                 tabs.insert(*key, stop.clone());
             } else {
                 tabs.remove(key);
+            }
+        }
+    }
+
+    pub(crate) fn apply_tab_ops_tracking_clears(
+        operations: &[(i64, Option<TabStop>)],
+        tabs: &mut HashMap<i64, TabStop>,
+        cleared_tabs: &mut HashSet<i64>,
+    ) {
+        for (key, operation) in operations {
+            if let Some(stop) = operation {
+                tabs.insert(*key, stop.clone());
+                cleared_tabs.remove(key);
+            } else {
+                tabs.remove(key);
+                cleared_tabs.insert(*key);
             }
         }
     }
@@ -1773,13 +2217,22 @@ impl PPrPatch {
         if let Some(v) = self.overflow_punct {
             base.overflow_punct = v;
         }
+        if let Some(v) = self.kinsoku {
+            base.kinsoku = v;
+        }
+        if let Some(v) = self.top_line_punct {
+            base.top_line_punct = v;
+        }
         if let Some(ref v) = self.text_alignment {
             base.text_alignment = Some(v.clone());
         }
         if let Some(v) = self.outline_lvl {
             base.outline_lvl = Some(v);
         }
-        Self::apply_tab_ops(&self.tab_ops, &mut base.tabs);
+        if self.num_id.is_some() || self.ind_hanging_pt.is_some_and(|h| h > 0.0) {
+            base.cleared_tabs.clear();
+        }
+        Self::apply_tab_ops_tracking_clears(&self.tab_ops, &mut base.tabs, &mut base.cleared_tabs);
         if let Some(ref bg) = self.bg {
             base.bg = bg.clone();
         }
@@ -1812,6 +2265,7 @@ pub struct TblStylePrDef {
     pub tc_borders: HashMap<String, BorderDef>,
     pub tc_mar: HashMap<String, f64>,
     pub tc_bg: Option<String>,
+    pub tc_bg_clear: bool,
     pub tc_valign: Option<String>,
 }
 
@@ -1891,15 +2345,24 @@ pub struct DocSettings {
     pub do_not_break_wrapped_tables: bool,
     pub allow_text_after_floating_table_break: bool,
     pub compatibility_mode: i64,
+    pub has_explicit_compatibility_mode: bool,
+    pub has_settings_xml: bool,
     pub use_fe_layout: bool,
     pub balance_single_byte_double_byte_width: bool,
     pub theme_east_asia_language: Option<String>,
     pub adjust_line_height_in_table: bool,
     pub compress_cjk_punctuation: bool,
+    pub compress_cjk_kana: bool,
+    pub no_punctuation_kerning: bool,
     pub no_leading: bool,
     pub break_math_before_operator: bool,
     pub link_styles: bool,
     pub has_attached_template: bool,
+    pub borders_do_not_surround_header: bool,
+    pub borders_do_not_surround_footer: bool,
+    pub suppress_top_spacing: bool,
+    pub suppress_bottom_spacing: bool,
+    pub display_background_shape: Option<bool>,
 }
 
 impl Default for DocSettings {
@@ -1918,15 +2381,24 @@ impl Default for DocSettings {
             do_not_break_wrapped_tables: false,
             allow_text_after_floating_table_break: false,
             compatibility_mode: 12,
+            has_explicit_compatibility_mode: false,
+            has_settings_xml: false,
             use_fe_layout: false,
             balance_single_byte_double_byte_width: false,
             theme_east_asia_language: None,
             adjust_line_height_in_table: false,
             compress_cjk_punctuation: false,
+            compress_cjk_kana: false,
+            no_punctuation_kerning: false,
             no_leading: false,
             break_math_before_operator: true,
             link_styles: false,
             has_attached_template: false,
+            borders_do_not_surround_header: false,
+            borders_do_not_surround_footer: false,
+            suppress_top_spacing: false,
+            suppress_bottom_spacing: false,
+            display_background_shape: None,
         }
     }
 }
@@ -2072,6 +2544,7 @@ impl StyleResolver {
         let Some(raw) = document_rel_part(parts, "/settings", "word/settings.xml") else {
             return cfg;
         };
+        cfg.has_settings_xml = true;
         let Ok(txt) = std::str::from_utf8(raw) else {
             return cfg;
         };
@@ -2104,10 +2577,13 @@ impl StyleResolver {
         }
         cfg.theme_east_asia_language = child_w(root, "themeFontLang")
             .and_then(|lang| attr_w(lang, "eastAsia")).map(str::to_owned);
+        let csc_val = child_w(root, "characterSpacingControl").and_then(|n| attr_w(n, "val"));
         cfg.compress_cjk_punctuation = matches!(
-            child_w(root, "characterSpacingControl").and_then(|n| attr_w(n, "val")),
+            csc_val,
             Some("compressPunctuation" | "compressPunctuationAndJapaneseKana")
         );
+        cfg.compress_cjk_kana = matches!(csc_val, Some("compressPunctuationAndJapaneseKana"));
+        cfg.no_punctuation_kerning = onoff(child_w(root, "noPunctuationKerning"), false);
         cfg.mirror_margins = onoff(child_w(root, "mirrorMargins"), false);
         if let Some(eo) = child_w(root, "evenAndOddHeaders") {
             cfg.even_and_odd_headers = onoff(Some(eo), false);
@@ -2115,9 +2591,16 @@ impl StyleResolver {
         if let Some(ls) = child_w(root, "linkStyles") {
             cfg.link_styles = onoff(Some(ls), false);
         }
+        if let Some(dbs) = child_w(root, "displayBackgroundShape") {
+            cfg.display_background_shape = Some(onoff(Some(dbs), true));
+        }
         if child_w(root, "attachedTemplate").is_some() {
             cfg.has_attached_template = true;
         }
+        cfg.borders_do_not_surround_header =
+            onoff(child_w(root, "bordersDoNotSurroundHeader"), false);
+        cfg.borders_do_not_surround_footer =
+            onoff(child_w(root, "bordersDoNotSurroundFooter"), false);
         for d in root.descendants() {
             if is_w(d, "noTabHangInd") {
                 let on = onoff(Some(d), false);
@@ -2145,6 +2628,10 @@ impl StyleResolver {
                 cfg.balance_single_byte_double_byte_width = onoff(Some(d), false);
             } else if is_w(d, "noLeading") {
                 cfg.no_leading = onoff(Some(d), true);
+            } else if is_w(d, "suppressTopSpacing") || is_w(d, "suppressTopSpacingWP") {
+                cfg.suppress_top_spacing |= onoff(Some(d), false);
+            } else if is_w(d, "suppressBottomSpacing") {
+                cfg.suppress_bottom_spacing |= onoff(Some(d), false);
             } else if is_w(d, "compatSetting") {
                 if attr_w(d, "name") == Some("allowTextAfterFloatingTableBreak")
                     && attr_w(d, "uri") == Some("http://schemas.microsoft.com/office/word")
@@ -2172,6 +2659,7 @@ impl StyleResolver {
             }
             if let Some(mode) = office_mode.or(legacy_mode) {
                 cfg.compatibility_mode = mode;
+                cfg.has_explicit_compatibility_mode = true;
             }
         }
         cfg
@@ -2277,12 +2765,16 @@ impl StyleResolver {
                     let trpr = child_w(tsp, "rPr").map(|n| RPrPatch::from_node(n, &self.theme));
                     let mut tc_borders = HashMap::new();
                     let mut tc_bg = None;
+                    let mut tc_bg_clear = false;
                     let mut tc_valign = None;
                     if let Some(tcpr) = child_w(tsp, "tcPr") {
                         tc_borders =
                             extract_borders(child_w(tcpr, "tcBorders"), &self.theme.colors);
                         if let Some(sh) = child_w(tcpr, "shd") {
                             tc_bg = shading_fill(sh, &self.theme.colors);
+                            if tc_bg.is_none() && shading_clears_background(sh, &self.theme.colors) {
+                                tc_bg_clear = true;
+                            }
                         }
                         if let Some(va) = child_w(tcpr, "vAlign").and_then(|n| attr_w(n, "val")) {
                             let vv = va.to_ascii_lowercase();
@@ -2300,6 +2792,7 @@ impl StyleResolver {
                         tc_borders,
                         tc_mar: extract_cell_mar(child_w(tsp, "tcPr").and_then(|tc| child_w(tc, "tcMar"))),
                         tc_bg,
+                        tc_bg_clear,
                         tc_valign,
                     });
                 }
@@ -2309,7 +2802,11 @@ impl StyleResolver {
             // regardless of the order in which the producer serialized them.
             tbl_style_prs.sort_by_key(|pr| tbl_style_pr_priority(&pr.ttype));
 
-            if matches!(attr_w(st, "default"), Some("1") | Some("true") | Some("on")) {
+            if attr_w(st, "default").is_some_and(|v| {
+                v.eq_ignore_ascii_case("1")
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("on")
+            }) {
                 match kind {
                     StyleKind::Paragraph => self.default_p_style = Some(sid.to_string()),
                     StyleKind::Character => self.default_r_style = Some(sid.to_string()),
@@ -2358,6 +2855,20 @@ impl StyleResolver {
         if self.default_p_style.is_none() {
             self.default_p_style = normal.and_then(|(id, has_format)| has_format.then(|| id.to_owned()));
         }
+        if self.default_tbl_style.is_none() {
+            self.default_tbl_style = self
+                .styles_by_id
+                .values()
+                .find(|s| {
+                    s.kind == StyleKind::Table
+                        && (s.id.eq_ignore_ascii_case("TableNormal")
+                            || s.id.eq_ignore_ascii_case("NormalTable")
+                            || s.name
+                                .as_deref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case("normal table")))
+                })
+                .map(|s| s.id.clone());
+        }
 
         // ECMA-376 §17.15.1.55: при <w:linkStyles/> без внешнего <w:attachedTemplate>
         // Microsoft Word автоматически обновляет базовый стиль Normal из шаблона Normal.dotm
@@ -2387,30 +2898,59 @@ impl StyleResolver {
             "Aptos".to_owned()
         };
         self.doc_rpr = Some(RPrPatch {
-            font: Some(font),
+            font: Some(font.clone()),
+            high_ansi_font: Some(font),
             size_pt: Some(12.0),
+            complex: ComplexScriptStyle {
+                font: Some("Times New Roman".to_owned()),
+                size_pt: Some(12.0),
+                ..Default::default()
+            },
             ..Default::default()
         });
         self.doc_ppr = Some(PPrPatch {
             space_after_pt: Some(8.0),
-            line_val: Some(276.0),
+            line_val: Some(278.0),
             line_rule: Some("auto".to_owned()),
             ..Default::default()
         });
+    }
+
+    fn lookup_style(&self, id: &str, expected_kind: Option<StyleKind>) -> Option<&StyleDef> {
+        if let Some(st) = self.styles_by_id.get(id) {
+            if expected_kind.is_none_or(|k| st.kind == k) {
+                return Some(st);
+            }
+        }
+        // Fallback for non-Word producers that reference styles case-insensitively or by display `w:name`.
+        self.styles_by_id
+            .values()
+            .find(|st| {
+                expected_kind.is_none_or(|k| st.kind == k) && st.id.eq_ignore_ascii_case(id)
+            })
+            .or_else(|| {
+                self.styles_by_id.values().find(|st| {
+                    expected_kind.is_none_or(|k| st.kind == k)
+                        && st.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(id))
+                })
+            })
     }
 
     pub fn style_chain(&self, style_id: Option<&str>) -> Vec<&StyleDef> {
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
         let mut cur = style_id;
+        let mut expected_kind: Option<StyleKind> = None;
         while let Some(cid) = cur {
-            if !seen.insert(cid.to_string()) {
-                break;
-            }
-            let Some(st) = self.styles_by_id.get(cid) else {
+            let Some(st) = self.lookup_style(cid, expected_kind) else {
                 break;
             };
-            if chain.first().is_some_and(|child: &&StyleDef| child.kind != st.kind) {
+            if !seen.insert(st.id.clone()) {
+                break;
+            }
+            if expected_kind.is_none() {
+                expected_kind = Some(st.kind);
+            } else if expected_kind != Some(st.kind) {
                 break;
             }
             chain.push(st);
@@ -2445,6 +2985,7 @@ impl StyleResolver {
             color: None,
             highlight: None,
             bg: None,
+            border: None,
             tracking_pt: 0.0,
             grid_tracking_doubled: false,
             position_pt: 0.0,
@@ -2456,6 +2997,13 @@ impl StyleResolver {
             east_asia_font: None,
             language: None,
             east_asia_language: None,
+            bidi_language: None,
+            emphasis_mark: None,
+            east_asian_combine: false,
+            east_asian_combine_brackets: None,
+            east_asian_vert: false,
+            east_asian_vert_compress: false,
+            east_asian_id: None,
         };
         if let Some(ref dr) = self.doc_rpr {
             dr.apply(&mut res);
@@ -2517,9 +3065,12 @@ impl StyleResolver {
             auto_space_dn: true,
             word_wrap: true,
             overflow_punct: true,
+            kinsoku: true,
+            top_line_punct: false,
             text_alignment: None,
             outline_lvl: None,
             tabs: HashMap::new(),
+            cleared_tabs: HashSet::new(),
             bg: None,
             borders: HashMap::new(),
             num_id: None,
@@ -2633,12 +3184,16 @@ impl StyleResolver {
         // Preserve the requested ID for outline and field consumers even when the
         // style part omits it. Formatting falls back to the default paragraph style.
         let formatting_style = style_id.as_deref().and_then(|id| {
-            match self.styles_by_id.get(id) {
-                Some(style) if style.kind == StyleKind::Paragraph => Some(id),
+            match self.lookup_style(id, Some(StyleKind::Paragraph)) {
+                Some(style) => Some(style.id.as_str()),
                 // An undefined style in a running story preserves the docDefaults
                 // line-box geometry used to reserve the page's text area, while a
                 // mismatched character/table style falls back to the default paragraph style.
-                None if p_el.ancestors().any(|node| is_w(node, "hdr") || is_w(node, "ftr")) => None,
+                None if self.lookup_style(id, None).is_none()
+                    && p_el.ancestors().any(|node| is_w(node, "hdr") || is_w(node, "ftr")) =>
+                {
+                    None
+                }
                 _ => self.default_p_style.as_deref(),
             }
         });
@@ -2839,6 +3394,47 @@ impl StyleResolver {
             }
             if let Some(ref rp) = pst.rpr {
                 rp.apply(&mut res.rpr);
+            }
+        }
+        // ECMA-376 §17.7.2: when a table cell paragraph uses the default paragraph style
+        // (`Normal`/`Standard`/`BodyText`), explicit default run properties in non-Word
+        // `styles.xml` (such as `color="000000"` or `b="0"`) must not clobber conditional
+        // `tblStylePr` (`firstRow`, `lastRow`, `firstCol`, `band*`, corner cells) run visuals.
+        let is_default_p = style_id.is_some() && style_id == self.default_p_style.as_deref();
+        if is_default_p {
+            if let (Some(tsid), Some(cnf)) = (table_style_id, table_cnf) {
+                let chain = self.style_chain(Some(tsid));
+                for tsp in table_regions(&chain, cnf) {
+                    if let Some(ref rp) = tsp.rpr {
+                        if let Some(v) = rp.bold {
+                            res.rpr.bold = v;
+                        }
+                        if let Some(v) = rp.italic {
+                            res.rpr.italic = v;
+                        }
+                        if let Some(ref v) = rp.color {
+                            res.rpr.color = v.clone();
+                        }
+                        if let Some(v) = rp.caps {
+                            res.rpr.caps = v;
+                        }
+                        if let Some(v) = rp.small_caps {
+                            res.rpr.small_caps = v;
+                        }
+                        if let Some(v) = rp.underline {
+                            res.rpr.underline = v;
+                        }
+                        if let Some(v) = rp.double_underline {
+                            res.rpr.double_underline = v;
+                        }
+                        if let Some(v) = rp.strike {
+                            res.rpr.strike = v;
+                        }
+                        if let Some(ref v) = rp.bg {
+                            res.rpr.bg = v.clone();
+                        }
+                    }
+                }
             }
         }
         res
@@ -3465,7 +4061,7 @@ mod tests {
         let mut parts = HashMap::from([("_rels/.rels".to_owned(), b"<Relationships/>".to_vec())]);
         let base = StyleResolver::new(&parts).base_ppr();
         assert_eq!((base.rpr.font.as_str(), base.rpr.size_pt), ("Aptos", 12.0));
-        assert_eq!((base.space_after_pt, base.line_val), (8.0, Some(276.0)));
+        assert_eq!((base.space_after_pt, base.line_val), (8.0, Some(278.0)));
         let xml = format!(r#"<w:styles {W_NS_DECL}>
             <w:style w:type="paragraph" w:styleId="BodyText"><w:pPr><w:spacing w:after="120"/></w:pPr></w:style>
             <w:style w:type="paragraph" w:styleId="FirstParagraph"><w:basedOn w:val="BodyText"/></w:style>
@@ -4825,6 +5421,7 @@ mod tests {
         let settings_ja = format!(
             r#"<w:settings {W_NS_DECL}><w:themeFontLang w:val="en-US" w:eastAsia="ja-JP"/></w:settings>"#
         );
+        let styles_bytes_for_c15 = styles.as_bytes().to_vec();
         let r_ja = StyleResolver::new(&HashMap::from([
             ("word/theme/theme1.xml".into(), theme.into_bytes()),
             ("word/styles.xml".into(), styles.into_bytes()),
@@ -4832,6 +5429,29 @@ mod tests {
         ]));
         let pp_ja = r_ja.resolve_paragraph(p_doc.root_element(), None, None);
         assert_eq!(pp_ja.rpr.east_asia_font.as_deref(), Some("Meiryo UI"));
+
+        // Under Word 2013+ (`compatibilityMode="15"`) with `ja-JP` themeFontLang and an empty
+        // East Asian font scheme (`<a:ea typeface=""/>` with no `Jpan` entry), paragraph styles
+        // declaring `Meiryo UI` resolve East Asian runs to `Yu Gothic`.
+        let empty_ea_theme = format!(
+            r#"<a:theme xmlns:a="{A_NS}"><a:themeElements><a:fontScheme>
+                <a:majorFont><a:latin typeface="Century Gothic"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont>
+                <a:minorFont><a:latin typeface="Garamond"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>
+            </a:fontScheme></a:themeElements></a:theme>"#
+        );
+        let settings_ja_c15 = format!(
+            r#"<w:settings {W_NS_DECL}>
+                <w:themeFontLang w:val="en-US" w:eastAsia="ja-JP"/>
+                <w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>
+            </w:settings>"#
+        );
+        let r_ja_c15 = StyleResolver::new(&HashMap::from([
+            ("word/theme/theme1.xml".into(), empty_ea_theme.into_bytes()),
+            ("word/styles.xml".into(), styles_bytes_for_c15),
+            ("word/settings.xml".into(), settings_ja_c15.into_bytes()),
+        ]));
+        let pp_ja_c15 = r_ja_c15.resolve_paragraph(p_doc.root_element(), None, None);
+        assert_eq!(pp_ja_c15.rpr.east_asia_font.as_deref(), Some("Yu Gothic"));
     }
 
     #[test]
@@ -5159,5 +5779,45 @@ mod tests {
             with_ft.resolve_run(run, &with_ft.base_rpr()).font,
             "\"Open Sans\", sans-serif"
         );
+    }
+
+    #[test]
+    fn clr_scheme_mapping_and_sys_clr_fallback_resolve_theme_colors() {
+        let theme_xml = r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <a:themeElements>
+            <a:clrScheme name="Custom">
+              <a:dk1><a:sysClr val="windowText"/></a:dk1>
+              <a:lt1><a:sysClr val="window"/></a:lt1>
+              <a:dk2><a:srgbClr val="112233"/></a:dk2>
+              <a:lt2><a:srgbClr val="EAEAEA"/></a:lt2>
+              <a:accent1><a:srgbClr val="AA0000"/></a:accent1>
+              <a:accent2><a:srgbClr val="00AA00"/></a:accent2>
+              <a:accent3><a:srgbClr val="0000AA"/></a:accent3>
+              <a:accent4><a:srgbClr val="AAAA00"/></a:accent4>
+              <a:accent5><a:srgbClr val="00AAAA"/></a:accent5>
+              <a:accent6><a:srgbClr val="AA00AA"/></a:accent6>
+              <a:hlink><a:srgbClr val="123456"/></a:hlink>
+              <a:folHlink><a:srgbClr val="654321"/></a:folHlink>
+            </a:clrScheme>
+          </a:themeElements>
+        </a:theme>"#;
+        let settings_xml = format!(
+            r#"<w:settings {W_NS_DECL}>
+              <w:clrSchemeMapping w:bg1="dark1" w:t1="light1" w:bg2="light2" w:t2="dark2" w:accent1="accent3" w:accent2="accent1" w:hyperlink="followedHyperlink" w:followedHyperlink="hyperlink"/>
+            </w:settings>"#
+        );
+        let parts = HashMap::from([
+            ("word/theme/theme1.xml".to_string(), theme_xml.as_bytes().to_vec()),
+            ("word/settings.xml".to_string(), settings_xml.into_bytes()),
+        ]);
+        let theme = parse_theme(&parts);
+        assert_eq!(theme.colors.get("dk1").map(String::as_str), Some("#000000"));
+        assert_eq!(theme.colors.get("lt1").map(String::as_str), Some("#FFFFFF"));
+        assert_eq!(theme.colors.get("background1").map(String::as_str), Some("#000000"));
+        assert_eq!(theme.colors.get("text1").map(String::as_str), Some("#FFFFFF"));
+        assert_eq!(theme.colors.get("accent1").map(String::as_str), Some("#0000AA"));
+        assert_eq!(theme.colors.get("accent2").map(String::as_str), Some("#AA0000"));
+        assert_eq!(theme.colors.get("hlink").map(String::as_str), Some("#654321"));
+        assert_eq!(theme.colors.get("folHlink").map(String::as_str), Some("#123456"));
     }
 }

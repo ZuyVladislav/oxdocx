@@ -70,6 +70,17 @@ pub(crate) fn print_transform_pt(orig_w: f64, orig_h: f64, pane_w: f64) -> Optio
 /// a document with rendered review anchors. If none render, pages regain their
 /// original width at native scale.
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CommentRun {
+    pub(crate) text: String,
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) underline: bool,
+    pub(crate) strike: bool,
+    pub(crate) color: Option<String>,
+    pub(crate) font: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct MarginCard {
     pub(crate) kind: &'static str,
@@ -85,6 +96,7 @@ pub(crate) struct MarginCard {
     pub(crate) date: String,
     pub(crate) rtl: bool,
     pub(crate) body: String,
+    pub(crate) rich_paragraphs: Vec<Vec<CommentRun>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -92,26 +104,89 @@ pub(crate) struct MarginComments {
     pub(super) show_formatting: bool,
     cards: Vec<MarginCard>,
     label_font: Option<String>,
+    body_font: Option<String>,
     balloon_size: Option<f64>,
 }
 
 impl MarginComments {
-    /// The heading takes the Balloon Text face. The comment itself keeps
-    /// the surrounding document face. Both share the balloon point size.
+    /// The heading takes the Balloon Text face. The comment body resolves from
+    /// Comment Text -> Normal -> docDefaults, sharing the balloon point size.
     pub(super) fn read_balloon_style(&mut self, parts: &std::collections::HashMap<String, Vec<u8>>) {
         let Some(styles) = parts.get("word/styles.xml").and_then(|v| super::parse(v)) else {
             return;
         };
-        let Some(props) = styles.root_element().children().find(|s| {
-            is_w(*s, "style") && (attr_w(*s, "styleId") == Some("BalloonText")
-                || child_w(*s, "name").and_then(|n| attr_w(n, "val"))
-                    .is_some_and(|name| name.eq_ignore_ascii_case("Balloon Text")))
-        }).and_then(|s| child_w(s, "rPr")) else {
-            return;
+        let theme = parse_theme(parts);
+        let root = styles.root_element();
+        let find_by_id = |sid: &str| {
+            root.children()
+                .find(|s| is_w(*s, "style") && attr_w(*s, "styleId") == Some(sid))
         };
-        let run = RPrPatch::from_node(props, &parse_theme(parts));
-        self.label_font = run.font.filter(|s| !s.trim().is_empty());
-        self.balloon_size = run.size_pt.filter(|size| *size > 0.0);
+        let resolve_chain = |start: Node<'_, '_>| -> (Option<String>, Option<f64>) {
+            let mut font: Option<String> = None;
+            let mut size: Option<f64> = None;
+            let mut cur = Some(start);
+            let mut depth = 0usize;
+            while let Some(node) = cur
+                && depth < 8
+            {
+                depth += 1;
+                if let Some(props) = child_w(node, "rPr") {
+                    let run = RPrPatch::from_node(props, &theme);
+                    if font.is_none() {
+                        font = run.font.filter(|s| !s.trim().is_empty());
+                    }
+                    if size.is_none() {
+                        size = run.size_pt.filter(|sz| *sz > 0.0);
+                    }
+                }
+                if font.is_some() && size.is_some() {
+                    break;
+                }
+                cur = child_w(node, "basedOn")
+                    .and_then(|b| attr_w(b, "val"))
+                    .and_then(&find_by_id);
+            }
+            (font, size)
+        };
+
+        if let Some(balloon) = root.children().find(|s| {
+            is_w(*s, "style")
+                && (attr_w(*s, "styleId") == Some("BalloonText")
+                    || child_w(*s, "name")
+                        .and_then(|n| attr_w(n, "val"))
+                        .is_some_and(|name| name.eq_ignore_ascii_case("Balloon Text")))
+        }) {
+            if let Some(props) = child_w(balloon, "rPr") {
+                let run = RPrPatch::from_node(props, &theme);
+                self.label_font = run.font.filter(|s| !s.trim().is_empty());
+                self.balloon_size = run.size_pt.filter(|sz| *sz > 0.0);
+            }
+        }
+
+        let comment_style = root
+            .children()
+            .find(|s| {
+                is_w(*s, "style")
+                    && (attr_w(*s, "styleId") == Some("CommentText")
+                        || child_w(*s, "name").and_then(|n| attr_w(n, "val")).is_some_and(
+                            |name| {
+                                name.eq_ignore_ascii_case("Comment Text")
+                                    || name.eq_ignore_ascii_case("annotation text")
+                            },
+                        ))
+            })
+            .or_else(|| {
+                root.children().find(|s| {
+                    is_w(*s, "style")
+                        && attr_w(*s, "type") == Some("paragraph")
+                        && (attr_w(*s, "default") == Some("1")
+                            || attr_w(*s, "styleId") == Some("Normal"))
+                })
+            });
+        if let Some(cs) = comment_style {
+            let (font, _) = resolve_chain(cs);
+            self.body_font = font;
+        }
     }
 
     /// A single zero-width mark locates the whole thread. Number each reply
@@ -137,12 +212,19 @@ impl MarginComments {
                 (author_color.accent, author_color.border, fill)
             };
             let paragraphs = &comment.paragraphs;
-            let body = match (
+            let (body, rich_paragraphs) = match (
                 paragraphs.iter().position(|p| !p.trim().is_empty()),
                 paragraphs.iter().rposition(|p| !p.trim().is_empty()),
             ) {
-                (Some(start), Some(end)) => paragraphs[start..=end].join("\n"),
-                _ => String::new(),
+                (Some(start), Some(end)) => {
+                    let rich = if comment.rich_paragraphs.len() == paragraphs.len() {
+                        comment.rich_paragraphs[start..=end].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    (paragraphs[start..=end].join("\n"), rich)
+                }
+                _ => (String::new(), Vec::new()),
             };
             let reply_tag = if i == 0 {
                 format!("{thread_number}")
@@ -166,6 +248,7 @@ impl MarginComments {
                 author: comment.author,
                 date: format_short_date(&comment.date),
                 body,
+                rich_paragraphs,
             });
         }
         first
@@ -194,6 +277,7 @@ impl MarginComments {
             date: format_short_date(date),
             rtl,
             body: summary.to_owned(),
+            rich_paragraphs: Vec::new(),
         });
         self.cards.len()
     }
@@ -204,6 +288,10 @@ impl MarginComments {
 
     pub(crate) fn label_font(&self) -> &str {
         self.label_font.as_deref().unwrap_or("Times New Roman")
+    }
+
+    pub(crate) fn body_font(&self) -> Option<&str> {
+        self.body_font.as_deref()
     }
 
     pub(crate) fn balloon_size(&self) -> f64 {
@@ -412,5 +500,34 @@ mod tests {
         assert!(!margin.enabled());
     }
 
-
+    #[test]
+    fn read_balloon_style_resolves_comment_body_via_based_on_while_keeping_direct_label() {
+        let styles = format!(
+            r#"<w:styles xmlns:w="{W_NS}">
+              <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+                <w:name w:val="Normal"/>
+                <w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr>
+              </w:style>
+              <w:style w:type="paragraph" w:styleId="CommentText">
+                <w:name w:val="annotation text"/>
+                <w:basedOn w:val="Normal"/>
+                <w:rPr><w:sz w:val="20"/></w:rPr>
+              </w:style>
+              <w:style w:type="paragraph" w:styleId="BalloonText">
+                <w:name w:val="Balloon Text"/>
+                <w:basedOn w:val="Normal"/>
+                <w:rPr><w:sz w:val="18"/></w:rPr>
+              </w:style>
+            </w:styles>"#
+        );
+        let parts = std::collections::HashMap::from([(
+            "word/styles.xml".to_owned(),
+            styles.into_bytes(),
+        )]);
+        let mut margin = MarginComments::default();
+        margin.read_balloon_style(&parts);
+        assert_eq!(margin.label_font(), "Times New Roman");
+        assert_eq!(margin.body_font(), Some("Calibri"));
+        assert!((margin.balloon_size() - 9.0).abs() < 1e-6);
+    }
 }

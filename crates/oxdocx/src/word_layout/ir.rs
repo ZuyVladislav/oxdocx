@@ -87,36 +87,58 @@ pub struct DocTimestamp {
 #[derive(Debug, Clone)]
 pub struct WordLayoutSettings {
     pub compatibility_mode: i64,
+    pub has_settings_xml: bool,
     pub auto_hyphenation: bool,
     pub hyphenation_zone_pt: f64,
     pub default_tab_stop_pt: f64,
+    pub skip_hanging_numbering_tab: bool,
+    pub no_tab_hang_ind: bool,
     pub dont_use_html_autospacing: bool,
     pub even_and_odd_headers: bool,
     pub mirror_margins: bool,
     pub no_column_balance: bool,
+    pub footnote_columns: Option<usize>,
+    pub footnote_layout_like_ww8: bool,
     pub use_fe_layout: bool,
     pub adjust_line_height_in_table: bool,
     pub do_not_flip_mirror_indents: bool,
     pub compress_cjk_punctuation: bool,
+    pub compress_cjk_kana: bool,
+    pub no_punctuation_kerning: bool,
     pub theme_east_asia_is_ja: bool,
+    pub borders_do_not_surround_header: bool,
+    pub borders_do_not_surround_footer: bool,
+    pub suppress_top_spacing: bool,
+    pub suppress_bottom_spacing: bool,
 }
 
 impl Default for WordLayoutSettings {
     fn default() -> Self {
         Self {
             compatibility_mode: 15,
+            has_settings_xml: true,
             auto_hyphenation: false,
             hyphenation_zone_pt: 18.0,
             default_tab_stop_pt: 35.4,
+            skip_hanging_numbering_tab: false,
+            no_tab_hang_ind: false,
             dont_use_html_autospacing: false,
             even_and_odd_headers: false,
             mirror_margins: false,
             no_column_balance: false,
+            footnote_columns: None,
+            footnote_layout_like_ww8: false,
             use_fe_layout: false,
             adjust_line_height_in_table: false,
             do_not_flip_mirror_indents: false,
             compress_cjk_punctuation: false,
+            compress_cjk_kana: false,
+            no_punctuation_kerning: false,
             theme_east_asia_is_ja: false,
+            borders_do_not_surround_header: false,
+            borders_do_not_surround_footer: false,
+            suppress_top_spacing: false,
+            suppress_bottom_spacing: false,
         }
     }
 }
@@ -135,6 +157,8 @@ pub struct WordDocIR {
     pub settings: WordLayoutSettings,
     pub paper_fill: Option<RgbColor>,
     pub embedded_fonts: Vec<EmbeddedFont>,
+    /// Captured thread-local document font context and alternates for the layout/render phase.
+    pub(crate) doc_font_snapshot: crate::metrics::DocFontSnapshot,
     /// Font-table substitution metadata `(declared_lowercase, alt_name, family_kind)` from `word/fontTable.xml`.
     pub font_table_fallbacks: Vec<(String, Option<String>, Option<String>)>,
     pub images: Vec<ImageAsset>,
@@ -169,6 +193,16 @@ pub enum SectionBreakKind {
     Continuous,
     EvenPage,
     OddPage,
+    NextColumn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SectionVAlign {
+    #[default]
+    Top,
+    Center,
+    Bottom,
+    Both,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -242,6 +276,7 @@ pub struct SectionIR {
     pub page_height_pt: f64,
     pub margins: PageMargins,
     pub break_kind: SectionBreakKind,
+    pub v_align: SectionVAlign,
     pub title_pg: bool,
     /// True when this section defines its own first-page header/footer stories distinct from the previous section.
     pub defines_own_first_hf: bool,
@@ -257,10 +292,16 @@ pub struct SectionIR {
     pub col_widths_pt: Vec<(f64, f64)>,
     pub doc_grid_line_pitch_pt: Option<f64>,
     pub doc_grid_char_delta_pt: Option<f64>,
+    pub text_direction: CellTextDirection,
     pub line_numbering: Option<LineNumberingIR>,
+    pub page_borders: Option<PageBordersIR>,
     pub headers_footers: HeaderFooterSet,
     /// Trailing `space_after_pt` carried by a bare omitted `<w:p><w:pPr><w:sectPr/></w:pPr></w:p>` carrier.
     pub trailing_carrier_after_pt: f64,
+    /// True when this section was terminated by an omitted empty `<w:p><w:pPr><w:sectPr/></w:pPr></w:p>` carrier.
+    pub ended_with_empty_sect_carrier: bool,
+    /// Optional list `numId` carried by an omitted trailing `<w:p><w:pPr><w:sectPr/></w:pPr></w:p>` carrier.
+    pub trailing_carrier_num_id: Option<i64>,
     pub blocks: Vec<BlockIR>,
 }
 
@@ -312,6 +353,39 @@ pub struct BorderStroke {
     pub space_pt: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageBorderDisplay {
+    All,
+    FirstPage,
+    NotFirstPage,
+}
+
+#[derive(Debug, Clone)]
+pub struct PageBorderEdgeIR {
+    pub color: RgbColor,
+    pub dash: DashKind,
+    pub space_pt: f64,
+    /// `(offset_pt, band_width_pt)` strips for single/double/triple/thickThin/thinThick borders.
+    pub bands: Vec<(f64, f64)>,
+}
+
+impl PageBorderEdgeIR {
+    pub fn total_thickness_pt(&self) -> f64 {
+        self.bands
+            .last()
+            .map_or(0.0, |(offset, width)| offset + width)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PageBordersIR {
+    /// `[top, left, bottom, right]`
+    pub edges: [Option<PageBorderEdgeIR>; 4],
+    pub display: PageBorderDisplay,
+    pub offset_from_page: bool,
+    pub behind_doc: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BoxBorders {
     pub top: Option<BorderStroke>,
@@ -319,6 +393,7 @@ pub struct BoxBorders {
     pub left: Option<BorderStroke>,
     pub right: Option<BorderStroke>,
     pub between: Option<BorderStroke>,
+    pub bar: Option<BorderStroke>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,6 +418,8 @@ pub struct TabStopIR {
     pub pos_pt: f64,
     pub align: TabAlignKind,
     pub leader: TabLeaderKind,
+    /// True when this tab stop originated from `<w:tab w:val="num"/>` in list numbering.
+    pub is_num_tab: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,6 +497,9 @@ pub struct ParagraphIR {
     pub suppress_line_numbers: bool,
     pub word_wrap: bool,
     pub overflow_punct: bool,
+    pub kinsoku: bool,
+    pub top_line_punct: bool,
+    pub thai_distribute: bool,
     pub snap_to_grid: bool,
     pub adjust_right_ind: bool,
     pub auto_space_de: bool,
@@ -436,6 +516,8 @@ pub struct ParagraphIR {
     pub bg_color: Option<RgbColor>,
     pub borders: BoxBorders,
     pub tabs: Vec<TabStopIR>,
+    /// True when `<w:tab w:val="clear"/>` explicitly clears the implicit hanging tab stop at `ind_left_pt`.
+    pub hanging_tab_cleared: bool,
     pub list_marker: Option<ListMarkerIR>,
     pub frame_pr: Option<FramePrIR>,
     pub p_mark_style: ResolvedRunStyle,
@@ -479,6 +561,28 @@ pub enum VertAlignKind {
     Subscript,
 }
 
+/// East Asian emphasis mark (`<w:em w:val="..."/>`, ECMA-376 §17.3.2.12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EmphasisMarkKind {
+    #[default]
+    None,
+    Dot,
+    Comma,
+    Circle,
+    UnderDot,
+}
+
+/// Enclosing brackets for `<w:eastAsianLayout w:combine="1" w:combineBrackets="..."/>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CombineBracketsKind {
+    #[default]
+    None,
+    Round,
+    Square,
+    Angle,
+    Curly,
+}
+
 /// Pre-resolved run typography with precomputed Word vertical metrics.
 #[derive(Debug, Clone)]
 pub struct ResolvedRunStyle {
@@ -486,6 +590,9 @@ pub struct ResolvedRunStyle {
     pub requested_family: String,
     /// Canonical normalized family name in the active profile.
     pub resolved_family: String,
+    /// Optional High-ANSI (`w:hAnsi` / `w:hAnsiTheme`) family when distinct from `w:ascii`
+    /// (ECMA-376 §17.3.2.26).
+    pub high_ansi_family: Option<String>,
     /// Optional East Asian / Complex Script override families.
     pub east_asia_family: Option<String>,
     pub size_pt: f64,
@@ -517,6 +624,12 @@ pub struct ResolvedRunStyle {
     pub rtl: bool,
     pub lang: Option<String>,
     pub east_asia_lang: Option<String>,
+    pub bidi_lang: Option<String>,
+    pub emphasis_mark: EmphasisMarkKind,
+    pub east_asian_combine: bool,
+    pub east_asian_combine_brackets: CombineBracketsKind,
+    pub east_asian_vert: bool,
+    pub east_asian_vert_compress: bool,
     pub link_url: Option<String>,
     /// True when this run carries a tracked-changes revision (`dcr:rchanged="1"`).
     pub has_revision: bool,
@@ -524,6 +637,7 @@ pub struct ResolvedRunStyle {
     pub win_ascent_ratio: f64,
     pub win_descent_ratio: f64,
     pub word_single_ratio: f64,
+    pub ext_leading_ratio: f64,
     pub typo_ascent_ratio: f64,
     pub typo_descent_ratio: f64,
 }
@@ -552,6 +666,7 @@ impl ResolvedRunStyle {
 pub enum DynamicFieldKind {
     PageNumber,
     NumPages,
+    SectionPages,
 }
 
 #[derive(Debug, Clone)]
@@ -582,6 +697,9 @@ pub struct InlineImageIR {
     pub orig_height_pt: f64,
     /// Clockwise rotation in degrees around the image center (`<a:xfrm rot="..."/>`).
     pub rotation_deg: f64,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub opacity: f32,
     pub crop: Option<ImageCropRect>,
     /// Vertical `<wp:effectExtent t="..." b="..."/>` padding in points (ECMA-376 §20.4.2.6).
     pub effect_top_pt: f64,
@@ -589,6 +707,9 @@ pub struct InlineImageIR {
     /// Run-level `<w:position w:val="..."/>` baseline shift in points (positive raises, negative
     /// lowers — standard for inline OLE Equation 3.0 objects aligned to the math axis).
     pub position_pt: f64,
+    /// Optional host `<w:rPr>` vertical line metrics `(win_ascent_pt, win_descent_pt, single_pt)`
+    /// so tiny inline graphics/icons respect the host run's minimum line-box height in MS Word.
+    pub run_line_metrics: Option<(f64, f64, f64)>,
 }
 
 /// Inline composite drawing box (e.g. inline `<wpg:wgp>` group, inline `<wps:wsp>` textbox/shape,
@@ -607,6 +728,8 @@ pub enum AnchorRelH {
     Margin,
     LeftMargin,
     RightMargin,
+    InsideMargin,
+    OutsideMargin,
     Column,
 }
 
@@ -664,8 +787,17 @@ pub struct AnchoredImageIR {
     pub crop: Option<ImageCropRect>,
     /// Clockwise rotation in degrees around the image center (`<a:xfrm rot="..."/>`).
     pub rotation_deg: f64,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub opacity: f32,
+    /// Symmetric visual-only SVG padding (for stroke overhangs, arrowheads, and root rotation)
+    /// applied solely at draw time without expanding logical anchor alignment or text-wrap bounds.
+    pub svg_pad_x_pt: f64,
+    pub svg_pad_y_pt: f64,
     /// True when this anchor follows an inline `<w:br w:type="page"/>` inside the same paragraph.
     pub after_page_break: bool,
+    /// Index into `ParagraphIR::inlines` at the point where this anchor appeared in the run stream.
+    pub anchor_inline_idx: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -694,11 +826,25 @@ pub struct AnchoredTextBoxIR {
     pub inset_top_pt: f64,
     pub inset_bottom_pt: f64,
     pub v_align: CellVAlign,
+    pub auto_fit_height: bool,
+    pub rotation_deg: f64,
     pub fill_color: Option<RgbColor>,
     pub border: Option<BorderStroke>,
     pub blocks: Vec<BlockIR>,
     /// True when this anchor follows an inline `<w:br w:type="page"/>` inside the same paragraph.
     pub after_page_break: bool,
+    /// Index into `ParagraphIR::inlines` at the point where this anchor appeared in the run stream.
+    pub anchor_inline_idx: usize,
+}
+
+/// Float-clearing mode for `<w:br w:type="textWrapping" w:clear="..."/>` (ECMA-376 §17.3.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineBreakClear {
+    #[default]
+    None,
+    Left,
+    Right,
+    All,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -718,6 +864,15 @@ pub struct RubyInlineIR {
     pub align: RubyAlignKind,
 }
 
+/// Inline East Asian two-lines-in-one (`<w:eastAsianLayout w:combine="1"/>`, warichu) block.
+#[derive(Debug, Clone)]
+pub struct CombinedTextInlineIR {
+    pub top: Vec<TextRunIR>,
+    pub bottom: Vec<TextRunIR>,
+    pub brackets: CombineBracketsKind,
+    pub base_style: ResolvedRunStyle,
+}
+
 #[derive(Debug, Clone)]
 pub struct MathFallbackIR {
     pub typst_code: String,
@@ -729,6 +884,10 @@ pub struct MathFallbackIR {
 #[derive(Debug, Clone)]
 pub enum InlineIR {
     Text(TextRunIR),
+    BorderedText {
+        run: TextRunIR,
+        border: BorderStroke,
+    },
     Tab(ResolvedRunStyle),
     PositionalTab {
         align: TabAlignKind,
@@ -737,6 +896,10 @@ pub enum InlineIR {
         style: ResolvedRunStyle,
     },
     LineBreak,
+    /// Soft line break `<w:br/>` / `<w:cr/>` whose enclosing run carries larger line metrics
+    /// than the paragraph mark (ECMA-376 §17.3.3.1).
+    StyledLineBreak(Box<ResolvedRunStyle>),
+    ClearBreak(LineBreakClear),
     ColumnBreak,
     PageBreak,
     Field {
@@ -752,6 +915,7 @@ pub enum InlineIR {
     InlineImage(InlineImageIR),
     InlineComposite(InlineCompositeIR),
     Ruby(RubyInlineIR),
+    CombinedText(CombinedTextInlineIR),
     Math(super::math_layout::MathIR),
     MathFallback(MathFallbackIR),
     /// Zero-width review/comment anchor referencing a 1-based card index in `WordDocIR::margin_comments`.
@@ -839,6 +1003,14 @@ pub enum CellTextDirection {
     LrTb,
     TbRl,
     BtLr,
+    LrTbV,
+}
+
+impl CellTextDirection {
+    /// Returns true for vertically rotated column flows (`tbRl`/`tbRlV`/`btLr`).
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::TbRl | Self::BtLr)
+    }
 }
 
 /// Floating table positioning properties from `<w:tblPr><w:tblpPr/>` (ECMA-376 §17.4.57).
@@ -854,6 +1026,8 @@ pub struct FloatingTablePrIR {
     pub right_from_text_pt: f64,
     pub top_from_text_pt: f64,
     pub bottom_from_text_pt: f64,
+    /// False when `<w:tblOverlap w:val="never"/>` forbids overlapping other floating tables.
+    pub allow_overlap: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -884,6 +1058,10 @@ pub struct TableIR {
     pub has_explicit_cell_spacing: bool,
     pub default_cell_margins: CellMargins,
     pub tbl_borders: BoxBorders,
+    /// Maximum effective width of compound (`double`/`triple`/`thickThin*`/`thinThick*`) outer
+    /// top/bottom borders on the first/last table row (used for header/footer flow clearance).
+    pub outer_top_compound_bdr_pt: f64,
+    pub outer_bottom_compound_bdr_pt: f64,
     pub inside_h: Option<BorderStroke>,
     pub inside_v: Option<BorderStroke>,
     pub rows: Vec<TableRowIR>,

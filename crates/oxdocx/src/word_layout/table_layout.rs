@@ -92,6 +92,7 @@ pub fn resolve_table_grid(
     // (e.g. inside a multi-column section) similarly expands its autofit target by `first_l + last_r`.
     let (legacy_left_overhang, legacy_right_overhang) = if !is_nested
         && settings.compatibility_mode <= 14
+        && settings.has_settings_xml
         && (eff_align == TableAlign::Left || center_autofit_overflows_col)
     {
             let first_l = tbl
@@ -135,11 +136,29 @@ pub fn resolve_table_grid(
     } else {
         base_avail_w
     };
-    let pct_overhang = if tbl.indent_pt >= -0.5
-        && tbl.indent_pt <= legacy_left_overhang + 0.5
+    let pct_overhang = if tbl.indent_pt <= legacy_left_overhang + 0.5
         && (legacy_left_overhang > 0.0 || legacy_right_overhang > 0.0)
     {
         legacy_left_overhang + legacy_right_overhang
+    } else if !is_nested
+        && !settings.has_settings_xml
+        && matches!(tbl.tbl_width, TableWidthSpec::Pct(_))
+        && eff_align == TableAlign::Left
+        && tbl.indent_pt.abs() < 0.1
+    {
+        let first_l = tbl
+            .rows
+            .first()
+            .and_then(|r| r.cells.first())
+            .filter(|c| c.grid_col == 0)
+            .map_or(0.0, |c| c.margins.left_pt);
+        let last_r = tbl
+            .rows
+            .first()
+            .and_then(|r| r.cells.last())
+            .filter(|c| c.grid_col + c.col_span >= n_cols)
+            .map_or(0.0, |c| c.margins.right_pt);
+        first_l + last_r
     } else {
         legacy_overhang
     };
@@ -361,7 +380,7 @@ pub fn measure_cell_intrinsic_widths(
     }
 
     // Vertical text advances along row height rather than horizontal column width.
-    if cell.text_direction != CellTextDirection::LrTb {
+    if cell.text_direction.is_vertical() {
         let mut line_h_min = 0.0f64;
         let mut total_h = 0.0f64;
         for block in &cell.blocks {
@@ -432,6 +451,11 @@ fn measure_nested_table_intrinsic_bounds(
     let cs = effective_table_cell_spacing(tbl);
     let mut c_min = vec![0.0f64; n_cols];
     let mut c_max = vec![0.0f64; n_cols];
+    for (ci, &gw) in tbl.grid_cols_pt.iter().take(n_cols).enumerate() {
+        if gw > 0.5 {
+            c_max[ci] = c_max[ci].max(gw);
+        }
+    }
     for row in &tbl.rows {
         for cell in &row.cells {
             if cell.grid_col >= n_cols {
@@ -440,19 +464,31 @@ fn measure_nested_table_intrinsic_bounds(
             let c0 = cell.grid_col;
             let sp = cell.col_span.max(1).min(n_cols - c0);
             let intr = measure_cell_intrinsic_widths(cell, cs, settings, pool, math_measurer, field_ctx);
-            if sp == 1 {
-                c_min[c0] = c_min[c0].max(intr.min_word_pt);
-                c_max[c0] = c_max[c0].max(intr.max_line_pt);
+            let pref_dxa = match cell.tc_width {
+                TableWidthSpec::Dxa(w) if w > 0.5 => Some(w),
+                _ => None,
+            };
+            let cell_max = pref_dxa.map_or(intr.max_line_pt, |w| intr.max_line_pt.max(w));
+            let cell_min = if intr.min_word_pt <= 0.5 {
+                pref_dxa.unwrap_or(0.0)
             } else {
-                distribute_span_floor(&mut c_min[c0..c0 + sp], intr.min_word_pt, &c_max[c0..c0 + sp]);
-                distribute_span_floor(&mut c_max[c0..c0 + sp], intr.max_line_pt, &c_min[c0..c0 + sp]);
+                intr.min_word_pt
+            };
+            if sp == 1 {
+                c_min[c0] = c_min[c0].max(cell_min);
+                c_max[c0] = c_max[c0].max(cell_max);
+            } else {
+                distribute_span_floor(&mut c_min[c0..c0 + sp], cell_min, &c_max[c0..c0 + sp]);
+                distribute_span_floor(&mut c_max[c0..c0 + sp], cell_max, &c_min[c0..c0 + sp]);
             }
         }
     }
-    let s_min: f64 = c_min.iter().sum();
-    let s_max: f64 = c_max.iter().sum();
+    let indent_pad = tbl.indent_pt.max(0.0);
+    let s_min: f64 = c_min.iter().sum::<f64>() + indent_pad;
+    let s_max: f64 = c_max.iter().sum::<f64>() + indent_pad;
     if let TableWidthSpec::Dxa(w) = tbl.tbl_width {
-        (s_min.max(w.min(s_max)), s_max.max(w))
+        let w_tot = w + indent_pad;
+        (s_min.max(w_tot.min(s_max)), s_max.max(w_tot))
     } else {
         (s_min, s_max.max(s_min))
     }
@@ -520,7 +556,7 @@ fn measure_paragraph_intrinsic_widths(
 
     for inl in &para.inlines {
         match inl {
-            InlineIR::Text(run) => {
+            InlineIR::Text(run) | InlineIR::BorderedText { run, .. } => {
                 measure_text_into_bounds(
                     &run.text,
                     &run.style,
@@ -543,10 +579,9 @@ fn measure_paragraph_intrinsic_widths(
                 fallback_text,
                 style,
             } => {
-                let resolved = match (kind, field_ctx) {
-                    (DynamicFieldKind::PageNumber, Some(ctx)) => ctx.page_number.to_string(),
-                    (DynamicFieldKind::NumPages, Some(ctx)) => ctx.total_pages.to_string(),
-                    _ => {
+                let resolved = match field_ctx {
+                    Some(ctx) => ctx.format_field(*kind),
+                    None => {
                         if fallback_text.is_empty() {
                             "1".to_string()
                         } else {
@@ -589,7 +624,11 @@ fn measure_paragraph_intrinsic_widths(
                 cur_line_w += step;
                 trailing_space_w = 0.0;
             }
-            InlineIR::LineBreak | InlineIR::ColumnBreak | InlineIR::PageBreak => {
+            InlineIR::LineBreak
+            | InlineIR::StyledLineBreak(_)
+            | InlineIR::ClearBreak(_)
+            | InlineIR::ColumnBreak
+            | InlineIR::PageBreak => {
                 flush_word(&mut cur_word_w, &mut min_word, &mut word_idx);
                 flush_line(
                     &mut cur_line_w,
@@ -689,6 +728,33 @@ fn measure_paragraph_intrinsic_widths(
                     trailing_space_w = 0.0;
                     seen_visible_on_line = true;
                 }
+            }
+            InlineIR::CombinedText(cb) => {
+                let top_w: f64 = cb
+                    .top
+                    .iter()
+                    .flat_map(|r| shape_text_run(pool, &r.text, &r.style, false))
+                    .map(|s| s.width_pt)
+                    .sum();
+                let bot_w: f64 = cb
+                    .bottom
+                    .iter()
+                    .flat_map(|r| shape_text_run(pool, &r.text, &r.style, false))
+                    .map(|s| s.width_pt)
+                    .sum();
+                let br_w = if cb.brackets == CombineBracketsKind::None {
+                    0.0
+                } else {
+                    cb.base_style.size_pt * 0.8
+                };
+                let w = top_w.max(bot_w) + br_w;
+                flush_word(&mut cur_word_w, &mut min_word, &mut word_idx);
+                let ind = if word_idx == 0 { first_ind } else { base_ind };
+                min_word = min_word.max(w + ind);
+                word_idx += 1;
+                cur_line_w += w;
+                trailing_space_w = 0.0;
+                seen_visible_on_line = true;
             }
             InlineIR::ReviewAnchor(_) => {}
         }
@@ -986,15 +1052,23 @@ fn resolve_fixed_columns(
     let sum_w: f64 = widths.iter().sum();
     if is_tbl_pct && sum_w > 1.0 {
         // Under fixed layout with `<w:tblW type="pct">`, when all cells lack explicit `dxa`
-        // (or use percentage widths), scale the grid tracks to match the percentage table width.
+        // (or use percentage widths), scale the grid tracks to match the percentage table width,
+        // preserving MS Word's cached complete `<w:tblGrid>` when it already sits within border
+        // stroke tolerance of `target_w` (e.g. `avail_w - 0.5*(left_bdr + right_bdr)`).
         let any_dxa = pref_dxa.iter().any(Option::is_some);
-        if (!any_dxa && (sum_w - target_w).abs() > 1.0) || sum_w > target_w * 1.01 {
+        let complete_grid = tbl.grid_cols_pt.len() == n_cols
+            && tbl.grid_cols_pt.iter().all(|&w| w >= 0.04);
+        let pct_tol = if complete_grid { 2.5 } else { 1.0 };
+        if (!any_dxa && (sum_w - target_w).abs() > pct_tol) || sum_w > target_w * 1.01 {
             let scale = target_w / sum_w;
             for w in &mut widths {
                 *w *= scale;
             }
         }
-    } else if is_tbl_dxa && sum_w > 1.0 && tbl.grid_cols_pt.is_empty() {
+    } else if is_tbl_dxa
+        && sum_w > 1.0
+        && (tbl.grid_cols_pt.len() < n_cols || tbl.grid_cols_pt.iter().any(|&w| w <= 0.5))
+    {
         let scale = target_w / sum_w;
         for w in &mut widths {
             *w *= scale;
@@ -1305,6 +1379,7 @@ fn resolve_autofit_columns(
     let dxa_all: Option<Vec<f64>> = (0..n_cols)
         .map(|c| pref_dxa[c].or_else(|| pref_pct[c].map(|p| p * target_w)))
         .collect();
+    let mut preserve_overwide_grid = false;
 
     if let Some(pref_vec) = dxa_all {
         let pref_sum: f64 = pref_vec.iter().sum();
@@ -1323,10 +1398,30 @@ fn resolve_autofit_columns(
 
         let grid_close_to_pref =
             pref_sum > 1.0 && (grid_sum - pref_sum).abs() <= pref_sum * 0.12;
+        let grid_expanded_for_unbreakable = grid_complete
+            && is_tbl_dxa
+            && (pref_sum - target_w).abs() <= 2.0
+            && grid_sum > target_w + 2.0
+            && (((0..n_cols).all(|c| grid_base[c] + 0.5 >= pref_vec[c])
+                && (0..n_cols).any(|c| col_min[c] > pref_vec[c] + 0.5))
+                || (grid_sum <= target_w * 1.12
+                    && grid_sum > avail_w * 1.02
+                    && (0..n_cols).any(|c| grid_base[c] > pref_vec[c] + 1.0)));
         if !grid_complete || (grid_uniform && pref_diverse) {
             widths = pref_vec;
+        } else if grid_expanded_for_unbreakable {
+            // MS Word expands an AutoFit `tblW="dxa"` table past `tblW` when unbreakable cell
+            // tokens exceed explicit `tcW`, caching the expanded column tracks in `tblGrid`.
+            widths.copy_from_slice(grid_base);
+            preserve_overwide_grid = true;
         } else if grid_close_to_pref {
             // Word caches resolved AutoFit track widths into `tblGrid`; prefer it over raw `tcW`.
+            widths.copy_from_slice(grid_base);
+        } else if is_tbl_dxa
+            && (grid_sum - target_w).abs() <= 2.0
+            && pref_sum < target_w * 0.95
+        {
+            // Explicit `<w:tblW type="dxa">` matching `<w:tblGrid>` overrides undersized stale `<w:tcW>` cells.
             widths.copy_from_slice(grid_base);
         } else if !has_explicit_tbl_w && grid_sum <= avail_w * 1.02 {
             widths.copy_from_slice(grid_base);
@@ -1351,7 +1446,7 @@ fn resolve_autofit_columns(
                     *w *= scale;
                 }
             }
-        } else if is_tbl_dxa && cur_sum > target_w * 1.01 {
+        } else if is_tbl_dxa && !preserve_overwide_grid && cur_sum > target_w * 1.01 {
             // Do not compress below unbreakable word minimums unless needed to fit `avail_w`.
             let min_sum: f64 = widths
                 .iter()
@@ -1361,7 +1456,13 @@ fn resolve_autofit_columns(
             let eff_target = target_w.max(min_sum.min(cur_sum));
             shrink_by_slack(&mut widths, col_min, eff_target);
         } else if !has_explicit_tbl_w && cur_sum > avail_w * 1.02 && tbl.indent_pt >= -0.5 {
-            shrink_by_slack(&mut widths, col_min, avail_w);
+            let min_sum: f64 = widths
+                .iter()
+                .zip(col_min.iter())
+                .map(|(&w, &m)| m.min(w))
+                .sum();
+            let eff_target = avail_w.max(min_sum.min(cur_sum));
+            shrink_by_slack(&mut widths, col_min, eff_target);
         }
     }
 
@@ -1690,10 +1791,13 @@ fn cell_has_visible_content(cell: &TableCellIR) -> bool {
                 || !p.anchored_images.is_empty()
                 || !p.anchored_textboxes.is_empty()
                 || p.inlines.iter().any(|inl| match inl {
-                    InlineIR::Text(t) => !t.text.trim().is_empty(),
+                    InlineIR::Text(t) | InlineIR::BorderedText { run: t, .. } => {
+                        !t.text.trim().is_empty()
+                    }
                     InlineIR::InlineImage(_)
                     | InlineIR::InlineComposite(_)
                     | InlineIR::Ruby(_)
+                    | InlineIR::Math(_)
                     | InlineIR::MathFallback(_)
                     | InlineIR::Field { .. }
                     | InlineIR::FootnoteRef { .. } => true,

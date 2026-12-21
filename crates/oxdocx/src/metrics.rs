@@ -19,6 +19,7 @@ pub struct FontMetrics {
     pub win_ascent_ratio: f64,
     #[allow(dead_code)]
     pub win_descent_ratio: f64,
+    pub ext_leading_ratio: f64,
 }
 
 impl FontMetrics {
@@ -32,6 +33,7 @@ impl FontMetrics {
             descent_ratio: 442.0 / 2048.0,
             win_ascent_ratio: 1825.0 / 2048.0,
             win_descent_ratio: 443.0 / 2048.0,
+            ext_leading_ratio: 87.0 / 2048.0,
         }
     }
 }
@@ -80,12 +82,29 @@ impl EmbeddedFontEntry {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct DocFontContext {
     has_cjk: bool,
     prefer_noto_arabic: bool,
     has_rtl_character_spacing: bool,
     references_embedded_fonts: Option<bool>,
+}
+
+/// Captured per-document font context and `<w:altName>` map preserved across the
+/// `extract -> layout -> render` boundary in the direct Word layout pipeline.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DocFontSnapshot {
+    alternates: Option<HashMap<String, String>>,
+    context: DocFontContext,
+}
+
+/// Captures the active thread-local document font context and alternate table while
+/// an [`EmbeddedFontMetricsGuard`] is live.
+pub(crate) fn snapshot_doc_font_state() -> DocFontSnapshot {
+    DocFontSnapshot {
+        alternates: DOC_FONT_ALTERNATES.with(|d| d.borrow().clone()),
+        context: DOC_FONT_CONTEXT.with(Cell::get),
+    }
 }
 
 thread_local! {
@@ -458,6 +477,20 @@ pub struct EmbeddedFontMetricsGuard {
 
 impl EmbeddedFontMetricsGuard {
     pub fn enter(fonts: &[EmbeddedFont]) -> Self {
+        let staged = STAGED_DOC_FONT_ALTERNATES.with(|s| s.borrow().clone());
+        let staged_context = STAGED_DOC_FONT_CONTEXT.with(Cell::get);
+        Self::enter_inner(fonts, staged, staged_context)
+    }
+
+    pub(crate) fn enter_with_snapshot(fonts: &[EmbeddedFont], snapshot: &DocFontSnapshot) -> Self {
+        Self::enter_inner(fonts, snapshot.alternates.clone(), snapshot.context)
+    }
+
+    fn enter_inner(
+        fonts: &[EmbeddedFont],
+        doc_alternates: Option<HashMap<String, String>>,
+        doc_context: DocFontContext,
+    ) -> Self {
         let mut entries = Vec::with_capacity(fonts.len());
         let open = !fonts.is_empty() && is_pure_rust();
         for ef in fonts {
@@ -484,10 +517,8 @@ impl EmbeddedFontMetricsGuard {
             }
         }
         let prev = EMBEDDED_FONTS_TLS.with(|c| c.replace(entries));
-        let staged = STAGED_DOC_FONT_ALTERNATES.with(|s| s.borrow().clone());
-        let prev_doc_alternates = DOC_FONT_ALTERNATES.with(|d| d.replace(staged));
-        let staged_context = STAGED_DOC_FONT_CONTEXT.with(Cell::get);
-        let prev_doc_font_context = DOC_FONT_CONTEXT.with(|context| context.replace(staged_context));
+        let prev_doc_alternates = DOC_FONT_ALTERNATES.with(|d| d.replace(doc_alternates));
+        let prev_doc_font_context = DOC_FONT_CONTEXT.with(|context| context.replace(doc_context));
         Self {
             prev,
             prev_doc_alternates,
@@ -1112,7 +1143,13 @@ fn open_metric_equivalents(low: &str) -> &'static [&'static str] {
         "dengxian" => &["Carlito", "Liberation Sans", "DejaVu Sans"],
         "microsoft yahei" => &["Carlito", "Liberation Sans", "DejaVu Sans"],
         "meiryo" | "meiryo ui" => &["Noto Sans JP", "Carlito", "Liberation Sans", "DejaVu Sans"],
-        "noto sans arabic ui" => &["Noto Sans Arabic", "DejaVu Sans"],
+        "noto sans arabic ui" => {
+            if is_pure_rust() {
+                &["Noto Sans Arabic", "DejaVu Sans"]
+            } else {
+                &["Times New Roman"]
+            }
+        }
         "segoe ui symbol" => &["DejaVu OpenSegoeSym", "DejaVu Sans", "Liberation Sans"],
         "symbol" => &["DejaVu Serif", "DejaVu Sans", "Liberation Serif"],
         _ => &[],
@@ -1299,6 +1336,13 @@ fn canonical_known_name(low: &str) -> Option<&'static str> {
         "britannic bold" => Some("Britannic Bold"),
         "nirmala ui" => Some("Nirmala UI"),
         "mangal" => Some("Mangal"),
+        "browallia new" => Some("Browallia New"),
+        "simplified arabic" => Some("Simplified Arabic"),
+        "simplified arabic fixed" => Some("Simplified Arabic Fixed"),
+        "traditional arabic" => Some("Traditional Arabic"),
+        "arabic typesetting" => Some("Arabic Typesetting"),
+        "sakkal majalla" => Some("Sakkal Majalla"),
+        "andalus" => Some("Andalus"),
         "consolas" => Some("Consolas"),
         "lucida console" => Some("Lucida Console"),
         "lucida sans typewriter" => Some("Lucida Sans Typewriter"),
@@ -1385,12 +1429,35 @@ pub(crate) fn active_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn reject_bold_only_for_regular(index: &FontIndex, low: &str, bold: bool, italic: bool) -> bool {
+    let requests_explicit_weight = low.contains("light")
+        || low.contains("thin")
+        || low.contains("bold")
+        || low.contains("black")
+        || low.contains("heavy")
+        || low.contains("medium")
+        || low.contains("narrow");
+    let is_display_bold_only = matches!(low, "aharoni" | "bebas neue" | "posterama");
+    let has_safe_fallback = (!open_metric_equivalents(low).is_empty()
+        && lookup_profile_text_advance(low, false, italic, "a").is_some())
+        || (!is_display_bold_only && is_office_cloud_sans_fallback(low));
+    !bold
+        && !requests_explicit_weight
+        && !is_display_bold_only
+        && !index.has_primary_dir_face(low)
+        && index.lacks_regular_weight_face(low)
+        && has_safe_fallback
+}
+
 fn lookup_in_index(
     index: &FontIndex,
     low: &str,
     bold: bool,
     italic: bool,
 ) -> Option<FontFace> {
+    if reject_bold_only_for_regular(index, low, bold, italic) {
+        return None;
+    }
     let named = index.body_family(low, bold, italic);
     if let Some(cands) = known_font_files(low) {
         let style = usize::from(bold) + 2 * usize::from(italic);
@@ -1529,12 +1596,23 @@ fn direct_extra_known_font_files(low: &str) -> Option<&'static [&'static str]> {
         "segoe ui semilight" => Some(&["segoeuisl.ttf", "segoeuisl.ttf", "seguisli.ttf", "seguisli.ttf"]),
         "segoe ui semibold" => Some(&["seguisb.ttf", "seguisb.ttf", "seguisbi.ttf", "seguisbi.ttf"]),
         "segoe ui black" => Some(&["seguibl.ttf", "seguibl.ttf", "seguibli.ttf", "seguibli.ttf"]),
-        "ms gothic" | "ms pgothic" => Some(&["msgothic.ttc"]),
+        "ms gothic" | "ms pgothic" | "ms ui gothic" => Some(&["msgothic.ttc"]),
         "ms mincho" | "ms pmincho" => Some(&["msmincho.ttc"]),
         "yu gothic" => Some(&["yugothr.ttc", "yugothb.ttc"]),
         "yu gothic light" => Some(&["yugothl.ttc"]),
         "yu gothic medium" => Some(&["yugothm.ttc", "yugothb.ttc"]),
+        "yu gothic ui" => Some(&["yugothm.ttc", "yugothb.ttc"]),
         "yu mincho" => Some(&["yumin.ttf", "yumindb.ttf"]),
+        "simsun" | "nsimsun" => Some(&["simsun.ttc"]),
+        "microsoft yahei" | "microsoft yahei ui" => Some(&["msyh.ttc", "msyhbd.ttc"]),
+        "microsoft jhenghei" | "microsoft jhenghei ui" => Some(&["msjh.ttc", "msjhbd.ttc"]),
+        "malgun gothic" => Some(&["malgun.ttf", "malgunbd.ttf"]),
+        "nirmala ui" => Some(&["nirmala.ttc"]),
+        "leelawadee ui" => Some(&["leelawui.ttf", "leelauib.ttf"]),
+        "myanmar text" => Some(&["mmrtext.ttf", "mmrtextb.ttf"]),
+        "microsoft himalaya" => Some(&["himalaya.ttf"]),
+        "mongolian baiti" => Some(&["monbaiti.ttf"]),
+        "sylfaen" => Some(&["sylfaen.ttf"]),
         _ => None,
     }
 }
@@ -1563,24 +1641,94 @@ pub(crate) fn localized_cjk_family_alias(raw_low: &str) -> Option<&'static str> 
         "宋体" | "宋體" => Some("simsun"),
         "新宋体" | "新宋體" => Some("nsimsun"),
         "黑体" | "黑體" => Some("simhei"),
-        "楷体" | "楷體" | "楷体_gb2312" | "楷體_gb2312" => Some("kaiti"),
-        "仿宋" | "仿宋_gb2312" => Some("fangsong"),
+        "楷体" | "楷體" | "楷体_gb2312" | "楷體_gb2312" | "kaiti_gb2312" => Some("kaiti"),
+        "华文楷体" | "華文楷體" => Some("stkaiti"),
+        "仿宋" | "仿宋_gb2312" | "fangsong_gb2312" => Some("fangsong"),
         "等线" | "等線" => Some("dengxian"),
+        "等线 light" | "等線 light" => Some("dengxian light"),
+        "新細明體" | "新细明体" => Some("pmingliu"),
+        "細明體" | "细明体" => Some("mingliu"),
+        "標楷體" | "标楷体" => Some("dfkai-sb"),
         "游ゴシック" => Some("yu gothic"),
         "游ゴシック light" => Some("yu gothic light"),
         "游ゴシック medium" => Some("yu gothic medium"),
-        "游明朝" => Some("yu mincho"),
+        "游ゴシック ui" => Some("yu gothic ui"),
+        "游明朝" | "游明朝 light" | "游明朝 demibold" => Some("yu mincho"),
         "メイリオ" => Some("meiryo"),
-        "ｍｓ ゴシック" | "ms ゴシック" => Some("ms gothic"),
+        "メイリオ ui" => Some("meiryo ui"),
+        "ｍｓ ゴシック" | "ms ゴシック" | "ms-gothic" => Some("ms gothic"),
         "ｍｓ ｐゴシック" | "ms pゴシック" => Some("ms pgothic"),
-        "ｍｓ 明朝" | "ms 明朝" => Some("ms mincho"),
-        "ｍｓ ｐ明朝" | "ms p明朝" => Some("ms pmincho"),
+        "ｍｓ 明朝" | "ms 明朝" | "ms-mincho" => Some("ms mincho"),
+        "ｍｓ ｐ明朝" | "ms p明朝" | "ms-pmincho" => Some("ms pmincho"),
         "맑은 고딕" => Some("malgun gothic"),
-        "바탕" => Some("batang"),
-        "굴림" => Some("gulim"),
-        "돋움" => Some("dotum"),
+        "바탕" | "바탕체" => Some("batang"),
+        "굴림" | "굴림체" => Some("gulim"),
+        "돋움" | "돋움체" => Some("dotum"),
+        "궁서" | "궁서체" => Some("gungsuh"),
         _ => None,
     }
+}
+
+fn is_cjk_family_low(low: &str) -> bool {
+    matches!(
+        low,
+        "simsun"
+            | "nsimsun"
+            | "simhei"
+            | "kaiti"
+            | "fangsong"
+            | "stkaiti"
+            | "stfangsong"
+            | "stzhongsong"
+            | "dengxian"
+            | "dengxian light"
+            | "microsoft yahei"
+            | "microsoft yahei ui"
+            | "microsoft jhenghei"
+            | "microsoft jhenghei ui"
+            | "pmingliu"
+            | "mingliu"
+            | "dfkai-sb"
+            | "yu gothic"
+            | "yu gothic light"
+            | "yu gothic medium"
+            | "yu gothic ui"
+            | "yu mincho"
+            | "meiryo"
+            | "meiryo ui"
+            | "ms gothic"
+            | "ms pgothic"
+            | "ms ui gothic"
+            | "ms mincho"
+            | "ms pmincho"
+            | "malgun gothic"
+            | "batang"
+            | "batangche"
+            | "gulim"
+            | "gulimche"
+            | "dotum"
+            | "dotumche"
+            | "gungsuh"
+            | "gungsuhche"
+            | "noto sans cjk sc"
+            | "noto sans cjk tc"
+            | "noto sans cjk jp"
+            | "noto sans cjk kr"
+            | "noto sans cjk hk"
+            | "noto serif cjk sc"
+            | "noto serif cjk tc"
+            | "noto serif cjk jp"
+            | "noto serif cjk kr"
+            | "noto serif cjk hk"
+            | "noto sans sc"
+            | "noto sans tc"
+            | "noto sans jp"
+            | "noto sans kr"
+            | "noto serif sc"
+            | "noto serif tc"
+            | "noto serif jp"
+            | "noto serif kr"
+    )
 }
 
 pub(crate) fn resolve_installed_font_bytes(
@@ -1598,6 +1746,28 @@ pub(crate) fn resolve_installed_font_bytes(
     let ms_low = ms_canon.to_lowercase();
     let norm = normalize_font_name(Some(family));
     let norm_low = norm.to_lowercase();
+    let has_cjk_script_name = clean.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x1100..=0x11FF
+                | 0x3040..=0x30FF
+                | 0x3130..=0x318F
+                | 0x31F0..=0x31FF
+                | 0x3400..=0x9FFF
+                | 0xAC00..=0xD7AF
+                | 0xF900..=0xFAFF
+        )
+    });
+    // In native Windows mode, never let Latin `open_metric_equivalents` (`Carlito`,
+    // `Liberation Serif`, etc.) produced by `normalize_font_name` intercept an absent
+    // East Asian family before `FontPool` can fall back to an installed CJK face
+    // (`Microsoft YaHei`, `SimSun`, `MS Gothic`, `Malgun Gothic`, ...).
+    let suppress_latin_open_sub = !is_pure_rust()
+        && (has_cjk_script_name
+            || localized_low.as_deref().is_some_and(is_cjk_family_low)
+            || is_cjk_family_low(&raw_low)
+            || is_cjk_family_low(&ms_low));
+    let allow_norm_lookup = !suppress_latin_open_sub || is_cjk_family_low(&norm_low);
 
     // 1. Check localized CJK aliases and canonical MS names (including weight subfamilies such as
     //    `Arial Black` / `Yu Gothic` / `Calibri Light`) BEFORE `norm_low`, because Typst family
@@ -1610,9 +1780,17 @@ pub(crate) fn resolve_installed_font_bytes(
         })
         .or_else(|| find_direct_extra_font_file(&raw_low, bold, italic))
         .or_else(|| find_direct_extra_font_file(&ms_low, bold, italic))
-        .or_else(|| find_direct_extra_font_file(&norm_low, bold, italic))
+        .or_else(|| {
+            allow_norm_lookup
+                .then(|| find_direct_extra_font_file(&norm_low, bold, italic))
+                .flatten()
+        })
         .or_else(|| find_font_file_exact(&ms_low, bold, italic))
-        .or_else(|| find_font_file_exact(&norm_low, bold, italic));
+        .or_else(|| {
+            allow_norm_lookup
+                .then(|| find_font_file_exact(&norm_low, bold, italic))
+                .flatten()
+        });
     if let Some(face) = face_hit {
         if let Some(bytes) = cached_font_file_bytes(&face.path) {
             let actual = cached_typst_family_for_face(&face).unwrap_or_else(|| norm.clone());
@@ -1629,38 +1807,35 @@ pub(crate) fn resolve_installed_font_bytes(
             direct_cands.push(low);
         }
     };
+    if let Some(alias) = localized_cjk_family_alias(&raw_low) {
+        push_cand(alias);
+    }
     if let Some(alias) = cjk_cloud_alias_low(clean) {
         push_cand(alias);
     }
     if let Some(jp) = ms_japanese_family(clean) {
         push_cand(jp);
     }
-    match raw_low.as_str() {
-        "微软雅黑" | "微軟雅黑" => push_cand("microsoft yahei"),
-        "微软正黑体" | "微軟正黑體" => push_cand("microsoft jhenghei"),
-        "宋体" | "宋體" => push_cand("simsun"),
-        "新宋体" | "新宋體" => push_cand("nsimsun"),
-        "黑体" | "黑體" => push_cand("simhei"),
-        "楷体" | "楷體" => push_cand("kaiti"),
-        "仿宋" => push_cand("fangsong"),
-        "等线" | "等線" => push_cand("dengxian"),
-        "游ゴシック" => push_cand("yu gothic"),
-        "游明朝" => push_cand("yu mincho"),
-        "맑은 고딕" => push_cand("malgun gothic"),
-        _ => {}
-    }
     push_cand(&raw_low);
     push_cand(&ms_low);
-    push_cand(&norm_low);
+    if allow_norm_lookup {
+        push_cand(&norm_low);
+    }
 
     let exact_hit = with_active_file_index(|index| {
         for cand in &direct_cands {
+            if reject_bold_only_for_regular(index, cand, bold, italic) {
+                continue;
+            }
             if let Some(face) = index.family(cand, bold, italic) {
                 return Some((face.clone(), cand.clone()));
             }
         }
         if bold || italic {
             for cand in &direct_cands {
+                if reject_bold_only_for_regular(index, cand, bold, italic) {
+                    continue;
+                }
                 if let Some(face) = index.family(cand, false, false) {
                     return Some((face.clone(), cand.clone()));
                 }
@@ -1682,6 +1857,10 @@ pub(crate) fn resolve_installed_font_bytes(
             });
             return Some((bytes, face.index, actual));
         }
+    }
+
+    if suppress_latin_open_sub {
+        return None;
     }
 
     if let Some((face, substitute)) = find_font_face_or_open(&norm_low, bold, italic) {
@@ -1822,6 +2001,10 @@ fn resolve_family_in_index(name: Option<&str>, index: &FontIndex) -> String {
                     clean.to_string()
                 } else if let Some(family) = missing_latin_family(&low) {
                     family.to_owned()
+                } else if !is_pure_rust()
+                    && matches!(low.as_str(), "noto sans arabic ui" | "noto sans arabic")
+                {
+                    "Times New Roman".to_string()
                 } else if is_office_cloud_sans_fallback(&low) {
                     "Calibri".to_string()
                 } else if ["mono", "courier", "consola", "code"]
@@ -1913,6 +2096,10 @@ pub fn canonical_ms_family(name: Option<&str>) -> String {
                     family.to_string()
                 } else if let Some(family) = missing_latin_family(&low) {
                     family.to_owned()
+                } else if !is_pure_rust()
+                    && matches!(low.as_str(), "noto sans arabic ui" | "noto sans arabic")
+                {
+                    "Times New Roman".to_string()
                 } else if is_office_cloud_sans_fallback(&low) {
                     "Calibri".to_string()
                 } else if ["mono", "courier", "consola", "code"]
@@ -1956,8 +2143,7 @@ fn embedded_primary_fallback(family: &str) -> &'static str {
 }
 
 fn cached_typst_family_for_face(face: &FontFace) -> Option<String> {
-    let _ = face;
-    None
+    with_active_file_index(|idx| idx.cached_typst_family(face).map(str::to_owned))
 }
 
 fn normalize_font_name_uncached(name: Option<&str>) -> String {
@@ -2574,7 +2760,7 @@ fn read_face_metrics(
     let hhea_box = (hhea_asc - hhea_desc) / upem;
     let hhea_adv = (hhea_asc - hhea_desc + hhea_gap) / upem;
 
-    let (typst_box, asc_r, desc_r, win_asc_r, win_desc_r, word_adv) =
+    let (typst_box, asc_r, desc_r, win_asc_r, win_desc_r, word_adv, ext_leading_r) =
         if let Some(os2) = face.tables().os2 {
             let typo_asc = os2.typographic_ascender() as f64;
             let typo_desc = os2.typographic_descender() as f64;
@@ -2595,18 +2781,27 @@ fn read_face_metrics(
             };
             let win_asc = os2.windows_ascender() as f64;
             let win_desc = (os2.windows_descender() as f64).abs();
-            let (wa_r, wd_r, word_h) = if os2.use_typographic_metrics() {
-                (ar, dr, (typo_asc - typo_desc + typo_gap) / upem)
+            let (wa_r, wd_r, word_h, ext_r) = if os2.use_typographic_metrics() {
+                (ar, dr, (typo_asc - typo_desc + typo_gap) / upem, 0.0)
             } else {
                 let win_h = (win_asc + win_desc) / upem;
-                let eff_wa = if hhea_adv > win_h && hhea_asc > win_asc {
+                let apple_hhea_gap =
+                    hhea_gap > 0.0 && hhea_asc < win_asc && (hhea_gap / upem) >= 0.25;
+                let eff_wa = if !apple_hhea_gap && hhea_adv > win_h && hhea_asc > win_asc {
                     hhea_asc
                 } else {
                     win_asc
                 };
-                (eff_wa / upem, win_desc / upem, win_h.max(hhea_adv))
+                let single = if apple_hhea_gap {
+                    win_h
+                } else {
+                    win_h.max(hhea_adv)
+                };
+                let wa = eff_wa / upem;
+                let wd = win_desc / upem;
+                (wa, wd, single, (single - (wa + wd)).max(0.0))
             };
-            (tb, ar, dr, wa_r, wd_r, word_h)
+            (tb, ar, dr, wa_r, wd_r, word_h, ext_r)
         } else {
             (
                 hhea_box,
@@ -2615,6 +2810,7 @@ fn read_face_metrics(
                 hhea_asc / upem,
                 hhea_desc.abs() / upem,
                 hhea_adv,
+                (hhea_gap / upem).max(0.0),
             )
         };
 
@@ -2627,6 +2823,7 @@ fn read_face_metrics(
         descent_ratio: desc_r,
         win_ascent_ratio: win_asc_r,
         win_descent_ratio: win_desc_r,
+        ext_leading_ratio: ext_leading_r,
     })
 }
 
@@ -2641,6 +2838,7 @@ fn read_metrics_from_file(face: &FontFace, canon: &str, typst_fam: &str) -> Opti
             descent_ratio: m.descent_ratio,
             win_ascent_ratio: m.win_ascent_ratio,
             win_descent_ratio: m.win_descent_ratio,
+            ext_leading_ratio: m.ext_leading_ratio,
         });
     }
     let data = font_index::read_sfnt_metadata_bytes(&face.path)?;
@@ -2803,6 +3001,7 @@ pub fn get_font_metrics(font_name: Option<&str>, bold: bool, italic: bool) -> Fo
         computed.descent_ratio = typo_desc;
         computed.win_ascent_ratio = win_asc;
         computed.win_descent_ratio = win_desc;
+        computed.ext_leading_ratio = 0.0;
     } else if let Some(vm) = mm_vert {
         // При Metric-Matched Shaping `ShapedText::measure` использует вертикальные OS/2 метрики
         // целевого MS-шрифта `base_ms`, поэтому `compute_typst_leading` синхронизируется с ними 1-в-1.
@@ -2812,6 +3011,10 @@ pub fn get_font_metrics(font_name: Option<&str>, bold: bool, italic: bool) -> Fo
         computed.descent_ratio = vm.descent_ratio;
         computed.win_ascent_ratio = vm.win_ascent_ratio;
         computed.win_descent_ratio = vm.win_descent_ratio;
+        let raw_ext = (vm.word_single_ratio - (vm.win_ascent_ratio + vm.win_descent_ratio)).max(0.0);
+        // Only apply legacy GDI `tmExternalLeading` (e.g. Times New Roman 0.0425, Arial 0.0327);
+        // larger gaps in profiles reflect `USE_TYPO_METRICS` `sTypoLineGap`, not a top baseline offset.
+        computed.ext_leading_ratio = if raw_ext <= 0.08 { raw_ext } else { 0.0 };
         if base_ms_low == "century gothic" {
             // Century Gothic (`GOTHIC.TTF`) has `hhea.ascent = 2060 > usWinAscent = 1989`.
             computed.win_ascent_ratio = computed.win_ascent_ratio.max(2060.0 / 2048.0);

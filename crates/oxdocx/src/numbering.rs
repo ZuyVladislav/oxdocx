@@ -376,10 +376,82 @@ pub fn clean_bullet(text: &str, font: Option<&str>) -> String {
     // carry real Unicode codepoints like U+25CF / U+25AA directly.
     let is_sym_font = matches!(
         low_f.as_str(),
-        "symbol" | "symbolmt" | "mt symbol" | "webdings"
+        "symbol"
+            | "symbolmt"
+            | "mt symbol"
+            | "webdings"
+            | "opensymbol"
+            | "zapfdingbats"
+            | "itc zapf dingbats"
+            | "mt extra"
+            | "marlett"
     ) || low_f.starts_with("wingding");
+    let is_wingdings2 = low_f == "wingdings 2";
+    let is_wingdings3 = low_f == "wingdings 3";
+    let is_wingdings1 = low_f == "wingdings";
+    let is_opensymbol = low_f == "opensymbol";
     let mut out = String::new();
     for ch in text.chars() {
+        let code = ch as u32;
+        if is_opensymbol {
+            match code {
+                0xE00A => { out.push('•'); continue; }
+                0xE00B => { out.push('◦'); continue; }
+                0xE00C => { out.push('▪'); continue; }
+                0xE00D => { out.push('▫'); continue; }
+                0xE00E => { out.push('◆'); continue; }
+                0xE00F => { out.push('◇'); continue; }
+                0xE010 => { out.push('➢'); continue; }
+                0xE011 => { out.push('✓'); continue; }
+                _ => {}
+            }
+        } else if is_wingdings2 {
+            let b = if (0xF020..=0xF0FF).contains(&code) { code - 0xF000 } else if (0x20..=0xFF).contains(&code) { code } else { 0 };
+            if let Some(mapped) = match b {
+                0x50 | 0x51 | 0x52 => Some('✓'),
+                0x53 | 0x54 | 0x55 => Some('✗'),
+                0x7D | 0x7E => Some('◆'),
+                0x97 | 0x98 | 0xA6 | 0xA7 => Some('▪'),
+                0x9F | 0xA0 => Some('◦'),
+                0xA2 | 0xA3 | 0xA4 => Some('•'),
+                _ => None,
+            } {
+                out.push(mapped);
+                continue;
+            }
+        } else if is_wingdings3 {
+            let b = if (0xF020..=0xF0FF).contains(&code) { code - 0xF000 } else if (0x20..=0xFF).contains(&code) { code } else { 0 };
+            if let Some(mapped) = match b {
+                0x75..=0x78 | 0xA1 => Some('▸'),
+                0x80..=0x87 => Some('→'),
+                0xD8 => Some('➢'),
+                _ => None,
+            } {
+                out.push(mapped);
+                continue;
+            }
+        } else if is_wingdings1 {
+            let b = if (0xF020..=0xF0FF).contains(&code) { code - 0xF000 } else { 0 };
+            if let Some(mapped) = match b {
+                0x6C | 0x9F => Some('•'),
+                0x6D | 0xA1 => Some('◦'),
+                0x6E => Some('■'),
+                0x6F | 0x70 | 0x71 | 0x72 | 0xA8 => Some('▪'),
+                0x73 | 0x74 | 0x75 | 0x77 => Some('◆'),
+                0x76 => Some('❖'),
+                0xA7 => Some('▪'),
+                0xD8 => Some('➢'),
+                0xE0 | 0xE8 | 0xF0 => Some('➔'),
+                0xFB => Some('✗'),
+                0xFC => Some('✓'),
+                0xFD => Some('☒'),
+                0xFE => Some('☑'),
+                _ => None,
+            } {
+                out.push(mapped);
+                continue;
+            }
+        }
         match ch {
             '\u{f0b7}' => out.push('•'),
             '\u{f0a7}' | '\u{f0a8}' => out.push('▪'),
@@ -439,9 +511,18 @@ impl LvlDef {
             .unwrap_or("decimal")
             .to_string();
         let start = int_attr(child_w(lvl, "start"), "val").unwrap_or(1);
-        let lvl_text = child_w(lvl, "lvlText")
-            .and_then(|n| attr_w(n, "val"))
-            .map(str::to_owned);
+        let lvl_text = child_w(lvl, "lvlText").map(|n| {
+            let is_null = attr_w(n, "null").is_some_and(|v| {
+                v.eq_ignore_ascii_case("1")
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("on")
+            });
+            if is_null {
+                String::new()
+            } else {
+                attr_w(n, "val").unwrap_or_default().to_owned()
+            }
+        });
         let suff = child_w(lvl, "suff")
             .and_then(|n| attr_w(n, "val"))
             .filter(|s| !s.is_empty())
@@ -847,7 +928,18 @@ impl NumberingEngine {
             }
             if matches!(
                 lvl_rpr.font.to_ascii_lowercase().as_str(),
-                "symbol" | "wingdings" | "wingdings 2" | "wingdings 3" | "webdings"
+                "symbol"
+                    | "symbolmt"
+                    | "mt symbol"
+                    | "wingdings"
+                    | "wingdings 2"
+                    | "wingdings 3"
+                    | "webdings"
+                    | "opensymbol"
+                    | "zapfdingbats"
+                    | "itc zapf dingbats"
+                    | "mt extra"
+                    | "marlett"
             ) {
                 if lvl_explicit_bold.is_none() {
                     lvl_rpr.bold = false;
@@ -857,7 +949,15 @@ impl NumberingEngine {
             cleaned
         } else {
             let mut out = String::new();
-            let template = lvl.lvl_text.as_deref().unwrap_or_default();
+            let default_tpl;
+            let template = match lvl.lvl_text.as_deref() {
+                Some(t) => t,
+                None if !lvl.num_fmt.eq_ignore_ascii_case("none") => {
+                    default_tpl = format!("%{}.", ilvl + 1);
+                    default_tpl.as_str()
+                }
+                None => "",
+            };
             let bytes = template.as_bytes();
             let mut i = 0;
             while i < bytes.len() {

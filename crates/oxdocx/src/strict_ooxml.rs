@@ -3,8 +3,8 @@
 //! Layout works on the same representation for both conformance classes.
 //! Edit only XML names and attributes, preserving literal URLs and story text.
 use crate::xml_util::{
-    A_NS, C_NS, CDR_NS, PKG_REL_NS, R_NS, STRICT_BASE, STRICT_W_NS, W_NS, WP_NS, WP14_NS, WPG_NS,
-    WPS_NS, is_ns, property_attr, strict_namespace, universal_measure_in_points,
+    A_NS, C_NS, CDR_NS, PKG_REL_NS, R_NS, STRICT_BASE, STRICT_W_NS, W_NS, WP_NS, WP14_NS, WPC_NS,
+    WPG_NS, WPS_NS, is_ns, property_attr, strict_namespace, universal_measure_in_points,
 };
 use regex::Regex;
 use regex::bytes::Regex as BytesRegex;
@@ -68,9 +68,10 @@ pub(crate) fn normalize_part(name: &str, bytes: &mut Vec<u8>) -> bool {
             || WORD_SHAPE
                 .get_or_init(|| {
                     BytesRegex::new(&format!(
-                        r#"uri\s*=\s*["'](?:{}|{})["']"#,
+                        r#"uri\s*=\s*["'](?:{}|{}|{})["']"#,
                         regex::escape(WPS_NS),
                         regex::escape(WPG_NS),
+                        regex::escape(WPC_NS),
                     ))
                     .unwrap()
                 })
@@ -123,7 +124,12 @@ fn normalize_xml(xml: &str, word_xml: bool) -> Option<(String, bool)> {
         Vec::new()
     };
     let translated_strict = edits.iter().any(|(range, _)| xml[range.clone()].starts_with(STRICT_BASE));
-    let has_shapes = xml.contains(WPS_NS) || xml.contains(WPG_NS);
+    let has_shapes = xml.contains(WPS_NS)
+        || xml.contains(WPG_NS)
+        || xml.contains(":wsp")
+        || xml.contains("<wsp")
+        || xml.contains(":wgp")
+        || xml.contains("<wgp");
     if has_shapes {
         normalize_word_shapes(xml, &document, &mut edits);
     }
@@ -229,7 +235,12 @@ fn attribute_edits<'xml>(
                         .strip_prefix(STRICT_BASE)
                         .and_then(|value| value.strip_prefix("officeDocument/relationships/"))
                     {
-                        edits.push((attr.range_value(), Cow::Owned(format!("{R_NS}/{kind}"))));
+                        let mapped = match kind {
+                            "extendedProperties" => "extended-properties",
+                            "customProperties" => "custom-properties",
+                            other => other,
+                        };
+                        edits.push((attr.range_value(), Cow::Owned(format!("{R_NS}/{mapped}"))));
                     }
                 }
             }
@@ -247,7 +258,7 @@ fn attribute_edits<'xml>(
                 if matches!(
                     local,
                     "gapWidth" | "gapDepth" | "overlap" | "holeSize" | "hPercent" | "depthPercent"
-                        | "bubbleScale" | "lblOffset"
+                        | "bubbleScale" | "lblOffset" | "secondPieSize" | "thickness"
                 )
                     && let Some(attr) = node.attribute_node("val")
                     && let Some(value) = normalize_percent(attr.value(), 1.0)
@@ -305,7 +316,7 @@ fn attribute_edits<'xml>(
                     && parent.tag_name().namespace() == Some(STRICT_W_NS)
                     && matches!(
                         parent.tag_name().name(),
-                        "tblCellMar" | "tcMar" | "tblBorders" | "tcBorders" | "pBdr"
+                        "tblCellMar" | "tcMar" | "tblBorders" | "tcBorders" | "pBdr" | "pgBorders"
                     )
                 {
                     let canonical = if local == "start" { "left" } else { "right" };
@@ -483,11 +494,15 @@ fn normalize_word_shapes(
                 }
                 shapes.extend(data.children());
             }
-            Some(WPG_NS) => {
-                let mut groups: Vec<_> = data.children().filter(|node| is_word_group(*node)).collect();
+            Some(WPG_NS) | Some(WPC_NS) => {
+                let mut groups: Vec<_> = data
+                    .children()
+                    .filter(|node| is_word_group(*node) || node.tag_name().name() == "wpc")
+                    .collect();
                 while let Some(group) = groups.pop() {
                     let namespace = group.tag_name().namespace();
-                    if matches!(namespace, Some(STRICT_DRAWING_WP_NS | WP_NS)) {
+                    if is_word_group(group) && matches!(namespace, Some(STRICT_DRAWING_WP_NS | WP_NS))
+                    {
                         group_elements.push(group);
                         group_elements.extend(group.children().filter(|node| {
                             node.tag_name().namespace() == namespace
@@ -495,7 +510,7 @@ fn normalize_word_shapes(
                         }));
                     }
                     for child in group.children().filter(Node::is_element) {
-                        if is_word_group(child) {
+                        if is_word_group(child) || child.tag_name().name() == "wpc" {
                             groups.push(child);
                         } else if child.tag_name().name() == "wsp" {
                             if let Some((preset, geometry)) =
@@ -700,12 +715,12 @@ fn normalize_measure(node: Node, name: &str, value: &str) -> Option<String> {
         }) => 2.0,
         (
             "top" | "bottom" | "start" | "end" | "left" | "right" | "insideH" | "insideV"
-            | "between" | "bar" | "tl2br" | "tr2bl",
+            | "between" | "bar" | "bdr" | "tl2br" | "tr2bl",
             "sz",
         ) => 8.0,
         (
             "top" | "bottom" | "start" | "end" | "left" | "right" | "insideH" | "insideV"
-            | "between" | "bar" | "tl2br" | "tr2bl",
+            | "between" | "bar" | "bdr" | "tl2br" | "tr2bl",
             "space",
         ) => 1.0,
         ("pgSz", "w" | "h")
@@ -779,6 +794,7 @@ fn normalize_drawing_measure(element: &str, name: &str, value: &str) -> Option<S
     let is_emu_attr = matches!(
         (element, name),
         ("ext" | "chExt", "cx" | "cy")
+            | ("path", "w" | "h")
             | ("off" | "chOff" | "pt" | "pos", "x" | "y")
             | ("rect", "l" | "t" | "r" | "b")
             | ("arcTo", "wR" | "hR")
@@ -787,6 +803,8 @@ fn normalize_drawing_measure(element: &str, name: &str, value: &str) -> Option<S
             | ("glow" | "softEdge" | "blur", "rad")
             | ("bodyPr", "lIns" | "tIns" | "rIns" | "bIns" | "spcCol")
             | ("tile", "tx" | "ty")
+            | ("sp3d", "extrusionH" | "contourW" | "z")
+            | ("bevelT" | "bevelB", "w" | "h")
             | ("outerShdw" | "innerShdw" | "prstShdw" | "reflection", "dist" | "blurRad")
             | ("pPr" | "defPPr" | "lvl1pPr" | "lvl2pPr" | "lvl3pPr" | "lvl4pPr"
                 | "lvl5pPr" | "lvl6pPr" | "lvl7pPr" | "lvl8pPr" | "lvl9pPr",
@@ -862,6 +880,40 @@ pub(crate) fn alias_canonical_parts(parts: &mut HashMap<String, Vec<u8>>) {
             });
         if let Some(resolved) = source {
             alias_part(parts, &resolved, "word/document.xml");
+        }
+    }
+    const CANONICAL_PKG_PARTS: &[(&str, &str)] = &[
+        ("/extended-properties", "docProps/app.xml"),
+        ("/custom-properties", "docProps/custom.xml"),
+    ];
+    for &(suffix, canonical) in CANONICAL_PKG_PARTS {
+        if !parts.contains_key(canonical) {
+            if let Some(resolved) = find_target("_rels/.rels", "", suffix, parts) {
+                alias_part(parts, &resolved, canonical);
+            }
+        }
+    }
+    if !parts.contains_key("docProps/core.xml") {
+        if let Some(xml) = parts.get("_rels/.rels").and_then(|b| std::str::from_utf8(b).ok()) {
+            if let Ok(doc) = Document::parse(xml) {
+                if let Some(resolved) = doc.root_element().children().find_map(|rel| {
+                    if !is_ns(rel, PKG_REL_NS, "Relationship")
+                        || rel
+                            .attribute("TargetMode")
+                            .is_some_and(|mode| mode.eq_ignore_ascii_case("external"))
+                        || !rel
+                            .attribute("Type")
+                            .is_some_and(|uri| uri.ends_with("/metadata/core-properties"))
+                    {
+                        return None;
+                    }
+                    let target = rel.attribute("Target").filter(|t| !t.is_empty())?;
+                    let res = resolve_zip_target("", target);
+                    parts.contains_key(&res).then_some(res)
+                }) {
+                    alias_part(parts, &resolved, "docProps/core.xml");
+                }
+            }
         }
     }
 

@@ -1782,6 +1782,37 @@ fn wmf_to_svg_inner(data: &[u8], pure_rust_mode: bool) -> Option<Vec<u8>> {
                     }
                 }
             }
+            0x020D | 0x020E | 0x0412 => {
+                // META_SETVIEWPORTORG / META_SETVIEWPORTEXT / META_SCALEVIEWPORTEXT
+                used_extended = true;
+            }
+            0x0211 => {
+                // META_OFFSETWINDOWORG (dy, dx)
+                if body.len() >= 4 {
+                    used_extended = true;
+                    let dy = i16::from_le_bytes([body[0], body[1]]) as i32;
+                    let dx = i16::from_le_bytes([body[2], body[3]]) as i32;
+                    let (ox, oy) = win_org.unwrap_or((0, 0));
+                    win_org = Some((ox.saturating_add(dx), oy.saturating_add(dy)));
+                }
+            }
+            0x0410 => {
+                // META_SCALEWINDOWEXT (yDenom, yNum, xDenom, xNum)
+                if body.len() >= 8 {
+                    used_extended = true;
+                    let y_den = i16::from_le_bytes([body[0], body[1]]) as i32;
+                    let y_num = i16::from_le_bytes([body[2], body[3]]) as i32;
+                    let x_den = i16::from_le_bytes([body[4], body[5]]) as i32;
+                    let x_num = i16::from_le_bytes([body[6], body[7]]) as i32;
+                    if let Some((ex, ey)) = win_ext {
+                        let nex = if x_den != 0 { ex.saturating_mul(x_num) / x_den } else { ex };
+                        let ney = if y_den != 0 { ey.saturating_mul(y_num) / y_den } else { ey };
+                        if nex != 0 && ney != 0 {
+                            win_ext = Some((nex, ney));
+                        }
+                    }
+                }
+            }
             0x020B => {
                 // META_SETWINDOWORG (y, x)
                 if body.len() >= 4 {
@@ -1829,19 +1860,36 @@ fn wmf_to_svg_inner(data: &[u8], pure_rust_mode: bool) -> Option<Vec<u8>> {
                 ));
             }
             0x0127 => {
-                // META_RESTOREDC
-                if let Some((f, p, b, tc, bc, bm, pfm, ta, x, y, cl)) = saved_states.pop() {
-                    cur_font = f;
-                    cur_pen = p;
-                    cur_brush = b;
-                    text_color = tc;
-                    bk_color = bc;
-                    bk_mode = bm;
-                    poly_fill_mode = pfm;
-                    text_align = ta;
-                    cur_x = x;
-                    cur_y = y;
-                    cur_clip = cl;
+                // META_RESTOREDC (MS-WMF §2.3.5.10: nSavedDC < 0 relative, > 0 1-based)
+                let idx = if body.len() >= 2 {
+                    i16::from_le_bytes([body[0], body[1]]) as i32
+                } else {
+                    -1
+                };
+                let target = if idx < 0 {
+                    Some(saved_states.len().saturating_sub(idx.unsigned_abs() as usize))
+                } else if idx > 0 {
+                    Some(idx as usize - 1)
+                } else {
+                    None
+                };
+                if let Some(target) = target {
+                    if let Some((f, p, b, tc, bc, bm, pfm, ta, x, y, cl)) =
+                        saved_states.get(target).cloned()
+                    {
+                        cur_font = f;
+                        cur_pen = p;
+                        cur_brush = b;
+                        text_color = tc;
+                        bk_color = bc;
+                        bk_mode = bm;
+                        poly_fill_mode = pfm;
+                        text_align = ta;
+                        cur_x = x;
+                        cur_y = y;
+                        cur_clip = cl;
+                        saved_states.truncate(target);
+                    }
                 }
             }
             0x02FB => {
@@ -2043,6 +2091,62 @@ fn wmf_to_svg_inner(data: &[u8], pure_rust_mode: bool) -> Option<Vec<u8>> {
                         ),
                         cur_clip,
                     );
+                }
+            }
+            0x0817 | 0x0830 | 0x081A => {
+                // META_ARC / META_CHORD / META_PIE: (yEnd, xEnd, yStart, xStart, bottom, right, top, left)
+                if body.len() >= 16 {
+                    used_extended = true;
+                    let ey_r = i16::from_le_bytes([body[0], body[1]]) as f64;
+                    let ex_r = i16::from_le_bytes([body[2], body[3]]) as f64;
+                    let sy_r = i16::from_le_bytes([body[4], body[5]]) as f64;
+                    let sx_r = i16::from_le_bytes([body[6], body[7]]) as f64;
+                    let b = i16::from_le_bytes([body[8], body[9]]) as f64;
+                    let r = i16::from_le_bytes([body[10], body[11]]) as f64;
+                    let t = i16::from_le_bytes([body[12], body[13]]) as f64;
+                    let l = i16::from_le_bytes([body[14], body[15]]) as f64;
+                    let cx = (l + r) * 0.5;
+                    let cy = (t + b) * 0.5;
+                    let rx = (r - l).abs() * 0.5;
+                    let ry = (b - t).abs() * 0.5;
+                    if rx > 0.0 && ry > 0.0 {
+                        let a1 = ((sy_r - cy) / ry).atan2((sx_r - cx) / rx);
+                        let a2 = ((ey_r - cy) / ry).atan2((ex_r - cx) / rx);
+                        let x1 = cx + rx * a1.cos();
+                        let y1 = cy + ry * a1.sin();
+                        let x2 = cx + rx * a2.cos();
+                        let y2 = cy + ry * a2.sin();
+                        let mut sweep = a1 - a2;
+                        if sweep <= 0.0 {
+                            sweep += std::f64::consts::TAU;
+                        }
+                        let large = if sweep > std::f64::consts::PI { 1 } else { 0 };
+                        let d = match rfn {
+                            0x081A => format!(
+                                "M{cx:.2} {cy:.2} L{x1:.2} {y1:.2} A{rx:.2} {ry:.2} 0 {large} 0 {x2:.2} {y2:.2} Z"
+                            ),
+                            0x0830 => format!(
+                                "M{x1:.2} {y1:.2} A{rx:.2} {ry:.2} 0 {large} 0 {x2:.2} {y2:.2} Z"
+                            ),
+                            _ => format!(
+                                "M{x1:.2} {y1:.2} A{rx:.2} {ry:.2} 0 {large} 0 {x2:.2} {y2:.2}"
+                            ),
+                        };
+                        let stroke = if cur_pen.style == 5 { "none" } else { &cur_pen.color };
+                        let fill = if rfn == 0x0817 || cur_brush.style == 1 {
+                            "none"
+                        } else {
+                            &cur_brush.color
+                        };
+                        let sw = cur_pen.width.abs().max(1);
+                        push_elem(
+                            &mut elems,
+                            format!(
+                                "<path d=\"{d}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"/>"
+                            ),
+                            cur_clip,
+                        );
+                    }
                 }
             }
             0x041B | 0x0418 | 0x061C => {
@@ -3066,6 +3170,54 @@ struct EmfDcState {
     cur_y: i32,
     clip: Option<usize>,
     palette: Option<u32>,
+    arc_dir_cw: bool,
+}
+
+/// Appends an elliptical arc to an SVG path using affine-invariant cubic Bezier segments
+/// (each spanning <= pi/2), allowing exact rendering under arbitrary `device_xf` matrices.
+#[allow(clippy::too_many_arguments)]
+fn append_ellipse_arc_bezier(
+    path_buf: &mut String,
+    device_xf: [f64; 6],
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    start_angle: f64,
+    signed_sweep: f64,
+    move_to_start: bool,
+) {
+    let apply = |x: f64, y: f64| -> (f64, f64) {
+        (
+            device_xf[0] * x + device_xf[2] * y + device_xf[4],
+            device_xf[1] * x + device_xf[3] * y + device_xf[5],
+        )
+    };
+    let steps = ((signed_sweep.abs() / std::f64::consts::FRAC_PI_2).ceil() as usize).clamp(1, 8);
+    let dt = signed_sweep / (steps as f64);
+    let k = (4.0 / 3.0) * (dt * 0.25).tan();
+    let (sx, sy) = apply(cx + rx * start_angle.cos(), cy + ry * start_angle.sin());
+    if move_to_start {
+        path_buf.push_str(&format!(" M{sx:.2} {sy:.2}"));
+    } else {
+        path_buf.push_str(&format!(" L{sx:.2} {sy:.2}"));
+    }
+    for i in 0..steps {
+        let t0 = start_angle + dt * (i as f64);
+        let t1 = t0 + dt;
+        let (c0, s0) = (t0.cos(), t0.sin());
+        let (c1, s1) = (t1.cos(), t1.sin());
+        let p1x = cx + rx * (c0 - k * s0);
+        let p1y = cy + ry * (s0 + k * c0);
+        let p2x = cx + rx * (c1 + k * s1);
+        let p2y = cy + ry * (s1 - k * c1);
+        let p3x = cx + rx * c1;
+        let p3y = cy + ry * s1;
+        let (d1x, d1y) = apply(p1x, p1y);
+        let (d2x, d2y) = apply(p2x, p2y);
+        let (d3x, d3y) = apply(p3x, p3y);
+        path_buf.push_str(&format!(" C{d1x:.2} {d1y:.2} {d2x:.2} {d2y:.2} {d3x:.2} {d3y:.2}"));
+    }
 }
 
 fn bitblt_dib_image(rec: &[u8]) -> Option<String> {
@@ -3525,6 +3677,7 @@ fn emf_to_svg_inner(data: &[u8], allow_gdi_png: bool) -> Option<Vec<u8>> {
     let mut cur_poly_fill_mode: u32 = 1; // ALTERNATE
     let mut cur_x: i32 = 0;
     let mut cur_y: i32 = 0;
+    let mut arc_dir_cw = false;
     // MS-EMF §2.2.28 XFORM: [m11, m12, m21, m22, dx, dy], где
     // x' = m11*x + m21*y + dx, y' = m12*x + m22*y + dy.
     let mut xf: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -3756,6 +3909,7 @@ fn emf_to_svg_inner(data: &[u8], allow_gdi_png: bool) -> Option<Vec<u8>> {
                     cur_y,
                     clip: cur_clip,
                     palette: cur_palette,
+                    arc_dir_cw,
                 });
             }
             34 if rs >= 12 => {
@@ -3784,6 +3938,7 @@ fn emf_to_svg_inner(data: &[u8], allow_gdi_png: bool) -> Option<Vec<u8>> {
                         cur_y = saved.cur_y;
                         cur_clip = saved.clip;
                         cur_palette = saved.palette;
+                        arc_dir_cw = saved.arc_dir_cw;
                         dc_stack.truncate(target);
                     }
                 }
@@ -3931,13 +4086,97 @@ fn emf_to_svg_inner(data: &[u8], allow_gdi_png: bool) -> Option<Vec<u8>> {
                 let w = (r - l).abs();
                 let h = (b - t).abs();
                 if in_path {
-                    let (x1, y1) = apply_xf(device_xf, x as f64, y as f64);
-                    let (x2, y2) = apply_xf(device_xf, (x + w) as f64, y as f64);
-                    let (x3, y3) = apply_xf(device_xf, (x + w) as f64, (y + h) as f64);
-                    let (x4, y4) = apply_xf(device_xf, x as f64, (y + h) as f64);
-                    path_buf.push_str(&format!(
-                        " M{x1:.2} {y1:.2} L{x2:.2} {y2:.2} L{x3:.2} {y3:.2} L{x4:.2} {y4:.2} Z"
-                    ));
+                    if rt == 42 && w > 0 && h > 0 {
+                        let cx = x as f64 + w as f64 * 0.5;
+                        let cy = y as f64 + h as f64 * 0.5;
+                        append_ellipse_arc_bezier(
+                            &mut path_buf,
+                            device_xf,
+                            cx,
+                            cy,
+                            w as f64 * 0.5,
+                            h as f64 * 0.5,
+                            0.0,
+                            std::f64::consts::TAU,
+                            true,
+                        );
+                        path_buf.push_str(" Z");
+                    } else if rt == 44 && rs >= 32 && w > 0 && h > 0 {
+                        let rw = (i32::from_le_bytes(rec[24..28].try_into().unwrap()).abs() as f64 * 0.5)
+                            .min(w as f64 * 0.5);
+                        let rh = (i32::from_le_bytes(rec[28..32].try_into().unwrap()).abs() as f64 * 0.5)
+                            .min(h as f64 * 0.5);
+                        if rw > 0.0 && rh > 0.0 {
+                            let x0 = x as f64;
+                            let y0 = y as f64;
+                            let x1 = (x + w) as f64;
+                            let y1 = (y + h) as f64;
+                            // Top-right -> bottom-right -> bottom-left -> top-left corners
+                            let (sx, sy) = apply_xf(device_xf, x0 + rw, y0);
+                            path_buf.push_str(&format!(" M{sx:.2} {sy:.2}"));
+                            append_ellipse_arc_bezier(
+                                &mut path_buf,
+                                device_xf,
+                                x1 - rw,
+                                y0 + rh,
+                                rw,
+                                rh,
+                                -std::f64::consts::FRAC_PI_2,
+                                std::f64::consts::FRAC_PI_2,
+                                false,
+                            );
+                            append_ellipse_arc_bezier(
+                                &mut path_buf,
+                                device_xf,
+                                x1 - rw,
+                                y1 - rh,
+                                rw,
+                                rh,
+                                0.0,
+                                std::f64::consts::FRAC_PI_2,
+                                false,
+                            );
+                            append_ellipse_arc_bezier(
+                                &mut path_buf,
+                                device_xf,
+                                x0 + rw,
+                                y1 - rh,
+                                rw,
+                                rh,
+                                std::f64::consts::FRAC_PI_2,
+                                std::f64::consts::FRAC_PI_2,
+                                false,
+                            );
+                            append_ellipse_arc_bezier(
+                                &mut path_buf,
+                                device_xf,
+                                x0 + rw,
+                                y0 + rh,
+                                rw,
+                                rh,
+                                std::f64::consts::PI,
+                                std::f64::consts::FRAC_PI_2,
+                                false,
+                            );
+                            path_buf.push_str(" Z");
+                        } else {
+                            let (x1, y1) = apply_xf(device_xf, x as f64, y as f64);
+                            let (x2, y2) = apply_xf(device_xf, (x + w) as f64, y as f64);
+                            let (x3, y3) = apply_xf(device_xf, (x + w) as f64, (y + h) as f64);
+                            let (x4, y4) = apply_xf(device_xf, x as f64, (y + h) as f64);
+                            path_buf.push_str(&format!(
+                                " M{x1:.2} {y1:.2} L{x2:.2} {y2:.2} L{x3:.2} {y3:.2} L{x4:.2} {y4:.2} Z"
+                            ));
+                        }
+                    } else {
+                        let (x1, y1) = apply_xf(device_xf, x as f64, y as f64);
+                        let (x2, y2) = apply_xf(device_xf, (x + w) as f64, y as f64);
+                        let (x3, y3) = apply_xf(device_xf, (x + w) as f64, (y + h) as f64);
+                        let (x4, y4) = apply_xf(device_xf, x as f64, (y + h) as f64);
+                        path_buf.push_str(&format!(
+                            " M{x1:.2} {y1:.2} L{x2:.2} {y2:.2} L{x3:.2} {y3:.2} L{x4:.2} {y4:.2} Z"
+                        ));
+                    }
                     path_has_sub = false;
                 } else {
                     let fill = cur_brush.fill_attr();
@@ -3966,8 +4205,12 @@ fn emf_to_svg_inner(data: &[u8], allow_gdi_png: bool) -> Option<Vec<u8>> {
                     }
                 }
             }
-            45 | 46 | 47 if rs >= 40 => {
-                // EMR_ARC / EMR_CHORD / EMR_PIE
+            57 if rs >= 12 => {
+                // EMR_SETARCDIRECTION (AD_COUNTERCLOCKWISE = 1, AD_CLOCKWISE = 2)
+                arc_dir_cw = u32::from_le_bytes(rec[8..12].try_into().unwrap()) == 2;
+            }
+            45 | 46 | 47 | 55 if rs >= 40 => {
+                // EMR_ARC (45) / EMR_CHORD (46) / EMR_PIE (47) / EMR_ARCTO (55)
                 let l = i32::from_le_bytes(rec[8..12].try_into().unwrap()) as f64;
                 let t = i32::from_le_bytes(rec[12..16].try_into().unwrap()) as f64;
                 let r = i32::from_le_bytes(rec[16..20].try_into().unwrap()) as f64;
@@ -3981,26 +4224,227 @@ fn emf_to_svg_inner(data: &[u8], allow_gdi_png: bool) -> Option<Vec<u8>> {
                 let rx = (r - l).abs() * 0.5;
                 let ry = (b - t).abs() * 0.5;
                 if rx > 0.0 && ry > 0.0 {
-                    let a1 = (sy_r - cy).atan2(sx_r - cx);
-                    let a2 = (ey_r - cy).atan2(ex_r - cx);
+                    let a1 = ((sy_r - cy) / ry).atan2((sx_r - cx) / rx);
+                    let a2 = ((ey_r - cy) / ry).atan2((ex_r - cx) / rx);
                     let x1 = cx + rx * a1.cos();
                     let y1 = cy + ry * a1.sin();
                     let x2 = cx + rx * a2.cos();
                     let y2 = cy + ry * a2.sin();
-                    let mut sweep = a1 - a2; // GDI default counterclockwise in y-down
+                    let (mut sweep, svg_sweep, signed_sweep_sign) = if arc_dir_cw {
+                        (a2 - a1, 1u8, 1.0)
+                    } else {
+                        (a1 - a2, 0u8, -1.0)
+                    };
                     if sweep <= 0.0 {
                         sweep += std::f64::consts::TAU;
                     }
                     let large = if sweep > std::f64::consts::PI { 1 } else { 0 };
-                    let d = match rt {
-                        47 => format!("M{cx:.2} {cy:.2} L{x1:.2} {y1:.2} A{rx:.2} {ry:.2} 0 {large} 0 {x2:.2} {y2:.2} Z"),
-                        46 => format!("M{x1:.2} {y1:.2} A{rx:.2} {ry:.2} 0 {large} 0 {x2:.2} {y2:.2} Z"),
-                        _ => format!("M{x1:.2} {y1:.2} A{rx:.2} {ry:.2} 0 {large} 0 {x2:.2} {y2:.2}"),
+                    if in_path {
+                        if rt == 47 {
+                            let (dcx, dcy) = apply_xf(device_xf, cx, cy);
+                            path_buf.push_str(&format!(" M{dcx:.2} {dcy:.2}"));
+                            append_ellipse_arc_bezier(
+                                &mut path_buf,
+                                device_xf,
+                                cx,
+                                cy,
+                                rx,
+                                ry,
+                                a1,
+                                signed_sweep_sign * sweep,
+                                false,
+                            );
+                            path_buf.push_str(" Z");
+                            path_has_sub = false;
+                        } else if rt == 55 {
+                            if !path_has_sub {
+                                let (scx, scy) = apply_xf(device_xf, cur_x as f64, cur_y as f64);
+                                path_buf.push_str(&format!(" M{scx:.2} {scy:.2}"));
+                                path_has_sub = true;
+                                path_sub_start = Some((cur_x, cur_y));
+                            }
+                            append_ellipse_arc_bezier(
+                                &mut path_buf,
+                                device_xf,
+                                cx,
+                                cy,
+                                rx,
+                                ry,
+                                a1,
+                                signed_sweep_sign * sweep,
+                                false,
+                            );
+                        } else {
+                            append_ellipse_arc_bezier(
+                                &mut path_buf,
+                                device_xf,
+                                cx,
+                                cy,
+                                rx,
+                                ry,
+                                a1,
+                                signed_sweep_sign * sweep,
+                                true,
+                            );
+                            if rt == 46 {
+                                path_buf.push_str(" Z");
+                                path_has_sub = false;
+                            } else {
+                                path_has_sub = true;
+                                path_sub_start = Some((x1.round() as i32, y1.round() as i32));
+                            }
+                        }
+                    } else {
+                        let d = match rt {
+                            47 => format!(
+                                "M{cx:.2} {cy:.2} L{x1:.2} {y1:.2} A{rx:.2} {ry:.2} 0 {large} {svg_sweep} {x2:.2} {y2:.2} Z"
+                            ),
+                            46 => format!(
+                                "M{x1:.2} {y1:.2} A{rx:.2} {ry:.2} 0 {large} {svg_sweep} {x2:.2} {y2:.2} Z"
+                            ),
+                            55 => format!(
+                                "M{cur_x} {cur_y} L{x1:.2} {y1:.2} A{rx:.2} {ry:.2} 0 {large} {svg_sweep} {x2:.2} {y2:.2}"
+                            ),
+                            _ => format!(
+                                "M{x1:.2} {y1:.2} A{rx:.2} {ry:.2} 0 {large} {svg_sweep} {x2:.2} {y2:.2}"
+                            ),
+                        };
+                        let fill = if matches!(rt, 45 | 55) {
+                            "none"
+                        } else {
+                            cur_brush.fill_attr()
+                        };
+                        let stroke = cur_pen.stroke_attrs(dev_scale, false);
+                        let elem = format!("<path d=\"{d}\" fill=\"{fill}\" {stroke}/>");
+                        push_drawn(&mut draw_elems, elem, device_xf, true, cur_clip);
+                    }
+                    if rt == 55 {
+                        cur_x = x2.round() as i32;
+                        cur_y = y2.round() as i32;
+                    }
+                }
+            }
+            56 | 92 if rs >= 28 => {
+                // EMR_POLYDRAW (56, 32-bit) / EMR_POLYDRAW16 (92, 16-bit)
+                let is16 = rt == 92;
+                let stride = if is16 { 4usize } else { 8usize };
+                let cnt = u32::from_le_bytes(rec[24..28].try_into().unwrap()) as usize;
+                let types_off = 28usize.saturating_add(cnt.saturating_mul(stride));
+                if cnt >= 1 && types_off.saturating_add(cnt) <= rs {
+                    let read_pt = |k: usize| -> (i32, i32) {
+                        let o = 28 + k * stride;
+                        if is16 {
+                            (
+                                i16::from_le_bytes([rec[o], rec[o + 1]]) as i32,
+                                i16::from_le_bytes([rec[o + 2], rec[o + 3]]) as i32,
+                            )
+                        } else {
+                            (
+                                i32::from_le_bytes(rec[o..o + 4].try_into().unwrap()),
+                                i32::from_le_bytes(rec[o + 4..o + 8].try_into().unwrap()),
+                            )
+                        }
                     };
-                    let fill = if rt == 45 { "none" } else { cur_brush.fill_attr() };
-                    let stroke = cur_pen.stroke_attrs(dev_scale, false);
-                    let elem = format!("<path d=\"{d}\" fill=\"{fill}\" {stroke}/>");
-                    push_drawn(&mut draw_elems, elem, device_xf, true, cur_clip);
+                    let mut local_d = String::new();
+                    let mut k = 0usize;
+                    while k < cnt {
+                        let ty = rec[types_off + k];
+                        let kind = ty & !0x01;
+                        let close = (ty & 0x01) != 0;
+                        match kind {
+                            0x06 => {
+                                // PT_MOVETO
+                                let (px, py) = read_pt(k);
+                                if in_path {
+                                    let (dx, dy) = apply_xf(device_xf, px as f64, py as f64);
+                                    path_buf.push_str(&format!(" M{dx:.2} {dy:.2}"));
+                                    path_has_sub = true;
+                                    path_sub_start = Some((px, py));
+                                } else {
+                                    local_d.push_str(&format!(" M{px} {py}"));
+                                }
+                                cur_x = px;
+                                cur_y = py;
+                                k += 1;
+                            }
+                            0x02 => {
+                                // PT_LINETO
+                                let (px, py) = read_pt(k);
+                                if in_path {
+                                    if !path_has_sub {
+                                        let (sx, sy) = apply_xf(device_xf, cur_x as f64, cur_y as f64);
+                                        path_buf.push_str(&format!(" M{sx:.2} {sy:.2}"));
+                                        path_has_sub = true;
+                                        path_sub_start = Some((cur_x, cur_y));
+                                    }
+                                    let (dx, dy) = apply_xf(device_xf, px as f64, py as f64);
+                                    path_buf.push_str(&format!(" L{dx:.2} {dy:.2}"));
+                                    if close {
+                                        path_buf.push_str(" Z");
+                                        path_has_sub = false;
+                                    }
+                                } else {
+                                    if local_d.is_empty() {
+                                        local_d.push_str(&format!(" M{cur_x} {cur_y}"));
+                                    }
+                                    local_d.push_str(&format!(" L{px} {py}"));
+                                    if close {
+                                        local_d.push_str(" Z");
+                                    }
+                                }
+                                cur_x = px;
+                                cur_y = py;
+                                k += 1;
+                            }
+                            0x04 if k + 2 < cnt => {
+                                // PT_BEZIERTO (3 points; PT_CLOSEFIGURE sits on the 3rd byte)
+                                let (x1, y1) = read_pt(k);
+                                let (x2, y2) = read_pt(k + 1);
+                                let (x3, y3) = read_pt(k + 2);
+                                let close_bez = (rec[types_off + k + 2] & 0x01) != 0;
+                                if in_path {
+                                    if !path_has_sub {
+                                        let (sx, sy) = apply_xf(device_xf, cur_x as f64, cur_y as f64);
+                                        path_buf.push_str(&format!(" M{sx:.2} {sy:.2}"));
+                                        path_has_sub = true;
+                                        path_sub_start = Some((cur_x, cur_y));
+                                    }
+                                    let (d1x, d1y) = apply_xf(device_xf, x1 as f64, y1 as f64);
+                                    let (d2x, d2y) = apply_xf(device_xf, x2 as f64, y2 as f64);
+                                    let (d3x, d3y) = apply_xf(device_xf, x3 as f64, y3 as f64);
+                                    path_buf.push_str(&format!(
+                                        " C{d1x:.2} {d1y:.2} {d2x:.2} {d2y:.2} {d3x:.2} {d3y:.2}"
+                                    ));
+                                    if close_bez {
+                                        path_buf.push_str(" Z");
+                                        path_has_sub = false;
+                                    }
+                                } else {
+                                    if local_d.is_empty() {
+                                        local_d.push_str(&format!(" M{cur_x} {cur_y}"));
+                                    }
+                                    local_d.push_str(&format!(" C{x1} {y1} {x2} {y2} {x3} {y3}"));
+                                    if close_bez {
+                                        local_d.push_str(" Z");
+                                    }
+                                }
+                                cur_x = x3;
+                                cur_y = y3;
+                                k += 3;
+                            }
+                            _ => {
+                                k += 1;
+                            }
+                        }
+                    }
+                    if !in_path && !local_d.is_empty() && !cur_pen.is_null() {
+                        let stroke = cur_pen.stroke_attrs(dev_scale, false);
+                        let elem = format!(
+                            "<path d=\"{}\" fill=\"none\" {stroke}/>",
+                            local_d.trim()
+                        );
+                        push_drawn(&mut draw_elems, elem, device_xf, true, cur_clip);
+                    }
                 }
             }
             2 | 3 | 4 | 5 | 6 | 85 | 86 | 87 | 88 | 89 if rs >= 28 => {
@@ -4818,9 +5262,18 @@ fn emf_to_svg_inner(data: &[u8], allow_gdi_png: bool) -> Option<Vec<u8>> {
                         }
                         s
                     } else {
-                        rec[off_str..off_str + nch]
+                        let raw_bytes = &rec[off_str..off_str + nch];
+                        let use_cp1252 = cur_font.charset == 0
+                            && !raw_bytes.windows(2).any(|w| w[0] >= 0xC0 && w[1] >= 0xC0);
+                        raw_bytes
                             .iter()
-                            .map(|&b| decode_cp1251_byte(b))
+                            .map(|&b| {
+                                if use_cp1252 {
+                                    decode_cp1252_byte(b)
+                                } else {
+                                    decode_cp1251_byte(b)
+                                }
+                            })
                             .collect()
                     };
 
@@ -6215,5 +6668,116 @@ mod tests {
         let svg = String::from_utf8(emf_to_svg_inner(&emf, false).expect("EMF must render")).unwrap();
         // tx = 10 - (-5) = 15.0; ty = 20 - (-10) = 30.0; sy = 30.0 + 16.0 * 0.89 = 44.24 -> 44.2
         assert!(svg.contains("x=\"15.0\" y=\"44.2\""), "expected MM_TEXT origin + 0.89em TA_TOP: {svg}");
+    }
+
+    #[test]
+    fn emf_parametric_arc_direction_path_curves_polydraw_and_cp1252_text() {
+        let rec = |rt: u32, body: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + body.len());
+            out.extend_from_slice(&rt.to_le_bytes());
+            out.extend_from_slice(&((8 + body.len()) as u32).to_le_bytes());
+            out.extend_from_slice(body);
+            out
+        };
+        let mut header = vec![0u8; 88];
+        header[0..4].copy_from_slice(&1u32.to_le_bytes());
+        header[4..8].copy_from_slice(&88u32.to_le_bytes());
+        header[16..20].copy_from_slice(&300i32.to_le_bytes());
+        header[20..24].copy_from_slice(&200i32.to_le_bytes());
+        header[32..36].copy_from_slice(&3000i32.to_le_bytes());
+        header[36..40].copy_from_slice(&2000i32.to_le_bytes());
+        header[40..44].copy_from_slice(&0x464D_4520u32.to_le_bytes());
+
+        // EMR_SAVEDC (33), EMR_SETARCDIRECTION (57) = AD_CLOCKWISE (2),
+        // EMR_ARC (45) on a 200x100 non-circular ellipse (0,0)-(200,100), start=(200,50) end=(100,100)
+        let mut arc_body = Vec::new();
+        for v in [0i32, 0, 200, 100, 200, 50, 100, 100] {
+            arc_body.extend_from_slice(&v.to_le_bytes());
+        }
+        // EMR_BEGINPATH (59), EMR_ELLIPSE (42) (10,10)-(110,90), EMR_ENDPATH (60), EMR_STROKEPATH (64)
+        let mut ell_body = Vec::new();
+        for v in [10i32, 10, 110, 90] {
+            ell_body.extend_from_slice(&v.to_le_bytes());
+        }
+        // EMR_POLYDRAW16 (92): 2 points PT_MOVETO (0,0) -> PT_LINETO (80,40)
+        let mut pd = vec![0u8; 20 + 2 * 4 + 4];
+        pd[16..20].copy_from_slice(&2u32.to_le_bytes());
+        pd[20..22].copy_from_slice(&5i16.to_le_bytes());
+        pd[22..24].copy_from_slice(&5i16.to_le_bytes());
+        pd[24..26].copy_from_slice(&80i16.to_le_bytes());
+        pd[26..28].copy_from_slice(&40i16.to_le_bytes());
+        pd[28] = 0x06; // PT_MOVETO
+        pd[29] = 0x02; // PT_LINETO
+        // EMR_EXTTEXTOUTA (83) with CP1252 "caf\xE9" (charset=0 default)
+        let mut txt_a = vec![0u8; 68 + 4];
+        txt_a[28..32].copy_from_slice(&12i32.to_le_bytes());
+        txt_a[32..36].copy_from_slice(&24i32.to_le_bytes());
+        txt_a[36..40].copy_from_slice(&4u32.to_le_bytes());
+        txt_a[40..44].copy_from_slice(&76u32.to_le_bytes());
+        txt_a[68..72].copy_from_slice(b"caf\xE9");
+
+        let emf = [
+            header,
+            rec(33, &[]),
+            rec(57, &2u32.to_le_bytes()),
+            rec(45, &arc_body),
+            rec(34, &(-1i32).to_le_bytes()),
+            rec(59, &[]),
+            rec(42, &ell_body),
+            rec(60, &[]),
+            rec(64, &[0u8; 16]),
+            rec(92, &pd),
+            rec(83, &txt_a),
+            rec(14, &[0u8; 12]),
+        ]
+        .concat();
+        let svg = String::from_utf8(emf_to_svg_inner(&emf, false).expect("EMF must render")).unwrap();
+        assert!(svg.contains("A100.00 50.00 0 0 1 100.00 100.00"), "expected CW arc sweep=1: {svg}");
+        assert!(svg.contains("C110.00 "), "expected cubic Bezier curve for path ellipse: {svg}");
+        assert!(svg.contains("M5 5 L80 40"), "expected PolyDraw16 path: {svg}");
+        assert!(svg.contains("café"), "expected CP1252 decoding for ANSI ExtTextOutA: {svg}");
+    }
+
+    #[test]
+    fn wmf_arc_chord_pie_restoredc_and_window_ops_render_svg() {
+        let wmf_rec = |rfn: u16, words: &[u16]| -> Vec<u8> {
+            let sz_words = (3 + words.len()) as u32;
+            let mut out = Vec::with_capacity((sz_words as usize) * 2);
+            out.extend_from_slice(&sz_words.to_le_bytes());
+            out.extend_from_slice(&rfn.to_le_bytes());
+            for &w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+        let mut hdr = vec![0u8; 18];
+        hdr[0..2].copy_from_slice(&1u16.to_le_bytes()); // mtType = memory
+        hdr[2..4].copy_from_slice(&9u16.to_le_bytes()); // mtHeaderSize = 9 words
+        hdr[4..6].copy_from_slice(&0x0300u16.to_le_bytes()); // mtVersion
+
+        // SetWindowOrg (0,0), SetWindowExt (100,200), OffsetWindowOrg (dy=10, dx=5),
+        // ScaleWindowExt (yDen=1, yNum=2, xDen=1, xNum=2), SaveDC x2, RestoreDC(-2),
+        // META_PIE (0x081A): yEnd=50, xEnd=100, yStart=0, xStart=50, bottom=100, right=100, top=0, left=0
+        let mut wmf = [
+            hdr,
+            wmf_rec(0x020B, &[0, 0]),
+            wmf_rec(0x020C, &[100, 200]),
+            wmf_rec(0x0211, &[10, 5]),
+            wmf_rec(0x0410, &[1, 2, 1, 2]),
+            wmf_rec(0x020D, &[0, 0]),
+            wmf_rec(0x001E, &[]),
+            wmf_rec(0x001E, &[]),
+            wmf_rec(0x0127, &[(-2i16) as u16]),
+            wmf_rec(0x081A, &[50, 100, 0, 50, 100, 100, 0, 0]),
+            wmf_rec(0x0000, &[]),
+        ]
+        .concat();
+        let total_words = (wmf.len() / 2) as u32;
+        wmf[6..10].copy_from_slice(&total_words.to_le_bytes());
+
+        let svg = String::from_utf8(wmf_to_svg_inner(&wmf, true).expect("WMF must render in pure-rust"))
+            .unwrap();
+        assert!(svg.contains("viewBox=\"5 10 400 200\""), "expected offset+scaled viewBox: {svg}");
+        assert!(svg.contains("<path d=\"M50.00 50.00 L50.00 0.00 A50.00 50.00"), "expected META_PIE path: {svg}");
     }
 }

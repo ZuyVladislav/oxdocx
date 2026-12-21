@@ -14,16 +14,42 @@ use crate::metrics::{
 };
 use crate::numbering::{MarkerAlign, NumberingEngine, clean_bullet};
 use crate::styles::{
-    BorderDef, PPr, ParaBorder, RPr, StyleResolver, extract_borders, extract_cell_mar,
-    shading_fill,
+    BorderDef, PPr, ParaBorder, RPr, RPrPatch, StyleResolver, extract_borders, extract_cell_mar,
+    parse_border_node, resolve_theme_color, shading_clears_background, shading_fill, table_regions,
 };
 use crate::xml_util::{
-    A_NS, C_NS, DGM_NS, M_NS, R_NS, V_NS, W_NS, WP_NS, alternate_content_branch, attr_ns, attr_w,
-    child_ns, child_w, desc_ns, int_attr, is_ns, is_w, iter_text, onoff, parse_color,
+    A_NS, C_NS, DGM_NS, M_NS, MC_NS, O_NS, R_NS, V_NS, W_NS, WP_NS, WP14_NS,
+    alternate_content_branch, attr_ns, attr_w, child_ns, child_w, desc_ns, drawing_percentage,
+    int_attr, is_ns, is_w, iter_text, onoff, parse_color, universal_measure_in_points,
 };
 
 const W14_NS: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+const WNE_NS: &str = "http://schemas.microsoft.com/office/word/2006/wordml";
 const SVG_NS: &str = "http://schemas.microsoft.com/office/drawing/2016/SVG/main";
+
+fn is_txbx_content(node: Node) -> bool {
+    is_w(node, "txbxContent") || is_ns(node, WNE_NS, "txbxContent")
+}
+
+fn find_txbx_content<'a, 'input>(root: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
+    root.descendants().find(|n| is_txbx_content(*n))
+}
+
+fn anchor_child_wp<'a, 'input>(anchor: Node<'a, 'input>, local: &str) -> Option<Node<'a, 'input>> {
+    for ch in anchor.children().filter(|c| c.is_element()) {
+        if is_ns(ch, WP_NS, local) {
+            return Some(ch);
+        }
+        if is_ns(ch, MC_NS, "AlternateContent") {
+            if let Some(branch) = alternate_content_branch(ch) {
+                if let Some(found) = child_ns(branch, WP_NS, local) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
 
 use super::ir::*;
 
@@ -46,12 +72,25 @@ fn extract_docx_reader_to_ir(
     let (mut parts, warnings) = read_zip_parts(reader)?;
 
     crate::strict_ooxml::alias_canonical_parts(&mut parts);
+    let mut strict_document = false;
     for (name, bytes) in &mut parts {
         if name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".xml") {
-            crate::strict_ooxml::normalize_part(name, bytes);
+            let translated = crate::strict_ooxml::normalize_part(name, bytes);
+            if name == "word/document.xml" && translated {
+                strict_document = true;
+            }
         }
     }
     alias_document_rels_targets(&mut parts);
+    if !strict_document
+        && let Some(raw_doc) = parts.get("word/document.xml")
+        && let Ok(txt) = std::str::from_utf8(raw_doc)
+        && let Ok(doc) = Document::parse(txt)
+        && attr_w(doc.root_element(), "conformance")
+            .is_some_and(|v| v.eq_ignore_ascii_case("strict"))
+    {
+        strict_document = true;
+    }
 
     crate::bidi::complex_theme::resolve_cross_slot_themes(&mut parts);
     let margin_comments = crate::revisions::prepare_parts(&mut parts, opts.revisions, opts.comments);
@@ -68,25 +107,42 @@ fn extract_docx_reader_to_ir(
     let metadata = parse_core_metadata(&parts);
     let font_table_fallbacks = parse_font_table_fallbacks(&parts);
     let mirror_indent_styles = parse_mirror_indent_styles(&parts);
+    let frame_pr_styles = parse_frame_pr_styles(&parts);
+    let eff_compatibility_mode = if strict_document && !styles.settings.has_explicit_compatibility_mode {
+        15
+    } else {
+        styles.settings.compatibility_mode
+    };
     let settings = WordLayoutSettings {
-        compatibility_mode: styles.settings.compatibility_mode,
+        compatibility_mode: eff_compatibility_mode,
+        has_settings_xml: styles.settings.has_settings_xml || !parts.contains_key("_rels/.rels"),
         auto_hyphenation: styles.settings.auto_hyphenation,
         hyphenation_zone_pt: styles.settings.hyphenation_zone_pt,
         default_tab_stop_pt: styles.settings.default_tab_stop_pt,
+        skip_hanging_numbering_tab: styles.settings.skip_hanging_numbering_tab,
+        no_tab_hang_ind: styles.settings.no_tab_hang_ind,
         dont_use_html_autospacing: styles.settings.dont_use_html_autospacing,
         even_and_odd_headers: styles.settings.even_and_odd_headers,
         mirror_margins: styles.settings.mirror_margins,
         no_column_balance: parse_no_column_balance(&parts),
+        footnote_columns: parse_footnote_columns(&parts),
+        footnote_layout_like_ww8: parse_footnote_layout_like_ww8(&parts),
         use_fe_layout: styles.settings.use_fe_layout,
         adjust_line_height_in_table: styles.settings.adjust_line_height_in_table,
         do_not_flip_mirror_indents: parse_do_not_flip_mirror_indents(&parts),
         compress_cjk_punctuation: styles.settings.compress_cjk_punctuation,
+        compress_cjk_kana: styles.settings.compress_cjk_kana,
+        no_punctuation_kerning: styles.settings.no_punctuation_kerning,
         theme_east_asia_is_ja: styles
             .settings
             .theme_east_asia_language
             .as_deref()
             .and_then(|tag| tag.split(['-', '_']).next())
             .is_some_and(|lang| lang.eq_ignore_ascii_case("ja")),
+        borders_do_not_surround_header: styles.settings.borders_do_not_surround_header,
+        borders_do_not_surround_footer: styles.settings.borders_do_not_surround_footer,
+        suppress_top_spacing: styles.settings.suppress_top_spacing,
+        suppress_bottom_spacing: styles.settings.suppress_bottom_spacing,
     };
 
     let kashida_styles = crate::bidi::kashida::KashidaStyles::read(
@@ -98,6 +154,7 @@ fn extract_docx_reader_to_ir(
         numbering,
         kashida_styles,
         mirror_indent_styles,
+        frame_pr_styles,
         rels_cache: HashMap::new(),
         images: Vec::new(),
         image_by_path: HashMap::new(),
@@ -111,6 +168,8 @@ fn extract_docx_reader_to_ir(
         current_page_h_pt: 792.0,
         current_mar_top_pt: 56.7,
         current_mar_bottom_pt: 56.7,
+        current_mar_left_pt: 72.0,
+        current_mar_right_pt: 72.0,
         current_doc_grid_line_pitch_pt: None,
         current_doc_grid_char_delta_pt: 0.0,
         current_doc_grid_char_pitch_pt: None,
@@ -129,7 +188,16 @@ fn extract_docx_reader_to_ir(
     let doc_xml = std::str::from_utf8(raw_doc).map_err(|e| format!("document_xml_utf8:{e}"))?;
     let doc = Document::parse(doc_xml).map_err(|e| format!("document_xml_parse:{e}"))?;
     let root = doc.root_element();
-    let paper_fill = parse_paper_background(root, &styles.theme.colors);
+    let show_paper_bg = match styles.settings.display_background_shape {
+        Some(v) => v,
+        None => !styles.settings.has_settings_xml,
+    };
+    let paper_fill = if show_paper_bg {
+        parse_paper_background(root, &styles.theme.colors)
+    } else {
+        None
+    };
+    ctx.dark_bg_auto_white = paper_fill.is_some_and(is_dark_auto_contrast_bg);
     let body = child_w(root, "body").ok_or_else(|| "w:body missing in word/document.xml".to_string())?;
     ctx.relative_ref_values = ctx.resolve_relative_ref_values(body);
 
@@ -146,12 +214,14 @@ fn extract_docx_reader_to_ir(
         footnote_cont_notice_reserve_pt,
     ) = ctx.extract_footnotes_part(default_cw);
 
+    let doc_font_snapshot = crate::metrics::snapshot_doc_font_state();
     drop(_emb_guard);
     Ok(WordDocIR {
         metadata,
         settings,
         paper_fill,
         embedded_fonts,
+        doc_font_snapshot,
         font_table_fallbacks,
         images: ctx.images,
         footnotes,
@@ -178,7 +248,11 @@ fn read_zip_parts(reader: impl Read + Seek) -> Result<(HashMap<String, Vec<u8>>,
         if file.is_dir() {
             continue;
         }
-        let name = file.name().map_err(|e| format!("zip_name:{e}"))?.into_owned();
+        let raw_name = file.name().map_err(|e| format!("zip_name:{e}"))?.into_owned();
+        let name = normalize_rel_segments(&raw_name.replace('\\', "/"));
+        if name.is_empty() {
+            continue;
+        }
         let mut buf = Vec::new();
         if let Err(error) = file.read_to_end(&mut buf) {
             if error.kind() != std::io::ErrorKind::InvalidData
@@ -202,10 +276,14 @@ fn read_zip_parts(reader: impl Read + Seek) -> Result<(HashMap<String, Vec<u8>>,
             }
             warnings.push(format!("zip_crc_mismatch:{name}"));
         }
-        if (name.ends_with(".xml") || name.ends_with(".rels")) && buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        let is_xml = name.len() >= 4
+            && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".xml");
+        let is_rels = name.len() >= 5
+            && name.as_bytes()[name.len() - 5..].eq_ignore_ascii_case(b".rels");
+        if (is_xml || is_rels) && buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
             buf.drain(..3);
         }
-        if name.len() >= 5 && name.as_bytes()[name.len() - 5..].eq_ignore_ascii_case(b".rels") {
+        if is_rels {
             crate::strict_ooxml::normalize_part(&name, &mut buf);
         }
         parts.insert(name, buf);
@@ -331,9 +409,14 @@ fn parse_part_rels(parts: &HashMap<String, Vec<u8>>, part_path: &str) -> HashMap
         let resolved = if external {
             target.trim().to_string()
         } else {
-            let decoded = crate::strict_ooxml::decode_part_path(target)
-                .unwrap_or_else(|| target.to_string());
-            resolve_zip_target(part_path, &decoded)
+            let raw_resolved = resolve_zip_target(part_path, target);
+            if parts.contains_key(&raw_resolved) {
+                raw_resolved
+            } else {
+                let decoded = crate::strict_ooxml::decode_part_path(target)
+                    .unwrap_or_else(|| target.to_string());
+                resolve_zip_target(part_path, &decoded)
+            }
         };
         map.insert(id.to_string(), RelEntry { target: resolved, external });
     }
@@ -342,9 +425,40 @@ fn parse_part_rels(parts: &HashMap<String, Vec<u8>>, part_path: &str) -> HashMap
 
 fn parse_paper_background(doc_root: Node, theme_colors: &HashMap<String, String>) -> Option<RgbColor> {
     let bg = child_w(doc_root, "background")?;
-    let hex = shading_fill(bg, theme_colors)
-        .or_else(|| parse_color(attr_w(bg, "color"), Some(theme_colors)))?;
-    RgbColor::parse_hex(&hex).filter(|&c| c != RgbColor::WHITE)
+    let direct_hex = resolve_theme_color(bg, theme_colors, ["themeColor", "themeTint", "themeShade"])
+        .or_else(|| shading_fill(bg, theme_colors))
+        .or_else(|| parse_color(attr_w(bg, "color"), Some(theme_colors)));
+    if let Some(c) = direct_hex
+        .as_deref()
+        .and_then(RgbColor::parse_hex)
+        .filter(|&c| c != RgbColor::WHITE)
+    {
+        return Some(c);
+    }
+    // Fall back to VML `<v:background fillcolor="...">` / `<v:fill color="..."/>` used by
+    // Word and non-Word generators when `w:color` is omitted or left at `FFFFFF`.
+    for desc in bg.descendants().filter(|n| n.is_element()) {
+        let name = desc.tag_name().name();
+        let raw_color = if name.eq_ignore_ascii_case("background") && desc != bg {
+            desc.attribute("fillcolor")
+        } else if name.eq_ignore_ascii_case("fill") {
+            desc.attribute("color").or_else(|| desc.attribute("color2"))
+        } else {
+            None
+        };
+        if let Some(raw) = raw_color {
+            let trimmed = raw.trim().split_whitespace().next().unwrap_or("");
+            let no_hash = trimmed.trim_start_matches('#');
+            let hex = parse_color(Some(no_hash), Some(theme_colors))
+                .or_else(|| crate::xml_util::preset_color_hex(no_hash).map(str::to_owned));
+            if let Some(hex) = hex {
+                if let Some(c) = RgbColor::parse_hex(&hex).filter(|&c| c != RgbColor::WHITE) {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_no_column_balance(parts: &HashMap<String, Vec<u8>>) -> bool {
@@ -366,6 +480,43 @@ fn parse_no_column_balance(parts: &HashMap<String, Vec<u8>>) -> bool {
         }
     }
     false
+}
+
+fn parse_footnote_columns(parts: &HashMap<String, Vec<u8>>) -> Option<usize> {
+    let raw = parts.get("word/settings.xml")?;
+    let txt = std::str::from_utf8(raw).ok()?;
+    let doc = Document::parse(txt.trim_start_matches('\u{FEFF}')).ok()?;
+    for node in doc.root_element().descendants().filter(|n| n.is_element()) {
+        if node.tag_name().name() == "footnoteColumns" {
+            let val = node
+                .attributes()
+                .find(|a| a.name() == "val")
+                .and_then(|a| a.value().trim().parse::<i64>().ok());
+            if let Some(n) = val {
+                if n >= 1 {
+                    return Some(n as usize);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn parse_footnote_layout_like_ww8(parts: &HashMap<String, Vec<u8>>) -> bool {
+    let Some(raw) = parts.get("word/settings.xml") else {
+        return false;
+    };
+    let Ok(txt) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    let Ok(doc) = Document::parse(txt.trim_start_matches('\u{FEFF}')) else {
+        return false;
+    };
+    doc.root_element()
+        .descendants()
+        .filter(|n| n.is_element())
+        .any(|n| is_w(n, "footnoteLayoutLikeWW8") && onoff(Some(n), true))
 }
 
 fn parse_do_not_flip_mirror_indents(parts: &HashMap<String, Vec<u8>>) -> bool {
@@ -402,6 +553,28 @@ fn parse_mirror_indent_styles(parts: &HashMap<String, Vec<u8>>) -> HashMap<Strin
             && let Some(mi) = child_w(ppr, "mirrorIndents")
         {
             out.insert(sid.to_string(), onoff(Some(mi), true));
+        }
+    }
+    out
+}
+
+fn parse_frame_pr_styles(parts: &HashMap<String, Vec<u8>>) -> HashMap<String, FramePrIR> {
+    let mut out = HashMap::new();
+    let Some(raw) = parts.get("word/styles.xml") else {
+        return out;
+    };
+    let Ok(txt) = std::str::from_utf8(raw) else {
+        return out;
+    };
+    let Ok(doc) = Document::parse(txt.trim_start_matches('\u{FEFF}')) else {
+        return out;
+    };
+    for st in doc.root_element().children().filter(|n| is_w(*n, "style")) {
+        if let Some(sid) = attr_w(st, "styleId")
+            && let Some(ppr) = child_w(st, "pPr")
+            && let Some(fp) = parse_frame_pr(Some(ppr))
+        {
+            out.insert(sid.to_string(), fp);
         }
     }
     out
@@ -547,6 +720,7 @@ struct RawSectRefs {
     height_pt: f64,
     margins: PageMargins,
     break_kind: SectionBreakKind,
+    v_align: SectionVAlign,
     title_pg: bool,
     page_num_start: Option<i64>,
     page_num_format: String,
@@ -558,7 +732,9 @@ struct RawSectRefs {
     doc_grid_line_pitch_pt: Option<f64>,
     doc_grid_char_delta_pt: Option<f64>,
     doc_grid_char_pitch_pt: Option<f64>,
+    text_direction: CellTextDirection,
     line_num_raw: Option<(u32, u32, Option<f64>, LineNumberRestart)>,
+    page_borders: Option<PageBordersIR>,
     headers: HashMap<String, String>,
     footers: HashMap<String, String>,
 }
@@ -569,6 +745,7 @@ struct ExtractCtx<'a> {
     numbering: NumberingEngine,
     kashida_styles: crate::bidi::kashida::KashidaStyles,
     mirror_indent_styles: HashMap<String, bool>,
+    frame_pr_styles: HashMap<String, FramePrIR>,
     rels_cache: HashMap<String, HashMap<String, RelEntry>>,
     images: Vec<ImageAsset>,
     image_by_path: HashMap<String, usize>,
@@ -582,6 +759,8 @@ struct ExtractCtx<'a> {
     current_page_h_pt: f64,
     current_mar_top_pt: f64,
     current_mar_bottom_pt: f64,
+    current_mar_left_pt: f64,
+    current_mar_right_pt: f64,
     current_doc_grid_line_pitch_pt: Option<f64>,
     current_doc_grid_char_delta_pt: f64,
     current_doc_grid_char_pitch_pt: Option<f64>,
@@ -754,7 +933,7 @@ impl<'a> ExtractCtx<'a> {
         let main_story = |node: Node| {
             crate::xml_util::in_selected_alternate_content(node)
                 && !node.ancestors().any(|ancestor| {
-                    is_w(ancestor, "txbxContent")
+                    is_txbx_content(ancestor)
                         || is_w(ancestor, "del")
                         || is_w(ancestor, "moveFrom")
                 })
@@ -799,7 +978,7 @@ impl<'a> ExtractCtx<'a> {
                     && !node
                         .ancestors()
                         .take_while(|anc| *anc != paragraph)
-                        .any(|anc| is_w(anc, "txbxContent") || is_w(anc, "del") || is_w(anc, "moveFrom"))
+                        .any(|anc| is_txbx_content(anc) || is_w(anc, "del") || is_w(anc, "moveFrom"))
             }) {
                 if let Some(name) = attr_w(bookmark, "name").map(str::to_ascii_lowercase) {
                     if targets.contains(name.as_str()) {
@@ -858,7 +1037,19 @@ impl<'a> ExtractCtx<'a> {
             .map(|(_, e)| e.to_ascii_lowercase())
             .unwrap_or_default();
 
-        let (bytes, mime_ext) = if ext == "emf" {
+        // Detect EMF/WMF by magic bytes as well as filename extension so
+        // `.bin`/`.tmp`/extensionless OOXML media streams convert cleanly.
+        let is_emf = ext == "emf"
+            || (raw.len() >= 44
+                && raw[0..4] == [0x01, 0x00, 0x00, 0x00]
+                && &raw[40..44] == b" EMF");
+        let is_wmf = ext == "wmf"
+            || raw.starts_with(&[0xD7, 0xCD, 0xC6, 0x9A])
+            || (raw.len() >= 18
+                && (raw[0..4] == [0x01, 0x00, 0x09, 0x00]
+                    || raw[0..4] == [0x02, 0x00, 0x09, 0x00]));
+
+        let (bytes, mime_ext) = if is_emf {
             if let Some(svg) = crate::wmf::emf_to_svg(raw) {
                 (svg, "svg".to_string())
             } else if let Some(png) = crate::wmf::wmf_emf_to_png(raw) {
@@ -866,7 +1057,7 @@ impl<'a> ExtractCtx<'a> {
             } else {
                 return None;
             }
-        } else if ext == "wmf" {
+        } else if is_wmf {
             if let Some(svg) = crate::wmf::wmf_to_svg(raw) {
                 (svg, "svg".to_string())
             } else if let Some(png) = crate::wmf::wmf_emf_to_png(raw) {
@@ -948,6 +1139,8 @@ impl<'a> ExtractCtx<'a> {
 
         let mut raw_groups: Vec<(Vec<Node>, Option<Node>)> = Vec::new();
         let mut raw_carrier_after: Vec<f64> = Vec::new();
+        let mut raw_empty_carrier: Vec<bool> = Vec::new();
+        let mut raw_carrier_num_id: Vec<Option<i64>> = Vec::new();
         let mut current_blocks: Vec<Node> = Vec::new();
 
         for node in flat_nodes {
@@ -981,7 +1174,7 @@ impl<'a> ExtractCtx<'a> {
                         .is_some_and(|n| n > 1);
                     let has_run_after_table = prev_was_table
                         && (((is_continuous_sp || next_is_continuous)
-                            && (node.children().any(|c| is_w(c, "r"))
+                            && (has_any_paragraph_run(node)
                                 || ppr_child_last(node, "rPr").is_some()))
                             || next_is_continuous_multicol);
                     let consecutive_empty_continuous = prev_group_was_continuous
@@ -992,17 +1185,17 @@ impl<'a> ExtractCtx<'a> {
                         || paragraph_has_content_or_break(node)
                         || has_run_after_table
                         || consecutive_empty_continuous;
-                    let carrier_after_pt = if kept {
+                    let (carrier_after_pt, carrier_num_id) = if kept {
                         current_blocks.push(node);
-                        0.0
+                        (0.0, None)
                     } else {
-                        self.styles
-                            .resolve_paragraph(node, None, None)
-                            .space_after_pt
-                            .max(0.0)
+                        let pp = self.styles.resolve_paragraph(node, None, None);
+                        (pp.space_after_pt.max(0.0), pp.num_id)
                     };
                     raw_groups.push((std::mem::take(&mut current_blocks), Some(sp)));
                     raw_carrier_after.push(carrier_after_pt);
+                    raw_empty_carrier.push(!kept);
+                    raw_carrier_num_id.push(carrier_num_id);
                     continue;
                 }
             }
@@ -1010,6 +1203,8 @@ impl<'a> ExtractCtx<'a> {
         }
         raw_groups.push((current_blocks, body_sect_pr));
         raw_carrier_after.push(0.0);
+        raw_empty_carrier.push(false);
+        raw_carrier_num_id.push(None);
 
         let doc_rels = self.rels_for("word/document.xml");
         let section_endnote_ids = self.plan_section_endnotes(&raw_groups);
@@ -1061,7 +1256,14 @@ impl<'a> ExtractCtx<'a> {
             if sec_i == 0 || fn_restart == Some("eachSect") {
                 self.footnote_seq = fn_start.saturating_sub(1);
             }
-            let refs = parse_raw_sect_pr(sp_opt, prev_refs.as_ref(), &doc_rels, normal_sz_pt);
+            let refs = parse_raw_sect_pr(
+                sp_opt,
+                prev_refs.as_ref(),
+                &doc_rels,
+                normal_sz_pt,
+                self.styles.uses_template_defaults,
+                &self.styles.theme.colors,
+            );
             let defines_own_first_hf = prev_refs.as_ref().is_none_or(|prev| {
                 refs.headers.get("first") != prev.headers.get("first")
                     || refs.footers.get("first") != prev.footers.get("first")
@@ -1070,6 +1272,8 @@ impl<'a> ExtractCtx<'a> {
             self.current_page_h_pt = refs.height_pt;
             self.current_mar_top_pt = refs.margins.top_pt;
             self.current_mar_bottom_pt = refs.margins.bottom_pt;
+            self.current_mar_left_pt = refs.margins.left_pt;
+            self.current_mar_right_pt = refs.margins.right_pt;
             self.current_doc_grid_line_pitch_pt = refs.doc_grid_line_pitch_pt;
             self.current_doc_grid_char_delta_pt = refs.doc_grid_char_delta_pt.unwrap_or(0.0);
             self.current_doc_grid_char_pitch_pt = refs.doc_grid_char_pitch_pt;
@@ -1145,6 +1349,7 @@ impl<'a> ExtractCtx<'a> {
                 page_height_pt: refs.height_pt,
                 margins: refs.margins,
                 break_kind: refs.break_kind,
+                v_align: refs.v_align,
                 title_pg: refs.title_pg,
                 defines_own_first_hf,
                 footnote_restart_each_page,
@@ -1159,9 +1364,13 @@ impl<'a> ExtractCtx<'a> {
                 col_widths_pt: refs.col_widths_pt.clone(),
                 doc_grid_line_pitch_pt: refs.doc_grid_line_pitch_pt,
                 doc_grid_char_delta_pt: refs.doc_grid_char_delta_pt,
+                text_direction: refs.text_direction,
                 line_numbering,
+                page_borders: refs.page_borders.clone(),
                 headers_footers,
                 trailing_carrier_after_pt: raw_carrier_after.get(sec_i).copied().unwrap_or(0.0),
+                ended_with_empty_sect_carrier: raw_empty_carrier.get(sec_i).copied().unwrap_or(false),
+                trailing_carrier_num_id: raw_carrier_num_id.get(sec_i).copied().flatten(),
                 blocks,
             });
             prev_refs = Some(refs);
@@ -1255,7 +1464,9 @@ impl<'a> ExtractCtx<'a> {
         for fn_node in doc.root_element().children().filter(|n| is_w(*n, "footnote")) {
             let ftype = attr_w(fn_node, "type").unwrap_or("normal");
             if ftype == "separator" {
-                let sep_ps: Vec<Node> = fn_node.children().filter(|n| is_w(*n, "p")).collect();
+                let mut sep_blocks = Vec::new();
+                collect_story_elements(fn_node, &mut sep_blocks);
+                let sep_ps: Vec<Node> = sep_blocks.into_iter().filter(|n| is_w(*n, "p")).collect();
                 if let Some(&p_el) = sep_ps.first() {
                     let pp = self.styles.resolve_paragraph(p_el, None, None);
                     sep_bidi = pp.bidi;
@@ -1324,7 +1535,19 @@ impl<'a> ExtractCtx<'a> {
                     }
                     // Add body Normal/docDefaults extra proportional leading to the separator
                     // clearance for LTR separators (matches Word's footnote separator top gap).
-                    let body_extra_leading_pt = if pp.bidi {
+                    let base_line_is_tall = self
+                        .styles
+                        .base_ppr()
+                        .line_val
+                        .is_some_and(|v| v >= 340.0);
+                    let explicit_single_sep_spacing = has_direct_spacing
+                        && base_line_is_tall
+                        && pp.line_rule
+                            .as_deref()
+                            .unwrap_or("auto")
+                            .eq_ignore_ascii_case("auto")
+                        && pp.line_val.is_some_and(|v| v <= 240.5);
+                    let body_extra_leading_pt = if pp.bidi || explicit_single_sep_spacing {
                         0.0
                     } else {
                         let base_p = self.styles.base_ppr();
@@ -1365,6 +1588,7 @@ impl<'a> ExtractCtx<'a> {
                     };
                     let sep_below_pt =
                         (single_h * 0.50).clamp(3.0, 8.5) + body_extra_leading_pt;
+                    let sep_rule_below_pt = (single_h * 0.35).clamp(2.5, 6.5);
                     let neutral_direct_spacing = !has_direct_spacing
                         || (pp.space_before_pt.abs() < 0.05
                             && pp.space_after_pt.abs() < 0.05
@@ -1387,9 +1611,14 @@ impl<'a> ExtractCtx<'a> {
                         5.7
                     };
                     let mut extra_sep_below_pt = 0.0f64;
+                    let mut direct_rule_below_extra_pt = 0.0f64;
                     if sep_ps.len() > 1 || (!pp.after_auto && pp.space_after_pt > 0.5) {
                         if !pp.after_auto {
-                            extra_sep_below_pt += pp.space_after_pt.max(0.0);
+                            let sa = pp.space_after_pt.max(0.0);
+                            extra_sep_below_pt += sa;
+                            if has_direct_spacing {
+                                direct_rule_below_extra_pt += sa;
+                            }
                         }
                         for &ep in &sep_ps[1..] {
                             let epp = self.styles.resolve_paragraph(ep, None, None);
@@ -1416,6 +1645,7 @@ impl<'a> ExtractCtx<'a> {
                                 epp.space_after_pt.max(0.0)
                             };
                             extra_sep_below_pt += eadv + eafter;
+                            direct_rule_below_extra_pt += eadv + eafter;
                         }
                     }
                     let min_sep_h = if is_neutral_unstyled && pp.bidi {
@@ -1427,9 +1657,10 @@ impl<'a> ExtractCtx<'a> {
                     sep_height_pt =
                         (line_h + extra_top + body_extra_leading_pt + extra_sep_below_pt)
                             .clamp(min_sep_h, max_sep_h);
-                    let total_below_pt = sep_below_pt + extra_sep_below_pt;
+                    let _ = sep_below_pt;
+                    let total_rule_below_pt = sep_rule_below_pt + direct_rule_below_extra_pt;
                     sep_rule_offset_pt =
-                        (sep_height_pt - total_below_pt).clamp(4.0, sep_height_pt - 3.0);
+                        (sep_height_pt - total_rule_below_pt).clamp(4.0, sep_height_pt - 3.0);
                 }
                 continue;
             }
@@ -1439,7 +1670,9 @@ impl<'a> ExtractCtx<'a> {
                 // In Word 2010 and earlier (`compatibilityMode <= 14`) with Bidi or FE layout,
                 // an empty `<w:footnote w:type="continuationNotice"/>` paragraph still reserves
                 // one paragraph slot at the bottom of the footnote area on pages carrying footnotes.
-                if let Some(cn_p) = child_w(fn_node, "p")
+                let mut cn_blocks = Vec::new();
+                collect_story_elements(fn_node, &mut cn_blocks);
+                if let Some(cn_p) = cn_blocks.into_iter().find(|n| is_w(*n, "p"))
                     && iter_text(cn_p).trim().is_empty()
                 {
                     let mut pp = self.styles.resolve_paragraph(cn_p, None, None);
@@ -1677,11 +1910,14 @@ impl<'a> ExtractCtx<'a> {
         for en_node in doc.root_element().children().filter(|n| is_w(*n, "endnote")) {
             let etype = attr_w(en_node, "type").unwrap_or("normal");
             if etype == "separator" {
-                if let Some(p_el) = en_node.children().find(|n| is_w(*n, "p")) {
+                let mut en_sep_blocks = Vec::new();
+                collect_story_elements(en_node, &mut en_sep_blocks);
+                if let Some(p_el) = en_sep_blocks.into_iter().find(|n| is_w(*n, "p")) {
                     let pp = self.styles.resolve_paragraph(p_el, None, None);
                     sep_bidi = pp.bidi;
                     let has_explicit = pp.bidi
                         || ppr_child_last(p_el, "pStyle").is_some()
+                        || ppr_child_last(p_el, "spacing").is_some()
                         || ppr_child_last(p_el, "rPr")
                             .and_then(|r| child_w(r, "sz"))
                             .is_some();
@@ -1812,6 +2048,9 @@ impl<'a> ExtractCtx<'a> {
             suppress_line_numbers: true,
             word_wrap: true,
             overflow_punct: true,
+            kinsoku: true,
+            top_line_punct: false,
+            thai_distribute: false,
             snap_to_grid: false,
             adjust_right_ind: false,
             auto_space_de: false,
@@ -1825,6 +2064,7 @@ impl<'a> ExtractCtx<'a> {
             bg_color: None,
             borders: BoxBorders::default(),
             tabs: Vec::new(),
+            hanging_tab_cleared: false,
             list_marker: None,
             frame_pr: None,
             p_mark_style,
@@ -1904,21 +2144,23 @@ impl<'a> ExtractCtx<'a> {
                     }
                 }
             }
+            // ECMA-376 §17.7.2: paragraph-style and direct `<w:tabs>` (including `<w:tab w:val="clear"/>`
+            // entries recorded in `pp.cleared_tabs`) take precedence over numbering-level `<w:lvl><w:pPr><w:tabs>`.
             for (pos, tab_opt) in &li.tab_ops {
-                match tab_opt {
-                    Some(ts) => {
-                        pp.tabs.entry(*pos).or_insert_with(|| ts.clone());
-                    }
-                    None => {
-                        pp.tabs.remove(pos);
-                    }
+                if pp.tabs.contains_key(pos) || pp.cleared_tabs.contains(pos) {
+                    continue;
+                }
+                if let Some(ts) = tab_opt {
+                    pp.tabs.insert(*pos, ts.clone());
                 }
             }
         }
 
         // ECMA-376 §17.9.18: suppressing a numbered style's list with direct
-        // `<w:numId w:val="0"/>` clears the inherited hanging indent unless
-        // the paragraph sets `hanging` or `firstLine` directly.
+        // `<w:numId w:val="0"/>` clears the inherited hanging indent (and the
+        // corresponding hanging component of the style's left indent when no
+        // direct left/start indent is set) unless the paragraph sets `hanging`
+        // or `firstLine` directly.
         if list_info.is_none()
             && pp.ind_hanging_pt > 0.0
             && pp.num_id == Some(0)
@@ -1937,7 +2179,22 @@ impl<'a> ExtractCtx<'a> {
                 .and_then(|sid| self.styles.style_numbering_id(sid))
                 .is_some_and(|nid| nid > 0)
         {
+            let no_direct_left_ind = ppr_child_last(p_el, "ind").is_none_or(|ind| {
+                attr_w(ind, "left").is_none()
+                    && attr_w(ind, "start").is_none()
+                    && attr_w(ind, "leftChars").is_none()
+                    && attr_w(ind, "startChars").is_none()
+            });
+            if no_direct_left_ind {
+                pp.ind_left_pt = (pp.ind_left_pt - pp.ind_hanging_pt).max(0.0);
+            }
             pp.ind_hanging_pt = 0.0;
+        }
+
+        let bg_color = pp.bg.as_deref().and_then(RgbColor::parse_hex);
+        let prev_dark_para = self.dark_bg_auto_white;
+        if let Some(c) = bg_color {
+            self.dark_bg_auto_white = is_dark_auto_contrast_bg(c);
         }
 
         let list_marker = list_info.and_then(|li| {
@@ -1961,6 +2218,7 @@ impl<'a> ExtractCtx<'a> {
                 marker_style.win_ascent_ratio = fm.win_ascent_ratio;
                 marker_style.win_descent_ratio = fm.win_descent_ratio;
                 marker_style.word_single_ratio = fm.word_single_ratio;
+                marker_style.ext_leading_ratio = fm.ext_leading_ratio;
             }
             let suffix = match li.suff.to_ascii_lowercase().as_str() {
                 "space" => MarkerSuffixKind::Space,
@@ -1982,7 +2240,9 @@ impl<'a> ExtractCtx<'a> {
 
         // `StyleResolver::resolve_paragraph` already resolved Transitional/Strict `left`/`start`
         // and `right`/`end` against `pp.bidi` into visual `"left"` / `"right"`.
-        let align = match pp.align.to_ascii_lowercase().as_str() {
+        let align_low = pp.align.to_ascii_lowercase();
+        let thai_distribute = align_low == "thaidistribute";
+        let align = match align_low.as_str() {
             "center" => ParaAlign::Center,
             "right" | "end" => ParaAlign::Right,
             "both" | "justify" | "mediumkashida" | "highkashida" | "lowkashida" => ParaAlign::Justify,
@@ -2000,7 +2260,6 @@ impl<'a> ExtractCtx<'a> {
         };
 
         let outline_level = resolve_outline_level(&pp, p_el, in_hf);
-        let bg_color = pp.bg.as_deref().and_then(RgbColor::parse_hex);
         let borders = convert_para_borders(&pp.borders);
 
         let mut tabs: Vec<TabStopIR> = pp
@@ -2011,8 +2270,8 @@ impl<'a> ExtractCtx<'a> {
                     "center" => TabAlignKind::Center,
                     "right" | "end" => TabAlignKind::Right,
                     "decimal" => TabAlignKind::Decimal,
-                    "clear" => TabAlignKind::Clear,
-                    "bar" | "num" => TabAlignKind::Left,
+                    "clear" | "bar" => TabAlignKind::Clear,
+                    "num" => TabAlignKind::Left,
                     _ => TabAlignKind::Left,
                 };
                 if align == TabAlignKind::Clear {
@@ -2024,10 +2283,12 @@ impl<'a> ExtractCtx<'a> {
                     "underscore" | "heavy" => TabLeaderKind::Underscore,
                     _ => TabLeaderKind::None,
                 };
+                let is_num_tab = t.val.eq_ignore_ascii_case("num");
                 Some(TabStopIR {
                     pos_pt: t.pos_pt,
                     align,
                     leader,
+                    is_num_tab,
                 })
             })
             .collect();
@@ -2105,6 +2366,13 @@ impl<'a> ExtractCtx<'a> {
             pp.resolve_grid_character_indents(base_char_pt);
         }
 
+        let ind_left_key = (pp.ind_left_pt * 100.0).round() as i64;
+        let hanging_tab_cleared = pp.ind_hanging_pt > 0.0
+            && pp
+                .cleared_tabs
+                .iter()
+                .any(|&k| (k - ind_left_key).abs() <= 5);
+
         let mut ind_first_line_pt = if pp.ind_hanging_pt > 0.0 {
             -pp.ind_hanging_pt
         } else {
@@ -2132,6 +2400,25 @@ impl<'a> ExtractCtx<'a> {
             &mut anchored_images,
             &mut anchored_textboxes,
         );
+        // When a paragraph uses `firstLineChars` without an explicit `styles.xml`
+        // (template defaults) and its body runs specify an explicit font size
+        // (e.g., 10.5pt CJK text under 12pt template defaults), Word resolves
+        // `firstLineChars` against the run's actual character width rather than
+        // the fallback template size.
+        if self.styles.uses_template_defaults
+            && doc_grid_line_pitch_pt.is_some()
+            && pp.ind_first_chars.is_some_and(|c| c > 0)
+            && pp.ind_hanging_pt <= 0.0
+        {
+            let first_run_sz = inlines.iter().find_map(|inl| match inl {
+                InlineIR::Text(run) if !run.text.is_empty() => Some(run.style.size_pt),
+                _ => None,
+            });
+            if let Some(run_sz) = first_run_sz {
+                let char_pt = (run_sz + doc_grid_char_delta_pt).max(6.0);
+                ind_first_line_pt = (pp.ind_first_chars.unwrap_or(0) as f64 / 100.0) * char_pt;
+            }
+        }
         // When a paragraph explicitly carries both `w:firstLineChars` and `w:firstLine`
         // alongside horizontally condensed run scaling (`w:w < 100`), Word stores the
         // condensed character-unit indent directly in `w:firstLine`.
@@ -2151,6 +2438,7 @@ impl<'a> ExtractCtx<'a> {
             }
         }
         apply_fit_text_groups(p_el, &mut inlines);
+        apply_east_asian_combine_groups(&mut inlines);
 
         // ECMA-376 §22.1.2.77-78: when a bare `<m:oMath>` is the sole visible content of a
         // non-list body paragraph without explicit directional `<w:jc>`, MS Word promotes it to a
@@ -2200,8 +2488,8 @@ impl<'a> ExtractCtx<'a> {
                     .and_then(|jc| jc.attribute((M_NS, "val")).or_else(|| jc.attribute("val")))
                     .unwrap_or("centerGroup");
                 match m_jc.to_ascii_lowercase().as_str() {
-                    "left" => ParaAlign::Left,
-                    "right" => ParaAlign::Right,
+                    "left" | "start" => ParaAlign::Left,
+                    "right" | "end" => ParaAlign::Right,
                     _ => ParaAlign::Center,
                 }
             }
@@ -2214,7 +2502,16 @@ impl<'a> ExtractCtx<'a> {
             .rev()
             .filter(|c| is_w(*c, "pPr"))
             .find(|pr| child_w(*pr, "framePr").is_some());
-        let frame_pr = parse_frame_pr(ppr_for_frame);
+        let frame_pr = parse_frame_pr(ppr_for_frame).or_else(|| {
+            if self.frame_pr_styles.is_empty() {
+                return None;
+            }
+            self.styles
+                .style_chain(pp.style_id.as_deref())
+                .into_iter()
+                .rev()
+                .find_map(|st| self.frame_pr_styles.get(&st.id).copied())
+        });
         let mirror_indents = if let Some(mi) = ppr_child_last(p_el, "mirrorIndents") {
             onoff(Some(mi), true)
         } else if !self.mirror_indent_styles.is_empty() {
@@ -2238,7 +2535,7 @@ impl<'a> ExtractCtx<'a> {
             0
         };
 
-        let in_textbox = p_el.ancestors().any(|n| is_w(n, "txbxContent"));
+        let in_textbox = p_el.ancestors().any(is_txbx_content);
         let in_footnote = part_path == "word/footnotes.xml" || self.in_endnote_body;
         let has_change_bar = !in_table
             && !in_footnote
@@ -2246,6 +2543,31 @@ impl<'a> ExtractCtx<'a> {
             && crate::revisions::has_change_bar(p_el);
 
         let mark_vanished = pp.p_mark_rpr.as_ref().is_some_and(|r| r.vanish);
+        // In MS Word, when a paragraph contains a single `<w:br w:type="page"/>` followed solely
+        // by wrapping anchored images (e.g. a full-page figure with a trailing page break and no
+        // post-break inline content or textboxes), those anchors remain on the pre-break page.
+        let pb_count = inlines
+            .iter()
+            .filter(|inl| matches!(inl, InlineIR::PageBreak))
+            .count();
+        if pb_count == 1 && anchored_textboxes.is_empty() {
+            if let Some(last_pb_idx) = inlines
+                .iter()
+                .rposition(|inl| matches!(inl, InlineIR::PageBreak))
+            {
+                let has_content_after_pb = inlines[last_pb_idx + 1..]
+                    .iter()
+                    .any(|inl| !matches!(inl, InlineIR::ReviewAnchor(_)));
+                if !has_content_after_pb {
+                    for a in &mut anchored_images {
+                        if a.wrap_mode != WrapMode::None {
+                            a.after_page_break = false;
+                        }
+                    }
+                }
+            }
+        }
+
         let is_vanished = mark_vanished
             && !in_hf
             && !has_change_bar
@@ -2295,10 +2617,11 @@ impl<'a> ExtractCtx<'a> {
             let has_empty_spacing_elem = child_w(p_el, "pPr")
                 .and_then(|pr| child_w(pr, "spacing"))
                 .is_some_and(|sp| sp.attributes().next().is_none());
-            let run_only_empty = p_el.children().any(|c| is_w(c, "r"))
-                && p_el
-                    .children()
-                    .filter(|c| is_w(*c, "r"))
+            let mut p_runs = Vec::new();
+            collect_paragraph_runs(p_el, &mut p_runs);
+            let run_only_empty = !p_runs.is_empty()
+                && p_runs
+                    .iter()
                     .all(|r| r.children().filter(|c| c.is_element()).all(|c| is_w(c, "rPr")));
             !has_run_content
                 && ((pp.space_after_pt.abs() < 0.05 && p_mark_hp.is_some_and(|hp| hp <= 16))
@@ -2306,6 +2629,8 @@ impl<'a> ExtractCtx<'a> {
         } else {
             false
         };
+
+        self.dark_bg_auto_white = prev_dark_para;
 
         ParagraphIR {
             style_id: pp.style_id,
@@ -2331,6 +2656,9 @@ impl<'a> ExtractCtx<'a> {
             suppress_line_numbers: pp.suppress_line_numbers,
             word_wrap: pp.word_wrap,
             overflow_punct: pp.overflow_punct,
+            kinsoku: pp.kinsoku,
+            top_line_punct: pp.top_line_punct,
+            thai_distribute,
             snap_to_grid: pp.snap_to_grid,
             adjust_right_ind: pp.adjust_right_ind == Some(true),
             auto_space_de: pp.auto_space_de,
@@ -2344,6 +2672,7 @@ impl<'a> ExtractCtx<'a> {
             bg_color,
             borders,
             tabs,
+            hanging_tab_cleared,
             list_marker,
             frame_pr,
             p_mark_style,
@@ -2406,9 +2735,12 @@ impl<'a> ExtractCtx<'a> {
 
             if ns == Some(M_NS) && (tag == "oMath" || tag == "oMathPara") {
                 let base_style = self.resolve_run_style(&pp.rpr, None);
-                if let Some(mut math_ir) =
-                    super::math_layout::parse_omml_element(ch, base_style.size_pt, base_style.color)
-                {
+                if let Some(mut math_ir) = super::math_layout::parse_omml_element_with_theme(
+                    ch,
+                    base_style.size_pt,
+                    base_style.color,
+                    &self.styles.theme.colors,
+                ) {
                     let is_para_tail_omath = ch
                         .next_siblings()
                         .skip(1)
@@ -2530,8 +2862,11 @@ impl<'a> ExtractCtx<'a> {
                     );
                     if let Some(url) = link_url {
                         for item in &mut inlines[start_idx..] {
-                            if let InlineIR::Text(tr) = item {
-                                tr.style.link_url = Some(url.clone());
+                            match item {
+                                InlineIR::Text(tr) | InlineIR::BorderedText { run: tr, .. } => {
+                                    tr.style.link_url = Some(url.clone());
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -2540,7 +2875,9 @@ impl<'a> ExtractCtx<'a> {
                     let instr = attr_w(ch, "instr").unwrap_or("");
                     if let Some(kind) = classify_dynamic_field(instr) {
                         let fb = iter_text(ch).trim().to_string();
-                        let first_r = ch.children().find(|c| is_w(*c, "r"));
+                        let mut fld_runs = Vec::new();
+                        collect_paragraph_runs(ch, &mut fld_runs);
+                        let first_r = fld_runs.first().copied();
                         let rpr = first_r
                             .map(|r| self.styles.resolve_run(r, &pp.rpr))
                             .unwrap_or_else(|| pp.rpr.clone());
@@ -2568,6 +2905,11 @@ impl<'a> ExtractCtx<'a> {
                 "sdt" => {
                     if let Some((sym_ch, sym_font)) = extract_empty_sdt_checkbox(ch) {
                         let mut cb_rpr = pp.rpr.clone();
+                        if let Some(sdt_rpr) = child_w(ch, "sdtPr").and_then(|pr| child_w(pr, "rPr"))
+                        {
+                            RPrPatch::from_node(sdt_rpr, &self.styles.theme).apply(&mut cb_rpr);
+                            cb_rpr.vanish = false;
+                        }
                         if let Some(f) = sym_font {
                             cb_rpr.font = f.to_string();
                         }
@@ -2640,13 +2982,30 @@ impl<'a> ExtractCtx<'a> {
     ) {
         let mut rpr = self.styles.resolve_run(r_el, &pp.rpr);
         // Word suppresses the Hyperlink character style underline and blue color inside TOC1..TOC9
-        // paragraphs unless explicitly overridden on the run itself.
-        if is_toc_style_id(pp.style_id.as_deref()) {
+        // paragraphs unless explicitly overridden on the run itself. Check both styleId and
+        // canonical style name (non-English / generated files often use short IDs like `ab` / `ac`).
+        let is_toc_para = is_toc_style_id(pp.style_id.as_deref())
+            || pp.style_id.as_deref().is_some_and(|sid| {
+                self.styles
+                    .styles_by_id
+                    .get(sid)
+                    .and_then(|st| st.name.as_deref())
+                    .is_some_and(|nm| is_toc_style_id(Some(nm)))
+            });
+        if is_toc_para {
             let run_rpr = child_w(r_el, "rPr");
             let is_hl_rstyle = run_rpr
                 .and_then(|pr| child_w(pr, "rStyle"))
                 .and_then(|rs| attr_w(rs, "val"))
-                .is_some_and(|v| v.to_ascii_lowercase().contains("hyperlink"));
+                .is_some_and(|v| {
+                    v.to_ascii_lowercase().contains("hyperlink")
+                        || self
+                            .styles
+                            .styles_by_id
+                            .get(v)
+                            .and_then(|st| st.name.as_deref())
+                            .is_some_and(|nm| nm.to_ascii_lowercase().contains("hyperlink"))
+                });
             if is_hl_rstyle {
                 let explicit_u = run_rpr
                     .and_then(|pr| child_w(pr, "u"))
@@ -2681,12 +3040,39 @@ impl<'a> ExtractCtx<'a> {
         } else {
             None
         };
+        let rtl_latin_alt = if rpr.rtl
+            && is_arabic_latin_delegating_cs_font(&rpr.font)
+            && rpr
+                .complex
+                .pre_cs_font
+                .as_deref()
+                .is_some_and(|f| !f.eq_ignore_ascii_case(&rpr.font))
+        {
+            // Legacy Arabic complex-script faces (Simplified/Traditional Arabic, etc.) delegate
+            // ASCII digits and Latin letters to the run's ASCII face while keeping the complex
+            // script size, weight, and posture (`szCs`/`bCs`/`iCs`).
+            let mut latin_rpr = rpr.clone();
+            if let Some(ref lf) = rpr.complex.pre_cs_font {
+                latin_rpr.font = lf.clone();
+            }
+            let mut alt = self.resolve_run_style_for_cs(&latin_rpr, false, None);
+            alt.rtl = true;
+            alt.has_revision = run_has_rev;
+            if has_fit_text {
+                alt.skip_doc_grid_char_delta = true;
+            }
+            Some(alt)
+        } else {
+            None
+        };
+        let run_border = rpr.border.as_ref().and_then(convert_para_border_single);
         let mut text_buf = String::new();
         self.extract_run_children(
             r_el,
             part_path,
             &rpr,
             &style,
+            run_border,
             rels,
             avail_w,
             field_stack,
@@ -2695,7 +3081,11 @@ impl<'a> ExtractCtx<'a> {
             anchored_images,
             anchored_textboxes,
         );
-        flush_run_text_with_cs(&mut text_buf, inlines, &style, cs_alt.as_ref());
+        if let Some(ref latin_alt) = rtl_latin_alt {
+            flush_rtl_run_text_with_latin(&mut text_buf, inlines, &style, latin_alt, run_border);
+        } else {
+            flush_run_text_with_cs(&mut text_buf, inlines, &style, cs_alt.as_ref(), run_border);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2705,6 +3095,7 @@ impl<'a> ExtractCtx<'a> {
         part_path: &str,
         rpr: &RPr,
         style: &ResolvedRunStyle,
+        run_border: Option<BorderStroke>,
         rels: &HashMap<String, RelEntry>,
         avail_w: f64,
         field_stack: &mut Vec<FieldState>,
@@ -2721,6 +3112,7 @@ impl<'a> ExtractCtx<'a> {
                         part_path,
                         rpr,
                         style,
+                        run_border,
                         rels,
                         avail_w,
                         field_stack,
@@ -2737,12 +3129,12 @@ impl<'a> ExtractCtx<'a> {
                     && crate::revisions::margin_anchor_id(sub).is_some() =>
                 {
                     if let Some(card_id) = crate::revisions::margin_anchor_id(sub) {
-                        flush_run_text(text_buf, inlines, style);
+                        flush_run_text_bordered(text_buf, inlines, style, run_border);
                         inlines.push(InlineIR::ReviewAnchor(card_id));
                     }
                 }
                 "fldChar" => {
-                    flush_run_text(text_buf, inlines, style);
+                    flush_run_text_bordered(text_buf, inlines, style, run_border);
                     match attr_w(sub, "fldCharType").unwrap_or("") {
                         "begin" => {
                             let (form_checkbox, form_dropdown) =
@@ -2777,10 +3169,14 @@ impl<'a> ExtractCtx<'a> {
                                             orig_width_pt: sz_pt,
                                             orig_height_pt: sz_pt,
                                             rotation_deg: 0.0,
+                                            flip_h: false,
+                                            flip_v: false,
+                                            opacity: 1.0,
                                             crop: None,
                                             effect_top_pt: 0.0,
                                             effect_bottom_pt: 0.0,
                                             position_pt: 0.0,
+                                            run_line_metrics: None,
                                         }));
                                     }
                                 } else if let Some(selected_txt) = popped.form_dropdown {
@@ -2888,14 +3284,14 @@ impl<'a> ExtractCtx<'a> {
                             }
                         }
                         "tab" => {
-                            flush_run_text(text_buf, inlines, style);
+                            flush_run_text_bordered(text_buf, inlines, style, run_border);
                             inlines.push(InlineIR::Tab(style.clone()));
                         }
                         "ptab" => {
-                            flush_run_text(text_buf, inlines, style);
+                            flush_run_text_bordered(text_buf, inlines, style, run_border);
                             let align = match attr_w(sub, "alignment").unwrap_or("left") {
                                 "center" => TabAlignKind::Center,
-                                "right" => TabAlignKind::Right,
+                                "right" | "end" => TabAlignKind::Right,
                                 _ => TabAlignKind::Left,
                             };
                             let leader = match attr_w(sub, "leader").unwrap_or("none") {
@@ -2914,12 +3310,14 @@ impl<'a> ExtractCtx<'a> {
                             });
                         }
                         "footnoteReference" => {
-                            flush_run_text(text_buf, inlines, style);
+                            flush_run_text_bordered(text_buf, inlines, style, run_border);
                             if let Some(fid) = int_attr(Some(sub), "id") {
-                                let custom = onoff(
-                                    sub.attribute((W_NS, "customMarkFollows")).map(|_| sub),
-                                    false,
-                                );
+                                let custom = attr_w(sub, "customMarkFollows").is_some_and(|v| {
+                                    !matches!(
+                                        v.trim().to_ascii_lowercase().as_str(),
+                                        "0" | "false" | "off"
+                                    )
+                                });
                                 let mark = if custom {
                                     String::new()
                                 } else {
@@ -2940,7 +3338,7 @@ impl<'a> ExtractCtx<'a> {
                         }
                         "footnoteRef" => {
                             if let Some(ref mark) = self.active_footnote_mark {
-                                flush_run_text(text_buf, inlines, style);
+                                flush_run_text_bordered(text_buf, inlines, style, run_border);
                                 // Preserve the run's resolved vertical alignment (`FootnoteReference`
                                 // style or explicit `<w:vertAlign/>`) instead of forcing superscript.
                                 inlines.push(InlineIR::Text(TextRunIR {
@@ -2954,7 +3352,7 @@ impl<'a> ExtractCtx<'a> {
                                 if let Some(eid) = int_attr(Some(sub), "id") {
                                     if let Some(mark) = self.endnote_marks.get(&eid).cloned() {
                                         if !mark.is_empty() {
-                                            flush_run_text(text_buf, inlines, style);
+                                            flush_run_text_bordered(text_buf, inlines, style, run_border);
                                             inlines.push(InlineIR::Text(TextRunIR {
                                                 text: mark,
                                                 style: style.clone(),
@@ -2967,7 +3365,7 @@ impl<'a> ExtractCtx<'a> {
                         "endnoteRef" => {
                             if let Some(ref mark) = self.active_endnote_mark {
                                 if !mark.is_empty() {
-                                    flush_run_text(text_buf, inlines, style);
+                                    flush_run_text_bordered(text_buf, inlines, style, run_border);
                                     inlines.push(InlineIR::Text(TextRunIR {
                                         text: mark.clone(),
                                         style: style.clone(),
@@ -2978,13 +3376,13 @@ impl<'a> ExtractCtx<'a> {
                         "noBreakHyphen" => text_buf.push('\u{2011}'),
                         "softHyphen" => text_buf.push('\u{00AD}'),
                         "ruby" => {
-                            flush_run_text(text_buf, inlines, style);
+                            flush_run_text_bordered(text_buf, inlines, style, run_border);
                             if let Some(inl) = self.extract_ruby_node(sub, rpr) {
                                 inlines.push(inl);
                             }
                         }
                         "sym" => {
-                            flush_run_text(text_buf, inlines, style);
+                            flush_run_text_bordered(text_buf, inlines, style, run_border);
                             if let Some(hex_code) = attr_w(sub, "char") {
                                 if let Ok(code) = u32::from_str_radix(hex_code.trim(), 16) {
                                     let sym_font = attr_w(sub, "font").unwrap_or(&rpr.font);
@@ -2992,30 +3390,53 @@ impl<'a> ExtractCtx<'a> {
                                     let mut sym_rpr = rpr.clone();
                                     sym_rpr.font = sym_font.to_string();
                                     let sym_style = self.resolve_run_style(&sym_rpr, None);
-                                    inlines.push(InlineIR::Text(TextRunIR {
+                                    let tr = TextRunIR {
                                         text: ch.to_string(),
                                         style: sym_style,
-                                    }));
+                                    };
+                                    if let Some(b) = run_border {
+                                        inlines.push(InlineIR::BorderedText { run: tr, border: b });
+                                    } else {
+                                        inlines.push(InlineIR::Text(tr));
+                                    }
                                 }
                             }
                         }
                         "cr" => {
-                            flush_run_text(text_buf, inlines, style);
-                            inlines.push(InlineIR::LineBreak);
+                            flush_run_text_bordered(text_buf, inlines, style, run_border);
+                            if style.size_pt > 0.5 {
+                                inlines.push(InlineIR::StyledLineBreak(Box::new(style.clone())));
+                            } else {
+                                inlines.push(InlineIR::LineBreak);
+                            }
                         }
                         "br" => {
-                            flush_run_text(text_buf, inlines, style);
+                            flush_run_text_bordered(text_buf, inlines, style, run_border);
                             let btype = attr_w(sub, "type").unwrap_or("textWrapping");
                             if btype.eq_ignore_ascii_case("page") {
                                 inlines.push(InlineIR::PageBreak);
                             } else if btype.eq_ignore_ascii_case("column") {
                                 inlines.push(InlineIR::ColumnBreak);
                             } else {
-                                inlines.push(InlineIR::LineBreak);
+                                let clear = match attr_w(sub, "clear") {
+                                    Some(c) if c.eq_ignore_ascii_case("all") => LineBreakClear::All,
+                                    Some(c) if c.eq_ignore_ascii_case("left") => LineBreakClear::Left,
+                                    Some(c) if c.eq_ignore_ascii_case("right") => LineBreakClear::Right,
+                                    _ => LineBreakClear::None,
+                                };
+                                if clear == LineBreakClear::None {
+                                    if style.size_pt > 0.5 {
+                                        inlines.push(InlineIR::StyledLineBreak(Box::new(style.clone())));
+                                    } else {
+                                        inlines.push(InlineIR::LineBreak);
+                                    }
+                                } else {
+                                    inlines.push(InlineIR::ClearBreak(clear));
+                                }
                             }
                         }
                         "drawing" => {
-                            flush_run_text(text_buf, inlines, style);
+                            flush_run_text_bordered(text_buf, inlines, style, run_border);
                             let inl_before = inlines.len();
                             let img_before = anchored_images.len();
                             let tb_before = anchored_textboxes.len();
@@ -3028,12 +3449,25 @@ impl<'a> ExtractCtx<'a> {
                                 anchored_images,
                                 anchored_textboxes,
                             );
-                            if rpr.position_pt.abs() > 1e-4 {
-                                for inl in &mut inlines[inl_before..] {
-                                    if let InlineIR::InlineImage(img) = inl {
+                            let run_line_metrics = (style.size_pt > 0.5).then(|| {
+                                let asc = style.win_ascent_ratio * style.size_pt;
+                                let desc = style.win_descent_ratio * style.size_pt;
+                                let single = (style.word_single_ratio * style.size_pt).max(asc + desc);
+                                (asc, desc, single)
+                            });
+                            for inl in &mut inlines[inl_before..] {
+                                if let InlineIR::InlineImage(img) = inl {
+                                    if rpr.position_pt.abs() > 1e-4 {
                                         img.position_pt = rpr.position_pt;
                                     }
+                                    img.run_line_metrics = run_line_metrics;
                                 }
+                            }
+                            for a in &mut anchored_images[img_before..] {
+                                a.anchor_inline_idx = inl_before;
+                            }
+                            for t in &mut anchored_textboxes[tb_before..] {
+                                t.anchor_inline_idx = inl_before;
                             }
                             if (anchored_images.len() > img_before || anchored_textboxes.len() > tb_before)
                                 && inlines.iter().any(|i| matches!(i, InlineIR::PageBreak))
@@ -3060,12 +3494,47 @@ impl<'a> ExtractCtx<'a> {
                                 anchored_images,
                                 anchored_textboxes,
                             );
-                            if rpr.position_pt.abs() > 1e-4 {
-                                for inl in &mut inlines[inl_before..] {
-                                    if let InlineIR::InlineImage(img) = inl {
+                            if sub.tag_name().name() == "object"
+                                && inlines.len() == inl_before
+                                && anchored_images.len() == img_before
+                                && anchored_textboxes.len() == tb_before
+                            {
+                                let obj_drawing = child_w(sub, "drawing").or_else(|| {
+                                    sub.children()
+                                        .filter(|c| c.is_element() && c.tag_name().name() == "AlternateContent")
+                                        .find_map(|ac| alternate_content_branch(ac).and_then(|b| child_w(b, "drawing")))
+                                });
+                                if let Some(drw) = obj_drawing {
+                                    self.extract_drawing(
+                                        drw,
+                                        part_path,
+                                        rels,
+                                        avail_w,
+                                        inlines,
+                                        anchored_images,
+                                        anchored_textboxes,
+                                    );
+                                }
+                            }
+                            let run_line_metrics = (style.size_pt > 0.5).then(|| {
+                                let asc = style.win_ascent_ratio * style.size_pt;
+                                let desc = style.win_descent_ratio * style.size_pt;
+                                let single = (style.word_single_ratio * style.size_pt).max(asc + desc);
+                                (asc, desc, single)
+                            });
+                            for inl in &mut inlines[inl_before..] {
+                                if let InlineIR::InlineImage(img) = inl {
+                                    if rpr.position_pt.abs() > 1e-4 {
                                         img.position_pt = rpr.position_pt;
                                     }
+                                    img.run_line_metrics = run_line_metrics;
                                 }
+                            }
+                            for a in &mut anchored_images[img_before..] {
+                                a.anchor_inline_idx = inl_before;
+                            }
+                            for t in &mut anchored_textboxes[tb_before..] {
+                                t.anchor_inline_idx = inl_before;
                             }
                             if (anchored_images.len() > img_before || anchored_textboxes.len() > tb_before)
                                 && inlines.iter().any(|i| matches!(i, InlineIR::PageBreak))
@@ -3172,11 +3641,53 @@ impl<'a> ExtractCtx<'a> {
         None
     }
 
+    fn build_drawing_rel_map(rels: &HashMap<String, RelEntry>) -> HashMap<String, String> {
+        let mut map = HashMap::with_capacity(rels.len());
+        for (id, entry) in rels {
+            if !entry.external && !entry.target.is_empty() {
+                let target = if entry.target.starts_with('/') {
+                    entry.target.clone()
+                } else {
+                    format!("/{}", entry.target)
+                };
+                map.insert(id.clone(), target);
+            }
+        }
+        map
+    }
+
+    fn try_render_drawing_node_svg(
+        &mut self,
+        node: Node,
+        w_pt: f64,
+        h_pt: f64,
+        part_path: &str,
+        rels: &HashMap<String, RelEntry>,
+        extra_transform: Option<(f64, i32, i32)>,
+    ) -> Option<(usize, f64, f64, f64, f64)> {
+        let rel_map = Self::build_drawing_rel_map(rels);
+        let (svg, ox, oy, vw, vh) = crate::smartart::drawing::render_drawing_svg(
+            node,
+            part_path,
+            &rel_map,
+            &self.parts,
+            &self.styles.theme,
+            w_pt,
+            h_pt,
+            extra_transform,
+        )?;
+        let id = self.intern_svg_bytes(svg.into_bytes());
+        Some((id, ox, oy, vw, vh))
+    }
+
     fn try_render_wsp_vector_svg(
         &mut self,
         wsp: Node,
         w_pt: f64,
         h_pt: f64,
+        part_path: &str,
+        rels: &HashMap<String, RelEntry>,
+        extra_transform: Option<(f64, i32, i32)>,
     ) -> Option<(usize, f64, f64, f64, f64)> {
         let sp_pr = wsp
             .children()
@@ -3185,18 +3696,67 @@ impl<'a> ExtractCtx<'a> {
                 wsp.descendants()
                     .find(|n| n.is_element() && n.tag_name().name() == "spPr")
             })?;
-        let (fill_color, border) = parse_drawing_shape_appearance(wsp, &self.styles.theme.colors);
-        let fill_hex = fill_color.map(|c| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b));
-        let stroke_hex = border.map(|b| format!("#{:02x}{:02x}{:02x}", b.color.r, b.color.g, b.color.b));
-        let stroke_w = border.map_or(0.0, |b| b.width_pt);
-        let dash_attr = match border.map(|b| b.dash) {
-            Some(DashKind::Dashed) => " stroke-dasharray=\"4,2\"",
-            Some(DashKind::Dotted) => " stroke-dasharray=\"1.5,1.5\"",
-            _ => "",
-        };
+        let prst = child_ns(sp_pr, A_NS, "prstGeom").and_then(|g| g.attribute("prst"));
+        let has_cust = child_ns(sp_pr, A_NS, "custGeom").is_some();
+        let has_rich_fill = child_ns(sp_pr, A_NS, "gradFill").is_some()
+            || child_ns(sp_pr, A_NS, "pattFill").is_some()
+            || child_ns(sp_pr, A_NS, "blipFill").is_some();
+        let has_line_ends_or_dash = child_ns(sp_pr, A_NS, "ln").is_some_and(|ln| {
+            child_ns(ln, A_NS, "headEnd")
+                .and_then(|e| e.attribute("type"))
+                .is_some_and(|t| t != "none")
+                || child_ns(ln, A_NS, "tailEnd")
+                    .and_then(|e| e.attribute("type"))
+                    .is_some_and(|t| t != "none")
+                || child_ns(ln, A_NS, "custDash").is_some()
+                || child_ns(ln, A_NS, "gradFill").is_some()
+        });
+        let has_xfrm_rot_or_flip = child_ns(sp_pr, A_NS, "xfrm").is_some_and(|xf| {
+            xf.attribute("rot")
+                .and_then(|s| s.parse::<f64>().ok())
+                .is_some_and(|r| {
+                    let d = (r / 60_000.0).rem_euclid(360.0);
+                    d > 0.05 && (360.0 - d) > 0.05
+                })
+                || matches!(xf.attribute("flipH"), Some("1" | "true"))
+                || matches!(xf.attribute("flipV"), Some("1" | "true"))
+        });
+        let has_alpha = sp_pr.descendants().any(|n| {
+            is_ns(n, A_NS, "alpha") || is_ns(n, A_NS, "alphaModFix") || is_ns(n, A_NS, "alphaMod")
+        });
+        let has_extra_xfrm = extra_transform
+            .is_some_and(|(r, fh, fv)| r.abs() > 0.05 || fh != 1 || fv != 1);
+        let non_rect_prst = prst.is_some_and(|p| p != "rect" && p != "actionButtonBlank");
+        let is_plain_rect = !has_cust
+            && !non_rect_prst
+            && !has_rich_fill
+            && !has_line_ends_or_dash
+            && !has_xfrm_rot_or_flip
+            && !has_alpha
+            && !has_extra_xfrm;
+        if is_plain_rect {
+            return None;
+        }
 
-        // 1. Custom vector geometry (`<a:custGeom>`).
+        // Delegate all complex DrawingML shapes (presets, custGeom, gradients, patterns, blipFill,
+        // arrowheads, rotation/flip, transparency, shadows, theme style refs) to the unified SVG renderer.
+        if let Some(res) =
+            self.try_render_drawing_node_svg(wsp, w_pt, h_pt, part_path, rels, extra_transform)
+        {
+            return Some(res);
+        }
+
+        // Fallback for custom geometry if `render_drawing_svg` produced no fill/stroke.
         if let Some(cg) = child_ns(sp_pr, A_NS, "custGeom") {
+            let (fill_color, border) = parse_drawing_shape_appearance(wsp, &self.styles.theme.colors);
+            let fill_hex = fill_color.map(|c| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b));
+            let stroke_hex = border.map(|b| format!("#{:02x}{:02x}{:02x}", b.color.r, b.color.g, b.color.b));
+            let stroke_w = border.map_or(0.0, |b| b.width_pt);
+            let dash_attr = match border.map(|b| b.dash) {
+                Some(DashKind::Dashed) => " stroke-dasharray=\"4,2\"",
+                Some(DashKind::Dotted) => " stroke-dasharray=\"1.5,1.5\"",
+                _ => "",
+            };
             if let Some(xf) = child_ns(sp_pr, A_NS, "xfrm") {
                 let sw = w_pt.max(1.0);
                 let sh = h_pt.max(1.0);
@@ -3217,78 +3777,7 @@ impl<'a> ExtractCtx<'a> {
                 }
             }
         }
-
-        // 2. Preset geometric shapes (`line`, `straightConnector1`, `ellipse`, `roundRect`).
-        let prst = child_ns(sp_pr, A_NS, "prstGeom").and_then(|g| g.attribute("prst"))?;
-        match prst {
-            "line" | "straightConnector1" => {
-                let stroke = stroke_hex.as_deref().unwrap_or("#000000");
-                let sw = stroke_w.max(0.5);
-                let xf = child_ns(sp_pr, A_NS, "xfrm");
-                let flip_h = xf.is_some_and(|x| matches!(x.attribute("flipH"), Some("1" | "true")));
-                let flip_v = xf.is_some_and(|x| matches!(x.attribute("flipV"), Some("1" | "true")));
-                let pad = (sw * 0.5).max(0.5);
-                let box_w = w_pt.max(sw).max(1.0);
-                let box_h = h_pt.max(sw).max(1.0);
-                let (x1, y1, x2, y2) = if h_pt <= 1.0 {
-                    (0.0, box_h * 0.5, box_w, box_h * 0.5)
-                } else if w_pt <= 1.0 {
-                    (box_w * 0.5, 0.0, box_w * 0.5, box_h)
-                } else {
-                    let (ax, bx) = if flip_h { (box_w - pad, pad) } else { (pad, box_w - pad) };
-                    let (ay, by) = if flip_v { (box_h - pad, pad) } else { (pad, box_h - pad) };
-                    (ax, ay, bx, by)
-                };
-                let svg = format!(
-                    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{box_w:.3}\" height=\"{box_h:.3}\" viewBox=\"0 0 {box_w:.3} {box_h:.3}\"><line x1=\"{x1:.3}\" y1=\"{y1:.3}\" x2=\"{x2:.3}\" y2=\"{y2:.3}\" stroke=\"{stroke}\" stroke-width=\"{sw:.3}\"{dash_attr}/></svg>"
-                );
-                let id = self.intern_svg_bytes(svg.into_bytes());
-                Some((id, 0.0, 0.0, box_w, box_h))
-            }
-            "ellipse" => {
-                if fill_hex.is_none() && stroke_hex.is_none() {
-                    return None;
-                }
-                let sw = w_pt.max(1.0);
-                let sh = h_pt.max(1.0);
-                let cx = sw * 0.5;
-                let cy = sh * 0.5;
-                let rx = (cx - stroke_w * 0.5).max(0.25);
-                let ry = (cy - stroke_w * 0.5).max(0.25);
-                let fill_attr = fill_hex.as_deref().unwrap_or("none");
-                let stroke_attr = stroke_hex
-                    .as_deref()
-                    .map(|c| format!(" stroke=\"{c}\" stroke-width=\"{stroke_w:.3}\"{dash_attr}"))
-                    .unwrap_or_default();
-                let svg = format!(
-                    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{sw:.3}\" height=\"{sh:.3}\" viewBox=\"0 0 {sw:.3} {sh:.3}\"><ellipse cx=\"{cx:.3}\" cy=\"{cy:.3}\" rx=\"{rx:.3}\" ry=\"{ry:.3}\" fill=\"{fill_attr}\"{stroke_attr}/></svg>"
-                );
-                let id = self.intern_svg_bytes(svg.into_bytes());
-                Some((id, 0.0, 0.0, sw, sh))
-            }
-            "roundRect" => {
-                if fill_hex.is_none() && stroke_hex.is_none() {
-                    return None;
-                }
-                let sw = w_pt.max(1.0);
-                let sh = h_pt.max(1.0);
-                let r = (sw.min(sh) * 0.16667).max(1.0);
-                let inset = stroke_w * 0.5;
-                let rw = (sw - stroke_w).max(0.5);
-                let rh = (sh - stroke_w).max(0.5);
-                let fill_attr = fill_hex.as_deref().unwrap_or("none");
-                let stroke_attr = stroke_hex
-                    .as_deref()
-                    .map(|c| format!(" stroke=\"{c}\" stroke-width=\"{stroke_w:.3}\"{dash_attr}"))
-                    .unwrap_or_default();
-                let svg = format!(
-                    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{sw:.3}\" height=\"{sh:.3}\" viewBox=\"0 0 {sw:.3} {sh:.3}\"><rect x=\"{inset:.3}\" y=\"{inset:.3}\" width=\"{rw:.3}\" height=\"{rh:.3}\" rx=\"{r:.3}\" ry=\"{r:.3}\" fill=\"{fill_attr}\"{stroke_attr}/></svg>"
-                );
-                let id = self.intern_svg_bytes(svg.into_bytes());
-                Some((id, 0.0, 0.0, sw, sh))
-            }
-            _ => None,
-        }
+        None
     }
 
     fn extract_drawing(
@@ -3374,23 +3863,90 @@ impl<'a> ExtractCtx<'a> {
                     orig_width_pt: w_pt,
                     orig_height_pt: h_pt,
                     rotation_deg: 0.0,
+                    flip_h: false,
+                    flip_v: false,
+                    opacity: 1.0,
                     crop: None,
                     effect_top_pt: inline_eff_t,
                     effect_bottom_pt: inline_eff_b,
                     position_pt: 0.0,
+                    run_line_metrics: None,
                 }));
                 return;
             }
 
-            let wpg_node = desc_ns(inline, A_NS, "graphicData")
-                .and_then(|gd| gd.children().find(|c| c.is_element() && c.tag_name().name() == "wgp"));
-            if let Some(wpg) = wpg_node {
+            let graphic_child = desc_ns(inline, A_NS, "graphicData")
+                .and_then(|gd| gd.children().find(|c| c.is_element()));
+
+            if let Some(wpg) = graphic_child
+                .filter(|c| matches!(c.tag_name().name(), "wgp" | "wpc"))
+            {
                 let mut w_pt = if raw_w > 0.5 { raw_w } else { avail_w.min(240.0) };
                 let mut h_pt = if raw_h > 0.5 { raw_h } else { 72.0 };
                 if w_pt > inline_cap_w && inline_cap_w > 10.0 {
                     let scale = inline_cap_w / w_pt;
                     w_pt = inline_cap_w;
                     h_pt *= scale;
+                }
+                if !group_has_nonempty_txbx(wpg) {
+                    if let Some((image_id, ox, oy, vw, vh)) =
+                        self.try_render_drawing_node_svg(wpg, w_pt, h_pt, part_path, rels, None)
+                    {
+                        if ox.abs() < 0.05 && oy.abs() < 0.05 {
+                            inlines.push(InlineIR::InlineImage(InlineImageIR {
+                                image_id,
+                                width_pt: vw,
+                                height_pt: vh,
+                                orig_width_pt: vw,
+                                orig_height_pt: vh,
+                                rotation_deg: 0.0,
+                                flip_h: false,
+                                flip_v: false,
+                                opacity: 1.0,
+                                crop: None,
+                                effect_top_pt: inline_eff_t,
+                                effect_bottom_pt: inline_eff_b,
+                                position_pt: 0.0,
+                                run_line_metrics: None,
+                            }));
+                        } else {
+                            inlines.push(InlineIR::InlineComposite(InlineCompositeIR {
+                                width_pt: w_pt,
+                                height_pt: h_pt + inline_eff_t + inline_eff_b,
+                                images: vec![AnchoredImageIR {
+                                    image_id,
+                                    width_pt: vw,
+                                    height_pt: vh,
+                                    offset_x_pt: ox,
+                                    offset_y_pt: inline_eff_t + oy,
+                                    h_align: None,
+                                    v_align: None,
+                                    rel_h: AnchorRelH::Column,
+                                    rel_v: AnchorRelV::Paragraph,
+                                    behind_doc: false,
+                                    relative_height: 0,
+                                    allow_overlap: true,
+                                    wrap_mode: WrapMode::None,
+                                    dist_left_pt: 0.0,
+                                    dist_right_pt: 0.0,
+                                    dist_top_pt: 0.0,
+                                    dist_bottom_pt: 0.0,
+                                    wrap_polygon: Vec::new(),
+                                    crop: None,
+                                    rotation_deg: 0.0,
+                                    flip_h: false,
+                                    flip_v: false,
+                                    opacity: 1.0,
+                                    svg_pad_x_pt: 0.0,
+                                    svg_pad_y_pt: 0.0,
+                                    after_page_break: false,
+                                    anchor_inline_idx: 0,
+                                }],
+                                textboxes: Vec::new(),
+                            }));
+                        }
+                        return;
+                    }
                 }
                 let mut sub_imgs = Vec::new();
                 let mut sub_txbxs = Vec::new();
@@ -3400,6 +3956,9 @@ impl<'a> ExtractCtx<'a> {
                     inline_eff_t,
                     w_pt,
                     h_pt,
+                    0.0,
+                    false,
+                    false,
                     AnchorRelH::Column,
                     AnchorRelV::Paragraph,
                     false,
@@ -3427,42 +3986,8 @@ impl<'a> ExtractCtx<'a> {
                 return;
             }
 
-            if let Some((image_id, mut orig_w, mut orig_h, crop, rot_deg)) =
-                self.extract_wp_graphic(inline, rels)
-            {
-                let has_rot = rot_deg.abs() > 0.05 && (rot_deg - 360.0).abs() > 0.05;
-                let (mut w_pt, mut h_pt) = if has_rot {
-                    let rad = rot_deg.to_radians();
-                    let c = rad.cos().abs();
-                    let s = rad.sin().abs();
-                    (orig_w * c + orig_h * s, orig_w * s + orig_h * c)
-                } else {
-                    (orig_w, orig_h)
-                };
-                if w_pt > inline_cap_w && inline_cap_w > 10.0 {
-                    let scale = inline_cap_w / w_pt;
-                    w_pt = inline_cap_w;
-                    h_pt *= scale;
-                    orig_w *= scale;
-                    orig_h *= scale;
-                }
-                inlines.push(InlineIR::InlineImage(InlineImageIR {
-                    image_id,
-                    width_pt: w_pt,
-                    height_pt: h_pt,
-                    orig_width_pt: orig_w,
-                    orig_height_pt: orig_h,
-                    rotation_deg: if has_rot { rot_deg } else { 0.0 },
-                    crop,
-                    effect_top_pt: inline_eff_t,
-                    effect_bottom_pt: inline_eff_b,
-                    position_pt: 0.0,
-                }));
-                return;
-            }
-
-            if let Some(wsp) = desc_ns(inline, A_NS, "graphicData")
-                .and_then(|gd| gd.children().find(|c| c.is_element() && c.tag_name().name() == "wsp"))
+            if let Some(wsp) = graphic_child
+                .filter(|c| matches!(c.tag_name().name(), "wsp" | "cxnSp"))
             {
                 let mut w_pt = if raw_w > 0.5 { raw_w } else { avail_w.min(180.0) };
                 let mut h_pt = if raw_h > 0.5 { raw_h } else { 24.0 };
@@ -3473,30 +3998,74 @@ impl<'a> ExtractCtx<'a> {
                 }
                 let (fill_color, border) =
                     parse_drawing_shape_appearance(wsp, &self.styles.theme.colors);
-                let (inset_left_pt, inset_right_pt, inset_top_pt, inset_bottom_pt, v_align) =
-                    parse_txbx_body_pr(wsp);
-                let blocks = if let Some(txbx_content) = desc_ns(wsp, W_NS, "txbxContent") {
+                let (inset_left_pt, inset_right_pt, inset_top_pt, inset_bottom_pt, v_align, font_scale, ln_spc_scale, auto_fit_height) =
+                    parse_txbx_body_pr_full(wsp);
+                let mut blocks = if let Some(txbx_content) = find_txbx_content(wsp) {
                     let inner_w = (w_pt - inset_left_pt - inset_right_pt).max(12.0);
                     self.extract_txbx_blocks(txbx_content, part_path, inner_w, fill_color)
                 } else {
                     Vec::new()
                 };
+                if font_scale < 0.999 || ln_spc_scale < 0.999 {
+                    apply_autofit_to_blocks(&mut blocks, font_scale, ln_spc_scale);
+                }
                 if blocks.is_empty() {
-                    if let Some((image_id, _, _, vw, vh)) =
-                        self.try_render_wsp_vector_svg(wsp, w_pt, h_pt)
+                    if let Some((image_id, ox, oy, vw, vh)) =
+                        self.try_render_wsp_vector_svg(wsp, w_pt, h_pt, part_path, rels, None)
                     {
-                        inlines.push(InlineIR::InlineImage(InlineImageIR {
-                            image_id,
-                            width_pt: vw,
-                            height_pt: vh,
-                            orig_width_pt: vw,
-                            orig_height_pt: vh,
-                            rotation_deg: 0.0,
-                            crop: None,
-                            effect_top_pt: inline_eff_t,
-                            effect_bottom_pt: inline_eff_b,
-                            position_pt: 0.0,
-                        }));
+                        if ox.abs() < 0.05 && oy.abs() < 0.05 {
+                            inlines.push(InlineIR::InlineImage(InlineImageIR {
+                                image_id,
+                                width_pt: vw,
+                                height_pt: vh,
+                                orig_width_pt: vw,
+                                orig_height_pt: vh,
+                                rotation_deg: 0.0,
+                                flip_h: false,
+                                flip_v: false,
+                                opacity: 1.0,
+                                crop: None,
+                                effect_top_pt: inline_eff_t,
+                                effect_bottom_pt: inline_eff_b,
+                                position_pt: 0.0,
+                                run_line_metrics: None,
+                            }));
+                        } else {
+                            inlines.push(InlineIR::InlineComposite(InlineCompositeIR {
+                                width_pt: w_pt,
+                                height_pt: h_pt + inline_eff_t + inline_eff_b,
+                                images: vec![AnchoredImageIR {
+                                    image_id,
+                                    width_pt: vw,
+                                    height_pt: vh,
+                                    offset_x_pt: ox,
+                                    offset_y_pt: inline_eff_t + oy,
+                                    h_align: None,
+                                    v_align: None,
+                                    rel_h: AnchorRelH::Column,
+                                    rel_v: AnchorRelV::Paragraph,
+                                    behind_doc: false,
+                                    relative_height: 0,
+                                    allow_overlap: true,
+                                    wrap_mode: WrapMode::None,
+                                    dist_left_pt: 0.0,
+                                    dist_right_pt: 0.0,
+                                    dist_top_pt: 0.0,
+                                    dist_bottom_pt: 0.0,
+                                    wrap_polygon: Vec::new(),
+                                    crop: None,
+                                    rotation_deg: 0.0,
+                                    flip_h: false,
+                                    flip_v: false,
+                                    opacity: 1.0,
+                                    svg_pad_x_pt: 0.0,
+                                    svg_pad_y_pt: 0.0,
+                                    after_page_break: false,
+                                    anchor_inline_idx: 0,
+                                }],
+                                textboxes: Vec::new(),
+                            }));
+                        }
                         return;
                     }
                 }
@@ -3505,7 +4074,7 @@ impl<'a> ExtractCtx<'a> {
                     let mut tb_fill = fill_color;
                     let mut tb_border = border;
                     if let Some((image_id, ox, oy, vw, vh)) =
-                        self.try_render_wsp_vector_svg(wsp, w_pt, h_pt)
+                        self.try_render_wsp_vector_svg(wsp, w_pt, h_pt, part_path, rels, None)
                     {
                         sub_imgs.push(AnchoredImageIR {
                             image_id,
@@ -3528,7 +4097,13 @@ impl<'a> ExtractCtx<'a> {
                             wrap_polygon: Vec::new(),
                             crop: None,
                             rotation_deg: 0.0,
+                            flip_h: false,
+                            flip_v: false,
+                            opacity: 1.0,
+                            svg_pad_x_pt: 0.0,
+                            svg_pad_y_pt: 0.0,
                             after_page_break: false,
+                            anchor_inline_idx: 0,
                         });
                         tb_fill = None;
                         tb_border = None;
@@ -3556,10 +4131,13 @@ impl<'a> ExtractCtx<'a> {
                         inset_top_pt,
                         inset_bottom_pt,
                         v_align,
+                        auto_fit_height,
+                        rotation_deg: parse_wsp_text_rotation_deg(wsp),
                         fill_color: tb_fill,
                         border: tb_border,
                         blocks,
                         after_page_break: false,
+                        anchor_inline_idx: 0,
                     };
                     inlines.push(InlineIR::InlineComposite(InlineCompositeIR {
                         width_pt: w_pt,
@@ -3568,6 +4146,115 @@ impl<'a> ExtractCtx<'a> {
                         textboxes: vec![tb],
                     }));
                 }
+                return;
+            }
+
+            if let Some(pic) = graphic_child.filter(|c| c.tag_name().name() == "pic") {
+                if pic_needs_rich_svg(pic) && raw_w > 0.5 && raw_h > 0.5 {
+                    let mut w_pt = raw_w;
+                    let mut h_pt = raw_h;
+                    if w_pt > inline_cap_w && inline_cap_w > 10.0 {
+                        let scale = inline_cap_w / w_pt;
+                        w_pt = inline_cap_w;
+                        h_pt *= scale;
+                    }
+                    if let Some((image_id, ox, oy, vw, vh)) =
+                        self.try_render_drawing_node_svg(pic, w_pt, h_pt, part_path, rels, None)
+                    {
+                        if ox.abs() < 0.05 && oy.abs() < 0.05 {
+                            inlines.push(InlineIR::InlineImage(InlineImageIR {
+                                image_id,
+                                width_pt: vw,
+                                height_pt: vh,
+                                orig_width_pt: vw,
+                                orig_height_pt: vh,
+                                rotation_deg: 0.0,
+                                flip_h: false,
+                                flip_v: false,
+                                opacity: 1.0,
+                                crop: None,
+                                effect_top_pt: inline_eff_t,
+                                effect_bottom_pt: inline_eff_b,
+                                position_pt: 0.0,
+                                run_line_metrics: None,
+                            }));
+                        } else {
+                            inlines.push(InlineIR::InlineComposite(InlineCompositeIR {
+                                width_pt: w_pt,
+                                height_pt: h_pt + inline_eff_t + inline_eff_b,
+                                images: vec![AnchoredImageIR {
+                                    image_id,
+                                    width_pt: vw,
+                                    height_pt: vh,
+                                    offset_x_pt: ox,
+                                    offset_y_pt: inline_eff_t + oy,
+                                    h_align: None,
+                                    v_align: None,
+                                    rel_h: AnchorRelH::Column,
+                                    rel_v: AnchorRelV::Paragraph,
+                                    behind_doc: false,
+                                    relative_height: 0,
+                                    allow_overlap: true,
+                                    wrap_mode: WrapMode::None,
+                                    dist_left_pt: 0.0,
+                                    dist_right_pt: 0.0,
+                                    dist_top_pt: 0.0,
+                                    dist_bottom_pt: 0.0,
+                                    wrap_polygon: Vec::new(),
+                                    crop: None,
+                                    rotation_deg: 0.0,
+                                    flip_h: false,
+                                    flip_v: false,
+                                    opacity: 1.0,
+                                    svg_pad_x_pt: 0.0,
+                                    svg_pad_y_pt: 0.0,
+                                    after_page_break: false,
+                                    anchor_inline_idx: 0,
+                                }],
+                                textboxes: Vec::new(),
+                            }));
+                        }
+                        return;
+                    }
+                }
+            }
+
+            if let Some((image_id, mut orig_w, mut orig_h, crop, rot_deg, flip_h, flip_v, opacity)) =
+                self.extract_wp_graphic(inline, rels)
+            {
+                let has_rot = rot_deg.abs() > 0.05 && (rot_deg - 360.0).abs() > 0.05;
+                let (mut w_pt, mut h_pt) = if has_rot {
+                    let rad = rot_deg.to_radians();
+                    let c = rad.cos().abs();
+                    let s = rad.sin().abs();
+                    (orig_w * c + orig_h * s, orig_w * s + orig_h * c)
+                } else {
+                    (orig_w, orig_h)
+                };
+                if w_pt > inline_cap_w && inline_cap_w > 10.0 {
+                    let scale = inline_cap_w / w_pt;
+                    w_pt = inline_cap_w;
+                    h_pt *= scale;
+                    orig_w *= scale;
+                    orig_h *= scale;
+                }
+                inlines.push(InlineIR::InlineImage(InlineImageIR {
+                    image_id,
+                    width_pt: w_pt,
+                    height_pt: h_pt,
+                    orig_width_pt: orig_w,
+                    orig_height_pt: orig_h,
+                    rotation_deg: if has_rot { rot_deg } else { 0.0 },
+                    flip_h,
+                    flip_v,
+                    opacity,
+                    crop,
+                    effect_top_pt: inline_eff_t,
+                    effect_bottom_pt: inline_eff_b,
+                    position_pt: 0.0,
+                    run_line_metrics: None,
+                }));
+                return;
             }
         } else if let Some(anchor) = child_ns(drawing, WP_NS, "anchor") {
             if matches!(anchor.attribute("hidden"), Some("1" | "true")) {
@@ -3588,20 +4275,64 @@ impl<'a> ExtractCtx<'a> {
                 wrap_polygon,
             ) = parse_anchor_wrap(anchor);
 
-            let (raw_w, raw_h) = child_ns(anchor, WP_NS, "extent")
-                .map(|ex| {
-                    (
-                        ex.attribute("cx")
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .map(|v| (v / 12_700.0).max(1.0))
-                            .unwrap_or(144.0),
-                        ex.attribute("cy")
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .map(|v| (v / 12_700.0).max(1.0))
-                            .unwrap_or(36.0),
-                    )
+            let ext_node = child_ns(anchor, WP_NS, "extent");
+            let ext_w_opt = ext_node
+                .and_then(|ex| ex.attribute("cx"))
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|v| (v / 12_700.0).max(0.0));
+            let ext_h_opt = ext_node
+                .and_then(|ex| ex.attribute("cy"))
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|v| (v / 12_700.0).max(0.0));
+            let rel_w_opt = if ext_w_opt.is_none_or(|w| w <= 0.0) {
+                child_ns(anchor, WP14_NS, "sizeRelH").and_then(|srel_h| {
+                    let frac = child_ns(srel_h, WP14_NS, "pctWidth")
+                        .and_then(|n| n.text())
+                        .and_then(drawing_percentage)?;
+                    if frac <= 0.0 {
+                        return None;
+                    }
+                    let ref_w = match srel_h.attribute("relativeFrom").unwrap_or("margin") {
+                        "page" => self.current_page_w_pt,
+                        "leftMargin" | "insideMargin" => self.current_mar_left_pt,
+                        "rightMargin" | "outsideMargin" => self.current_mar_right_pt,
+                        _ => avail_w,
+                    };
+                    Some((ref_w * frac).max(1.0))
                 })
-                .unwrap_or((144.0, 36.0));
+            } else {
+                None
+            };
+            let rel_h_opt = if ext_h_opt.is_none_or(|h| h <= 0.0) {
+                child_ns(anchor, WP14_NS, "sizeRelV").and_then(|srel_v| {
+                    let frac = child_ns(srel_v, WP14_NS, "pctHeight")
+                        .and_then(|n| n.text())
+                        .and_then(drawing_percentage)?;
+                    if frac <= 0.0 {
+                        return None;
+                    }
+                    let ref_h = match srel_v.attribute("relativeFrom").unwrap_or("margin") {
+                        "page" => self.current_page_h_pt,
+                        "topMargin" => self.current_mar_top_pt,
+                        "bottomMargin" => self.current_mar_bottom_pt,
+                        _ => (self.current_page_h_pt
+                            - self.current_mar_top_pt
+                            - self.current_mar_bottom_pt)
+                            .max(72.0),
+                    };
+                    Some((ref_h * frac).max(1.0))
+                })
+            } else {
+                None
+            };
+            let raw_w = rel_w_opt
+                .or_else(|| ext_w_opt.map(|v| v.max(1.0)))
+                .unwrap_or(144.0);
+            let raw_h = rel_h_opt
+                .or_else(|| ext_h_opt.map(|v| v.max(1.0)))
+                .unwrap_or(36.0);
+            let exact_w = rel_w_opt.or(ext_w_opt).unwrap_or(144.0);
+            let exact_h = rel_h_opt.or(ext_h_opt).unwrap_or(36.0);
 
             if let Some((image_id, w_pt, h_pt)) =
                 self.try_extract_diagram_or_chart(anchor, part_path, rels, raw_w, raw_h, avail_w)
@@ -3636,16 +4367,24 @@ impl<'a> ExtractCtx<'a> {
                     wrap_polygon,
                     crop: None,
                     rotation_deg: 0.0,
+                    flip_h: false,
+                    flip_v: false,
+                    opacity: 1.0,
+                    svg_pad_x_pt: 0.0,
+                    svg_pad_y_pt: 0.0,
                     after_page_break: false,
+                    anchor_inline_idx: 0,
                 });
                 return;
             }
 
-            let wpg_node = desc_ns(anchor, A_NS, "graphicData")
-                .and_then(|gd| gd.children().find(|c| c.is_element() && c.tag_name().name() == "wgp"));
+            let graphic_child = desc_ns(anchor, A_NS, "graphicData")
+                .and_then(|gd| gd.children().find(|c| c.is_element()));
 
-            if let Some(wpg) = wpg_node {
-                if child_ns(anchor, WP_NS, "extent").is_some() {
+            if let Some(wpg) = graphic_child
+                .filter(|c| matches!(c.tag_name().name(), "wgp" | "wpc"))
+            {
+                if child_ns(anchor, WP_NS, "extent").is_some() || rel_w_opt.is_some() || rel_h_opt.is_some() {
                     let w_pt = raw_w;
                     let h_pt = raw_h;
                     let (rel_h, offset_x_pt, h_align) =
@@ -3657,6 +4396,42 @@ impl<'a> ExtractCtx<'a> {
                         self.current_mar_bottom_pt,
                         h_pt,
                     );
+                    if !group_has_nonempty_txbx(wpg) {
+                        if let Some((image_id, ox, oy, _vw, _vh)) =
+                            self.try_render_drawing_node_svg(wpg, exact_w, exact_h, part_path, rels, None)
+                        {
+                            anchored_images.push(AnchoredImageIR {
+                                image_id,
+                                width_pt: exact_w,
+                                height_pt: exact_h,
+                                offset_x_pt,
+                                offset_y_pt,
+                                h_align,
+                                v_align,
+                                rel_h,
+                                rel_v,
+                                behind_doc,
+                                relative_height,
+                                allow_overlap,
+                                wrap_mode,
+                                dist_left_pt,
+                                dist_right_pt,
+                                dist_top_pt,
+                                dist_bottom_pt,
+                                wrap_polygon,
+                                crop: None,
+                                rotation_deg: 0.0,
+                                flip_h: false,
+                                flip_v: false,
+                                opacity: 1.0,
+                                svg_pad_x_pt: (-ox).max(0.0),
+                                svg_pad_y_pt: (-oy).max(0.0),
+                                after_page_break: false,
+                                anchor_inline_idx: 0,
+                            });
+                            return;
+                        }
+                    }
                     let ref_w = match rel_h {
                         AnchorRelH::Page => self.current_page_w_pt,
                         _ => avail_w,
@@ -3684,6 +4459,9 @@ impl<'a> ExtractCtx<'a> {
                         base_y_pt,
                         w_pt,
                         h_pt,
+                        0.0,
+                        false,
+                        false,
                         rel_h,
                         rel_v,
                         behind_doc,
@@ -3701,7 +4479,7 @@ impl<'a> ExtractCtx<'a> {
                         0,
                     );
                 }
-            } else if let Some(txbx_content) = desc_ns(anchor, W_NS, "txbxContent") {
+            } else if let Some(txbx_content) = find_txbx_content(anchor) {
                 if let Some(extent) = child_ns(anchor, WP_NS, "extent") {
                     let w_pt = extent
                         .attribute("cx")
@@ -3722,46 +4500,56 @@ impl<'a> ExtractCtx<'a> {
                         self.current_mar_bottom_pt,
                         h_pt,
                     );
-                    let (inset_left_pt, inset_right_pt, inset_top_pt, inset_bottom_pt, v_align) =
-                        parse_txbx_body_pr(anchor);
+                    let (inset_left_pt, inset_right_pt, inset_top_pt, inset_bottom_pt, v_align, font_scale, ln_spc_scale, auto_fit_height) =
+                        parse_txbx_body_pr_full(anchor);
                     let (mut fill_color, mut border) =
                         parse_drawing_shape_appearance(anchor, &self.styles.theme.colors);
                     let orig_fill_color = fill_color;
-                    if let Some(wsp) = desc_ns(anchor, A_NS, "graphicData")
-                        .and_then(|gd| gd.children().find(|c| c.is_element() && c.tag_name().name() == "wsp"))
-                    {
-                        if let Some((image_id, ox, oy, vw, vh)) =
-                            self.try_render_wsp_vector_svg(wsp, w_pt, h_pt)
+                    let wsp_opt = graphic_child
+                        .filter(|c| matches!(c.tag_name().name(), "wsp" | "cxnSp"));
+                    let text_rot = wsp_opt.map_or(0.0, parse_wsp_text_rotation_deg);
+                    if let Some(wsp) = wsp_opt {
+                        if let Some((image_id, ox, oy, _vw, _vh)) =
+                            self.try_render_wsp_vector_svg(wsp, w_pt, h_pt, part_path, rels, None)
                         {
                             anchored_images.push(AnchoredImageIR {
                                 image_id,
-                                width_pt: vw,
-                                height_pt: vh,
-                                offset_x_pt: offset_x_pt + ox,
-                                offset_y_pt: offset_y_pt + oy,
+                                width_pt: w_pt,
+                                height_pt: h_pt,
+                                offset_x_pt,
+                                offset_y_pt,
                                 h_align,
                                 v_align: v_anchor_align,
                                 rel_h,
                                 rel_v,
                                 behind_doc,
                                 relative_height,
-                                allow_overlap,
-                                wrap_mode,
-                                dist_left_pt,
-                                dist_right_pt,
-                                dist_top_pt,
-                                dist_bottom_pt,
-                                wrap_polygon: wrap_polygon.clone(),
+                                allow_overlap: true,
+                                wrap_mode: WrapMode::None,
+                                dist_left_pt: 0.0,
+                                dist_right_pt: 0.0,
+                                dist_top_pt: 0.0,
+                                dist_bottom_pt: 0.0,
+                                wrap_polygon: Vec::new(),
                                 crop: None,
                                 rotation_deg: 0.0,
+                                flip_h: false,
+                                flip_v: false,
+                                opacity: 1.0,
+                                svg_pad_x_pt: (-ox).max(0.0),
+                                svg_pad_y_pt: (-oy).max(0.0),
                                 after_page_break: false,
+                                anchor_inline_idx: 0,
                             });
                             fill_color = None;
                             border = None;
                         }
                     }
                     let inner_w = (w_pt - inset_left_pt - inset_right_pt).max(12.0);
-                    let blocks = self.extract_txbx_blocks(txbx_content, part_path, inner_w, orig_fill_color);
+                    let mut blocks = self.extract_txbx_blocks(txbx_content, part_path, inner_w, orig_fill_color);
+                    if font_scale < 0.999 || ln_spc_scale < 0.999 {
+                        apply_autofit_to_blocks(&mut blocks, font_scale, ln_spc_scale);
+                    }
                     if !blocks.is_empty() || fill_color.is_some() || border.is_some() {
                         anchored_textboxes.push(AnchoredTextBoxIR {
                             width_pt: w_pt,
@@ -3786,69 +4574,40 @@ impl<'a> ExtractCtx<'a> {
                             inset_top_pt,
                             inset_bottom_pt,
                             v_align,
+                            auto_fit_height,
+                            rotation_deg: text_rot,
                             fill_color,
                             border,
                             blocks,
                             after_page_break: false,
+                            anchor_inline_idx: 0,
                         });
                     }
                 }
-            } else if let Some((image_id, w_pt, h_pt, crop, rotation_deg)) = self.extract_wp_graphic(anchor, rels) {
-                let (rel_h, offset_x_pt, h_align) =
-                    parse_anchor_pos_h(anchor, avail_w, self.current_page_w_pt, w_pt);
-                let (rel_v, offset_y_pt, v_align) = parse_anchor_pos_v(
-                    anchor,
-                    self.current_page_h_pt,
-                    self.current_mar_top_pt,
-                    self.current_mar_bottom_pt,
-                    h_pt,
-                );
-
-                anchored_images.push(AnchoredImageIR {
-                    image_id,
-                    width_pt: w_pt,
-                    height_pt: h_pt,
-                    offset_x_pt,
-                    offset_y_pt,
-                    h_align,
-                    v_align,
-                    rel_h,
-                    rel_v,
-                    behind_doc,
-                    relative_height,
-                    allow_overlap,
-                    wrap_mode,
-                    dist_left_pt,
-                    dist_right_pt,
-                    dist_top_pt,
-                    dist_bottom_pt,
-                    wrap_polygon,
-                    crop,
-                    rotation_deg,
-                    after_page_break: false,
-                });
-            } else if let Some(wsp) = desc_ns(anchor, A_NS, "graphicData")
-                .and_then(|gd| gd.children().find(|c| c.is_element() && c.tag_name().name() == "wsp"))
+            } else if let Some(wsp) = graphic_child
+                .filter(|c| matches!(c.tag_name().name(), "wsp" | "cxnSp"))
             {
-                let (w_pt, h_pt) = (raw_w.max(0.5), raw_h.max(0.5));
+                let (w_pt, h_pt) = (exact_w, exact_h);
+                let box_w = w_pt.max(0.5);
+                let box_h = h_pt.max(0.5);
                 let (rel_h, offset_x_pt, h_align) =
-                    parse_anchor_pos_h(anchor, avail_w, self.current_page_w_pt, w_pt);
+                    parse_anchor_pos_h(anchor, avail_w, self.current_page_w_pt, box_w);
                 let (rel_v, offset_y_pt, v_anchor_align) = parse_anchor_pos_v(
                     anchor,
                     self.current_page_h_pt,
                     self.current_mar_top_pt,
                     self.current_mar_bottom_pt,
-                    h_pt,
+                    box_h,
                 );
-                if let Some((image_id, ox, oy, vw, vh)) =
-                    self.try_render_wsp_vector_svg(wsp, w_pt, h_pt)
+                if let Some((image_id, ox, oy, _vw, _vh)) =
+                    self.try_render_wsp_vector_svg(wsp, w_pt, h_pt, part_path, rels, None)
                 {
                     anchored_images.push(AnchoredImageIR {
                         image_id,
-                        width_pt: vw,
-                        height_pt: vh,
-                        offset_x_pt: offset_x_pt + ox,
-                        offset_y_pt: offset_y_pt + oy,
+                        width_pt: w_pt,
+                        height_pt: h_pt,
+                        offset_x_pt,
+                        offset_y_pt,
                         h_align,
                         v_align: v_anchor_align,
                         rel_h,
@@ -3864,15 +4623,21 @@ impl<'a> ExtractCtx<'a> {
                         wrap_polygon,
                         crop: None,
                         rotation_deg: 0.0,
+                        flip_h: false,
+                        flip_v: false,
+                        opacity: 1.0,
+                        svg_pad_x_pt: (-ox).max(0.0),
+                        svg_pad_y_pt: (-oy).max(0.0),
                         after_page_break: false,
+                        anchor_inline_idx: 0,
                     });
                 } else {
                     let (fill_color, border) =
                         parse_drawing_shape_appearance(wsp, &self.styles.theme.colors);
                     if fill_color.is_some() || border.is_some() {
                         anchored_textboxes.push(AnchoredTextBoxIR {
-                            width_pt: w_pt,
-                            height_pt: h_pt,
+                            width_pt: box_w,
+                            height_pt: box_h,
                             offset_x_pt,
                             offset_y_pt,
                             h_align,
@@ -3893,12 +4658,110 @@ impl<'a> ExtractCtx<'a> {
                             inset_top_pt: 0.0,
                             inset_bottom_pt: 0.0,
                             v_align: CellVAlign::Top,
+                            auto_fit_height: false,
+                            rotation_deg: 0.0,
                             fill_color,
                             border,
                             blocks: Vec::new(),
                             after_page_break: false,
+                            anchor_inline_idx: 0,
                         });
                     }
+                }
+            } else {
+                if let Some(pic) = graphic_child
+                    .filter(|c| c.tag_name().name() == "pic" && pic_needs_rich_svg(*c))
+                {
+                    let w_pt = raw_w;
+                    let h_pt = raw_h;
+                    let (rel_h, offset_x_pt, h_align) =
+                        parse_anchor_pos_h(anchor, avail_w, self.current_page_w_pt, w_pt);
+                    let (rel_v, offset_y_pt, v_align) = parse_anchor_pos_v(
+                        anchor,
+                        self.current_page_h_pt,
+                        self.current_mar_top_pt,
+                        self.current_mar_bottom_pt,
+                        h_pt,
+                    );
+                    if let Some((image_id, ox, oy, _vw, _vh)) =
+                        self.try_render_drawing_node_svg(pic, w_pt, h_pt, part_path, rels, None)
+                    {
+                        anchored_images.push(AnchoredImageIR {
+                            image_id,
+                            width_pt: w_pt,
+                            height_pt: h_pt,
+                            offset_x_pt,
+                            offset_y_pt,
+                            h_align,
+                            v_align,
+                            rel_h,
+                            rel_v,
+                            behind_doc,
+                            relative_height,
+                            allow_overlap,
+                            wrap_mode,
+                            dist_left_pt,
+                            dist_right_pt,
+                            dist_top_pt,
+                            dist_bottom_pt,
+                            wrap_polygon,
+                            crop: None,
+                            rotation_deg: 0.0,
+                            flip_h: false,
+                            flip_v: false,
+                            opacity: 1.0,
+                            svg_pad_x_pt: (-ox).max(0.0),
+                            svg_pad_y_pt: (-oy).max(0.0),
+                            after_page_break: false,
+                            anchor_inline_idx: 0,
+                        });
+                        return;
+                    }
+                }
+                if let Some((image_id, g_w_pt, g_h_pt, crop, rotation_deg, flip_h, flip_v, opacity)) =
+                    self.extract_wp_graphic(anchor, rels)
+                {
+                    let w_pt = rel_w_opt.unwrap_or(g_w_pt);
+                    let h_pt = rel_h_opt.unwrap_or(g_h_pt);
+                    let (rel_h, offset_x_pt, h_align) =
+                        parse_anchor_pos_h(anchor, avail_w, self.current_page_w_pt, w_pt);
+                    let (rel_v, offset_y_pt, v_align) = parse_anchor_pos_v(
+                        anchor,
+                        self.current_page_h_pt,
+                        self.current_mar_top_pt,
+                        self.current_mar_bottom_pt,
+                        h_pt,
+                    );
+
+                    anchored_images.push(AnchoredImageIR {
+                        image_id,
+                        width_pt: w_pt,
+                        height_pt: h_pt,
+                        offset_x_pt,
+                        offset_y_pt,
+                        h_align,
+                        v_align,
+                        rel_h,
+                        rel_v,
+                        behind_doc,
+                        relative_height,
+                        allow_overlap,
+                        wrap_mode,
+                        dist_left_pt,
+                        dist_right_pt,
+                        dist_top_pt,
+                        dist_bottom_pt,
+                        wrap_polygon,
+                        crop,
+                        rotation_deg,
+                        flip_h,
+                        flip_v,
+                        opacity,
+                        svg_pad_x_pt: 0.0,
+                        svg_pad_y_pt: 0.0,
+                        after_page_break: false,
+                        anchor_inline_idx: 0,
+                    });
                 }
             }
         }
@@ -3948,13 +4811,7 @@ impl<'a> ExtractCtx<'a> {
         &mut self,
         wp_frame: Node,
         rels: &HashMap<String, RelEntry>,
-    ) -> Option<(usize, f64, f64, Option<ImageCropRect>, f64)> {
-        let extent = child_ns(wp_frame, WP_NS, "extent")?;
-        let cx = extent.attribute("cx")?.parse::<f64>().ok()?;
-        let cy = extent.attribute("cy")?.parse::<f64>().ok()?;
-        let w_pt = (cx / 12_700.0).max(1.0);
-        let h_pt = (cy / 12_700.0).max(1.0);
-
+    ) -> Option<(usize, f64, f64, Option<ImageCropRect>, f64, bool, bool, f32)> {
         let blip = desc_ns(wp_frame, A_NS, "blip")?;
         // Prefer vector `<asvg:svgBlip r:embed="..."/>` when present inside `<a:extLst>`.
         let svg_rid = child_ns(blip, A_NS, "extLst")
@@ -3962,27 +4819,74 @@ impl<'a> ExtractCtx<'a> {
                 desc_ns(ext, SVG_NS, "svgBlip")
                     .or_else(|| ext.descendants().find(|n| n.is_element() && n.tag_name().name() == "svgBlip"))
             })
-            .and_then(|svg| attr_ns(svg, R_NS, "embed"));
+            .and_then(|svg| attr_ns(svg, R_NS, "embed").or_else(|| attr_ns(svg, R_NS, "link")));
         let (blip_gain, blip_bl, blip_gs) = extract_blip_tone(blip);
         let image_id = svg_rid
             .and_then(|rid| rels.get(rid).filter(|e| !e.external))
             .and_then(|entry| self.intern_image(&entry.target))
             .or_else(|| {
-                let rid = attr_ns(blip, R_NS, "embed")?;
+                let rid = attr_ns(blip, R_NS, "embed")
+                    .or_else(|| attr_ns(blip, R_NS, "link"))?;
                 let entry = rels.get(rid).filter(|e| !e.external)?;
                 self.intern_image_with_tone(&entry.target, blip_gain, blip_bl, blip_gs)
             })?;
+
+        let read_emu_pt = |node: Node, attr: &str| -> Option<f64> {
+            let raw = node.attribute(attr)?;
+            if let Some(pt) = universal_measure_in_points(raw) {
+                return (pt > 0.0).then_some(pt);
+            }
+            raw.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v / 12_700.0)
+        };
+        let wp_ext = child_ns(wp_frame, WP_NS, "extent");
+        let xfrm = desc_ns(wp_frame, A_NS, "xfrm");
+        let a_ext = xfrm.and_then(|xf| child_ns(xf, A_NS, "ext"));
+        let mut w_opt = wp_ext
+            .and_then(|ex| read_emu_pt(ex, "cx"))
+            .or_else(|| a_ext.and_then(|ex| read_emu_pt(ex, "cx")));
+        let mut h_opt = wp_ext
+            .and_then(|ex| read_emu_pt(ex, "cy"))
+            .or_else(|| a_ext.and_then(|ex| read_emu_pt(ex, "cy")));
+        if w_opt.is_none() || h_opt.is_none() {
+            if let Some(asset) = self.images.get(image_id) {
+                if let Ok(reader) =
+                    image::ImageReader::new(Cursor::new(&asset.bytes)).with_guessed_format()
+                {
+                    if let Ok((pw, ph)) = reader.into_dimensions() {
+                        if pw > 0 && ph > 0 {
+                            let nat_w = (f64::from(pw) * 72.0 / 96.0).max(1.0);
+                            let nat_h = (f64::from(ph) * 72.0 / 96.0).max(1.0);
+                            w_opt = w_opt.or(Some(nat_w));
+                            h_opt = h_opt.or(Some(nat_h));
+                        }
+                    }
+                }
+            }
+        }
+        let w_pt = w_opt.unwrap_or(144.0).max(1.0);
+        let h_pt = h_opt.unwrap_or(108.0).max(1.0);
 
         let crop = blip
             .parent()
             .and_then(|bf| child_ns(bf, A_NS, "srcRect"))
             .and_then(parse_src_rect);
-        let rotation_deg = desc_ns(wp_frame, A_NS, "xfrm")
+        let rotation_deg = xfrm
             .and_then(|xf| xf.attribute("rot"))
             .and_then(|s| s.parse::<f64>().ok())
             .map(|r| (r / 60_000.0).rem_euclid(360.0))
             .unwrap_or(0.0);
-        Some((image_id, w_pt, h_pt, crop, rotation_deg))
+        let flip_h = xfrm.is_some_and(|xf| matches!(xf.attribute("flipH"), Some("1" | "true")));
+        let flip_v = xfrm.is_some_and(|xf| matches!(xf.attribute("flipV"), Some("1" | "true")));
+        let opacity = child_ns(blip, A_NS, "alphaModFix")
+            .and_then(|n| n.attribute("amt"))
+            .and_then(drawing_percentage)
+            .map(|v| v.clamp(0.0, 1.0) as f32)
+            .unwrap_or(1.0);
+        Some((image_id, w_pt, h_pt, crop, rotation_deg, flip_h, flip_v, opacity))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3993,11 +4897,14 @@ impl<'a> ExtractCtx<'a> {
         dst_y_pt: f64,
         dst_w_pt: f64,
         dst_h_pt: f64,
+        parent_rot_deg: f64,
+        parent_flip_h: bool,
+        parent_flip_v: bool,
         rel_h: AnchorRelH,
         rel_v: AnchorRelV,
         behind_doc: bool,
         relative_height: u32,
-        allow_overlap: bool,
+        _allow_overlap: bool,
         wrap_mode: WrapMode,
         dist_left_pt: f64,
         dist_right_pt: f64,
@@ -4016,6 +4923,30 @@ impl<'a> ExtractCtx<'a> {
             .children()
             .find(|c| c.is_element() && c.tag_name().name() == "grpSpPr")
             .and_then(|pr| child_ns(pr, A_NS, "xfrm"));
+        let local_rot = grp_xfrm
+            .and_then(|xf| xf.attribute("rot"))
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|r| (r / 60_000.0).rem_euclid(360.0))
+            .unwrap_or(0.0);
+        let local_fh = grp_xfrm.is_some_and(|xf| matches!(xf.attribute("flipH"), Some("1" | "true")));
+        let local_fv = grp_xfrm.is_some_and(|xf| matches!(xf.attribute("flipV"), Some("1" | "true")));
+        let acc_fh = parent_flip_h ^ local_fh;
+        let acc_fv = parent_flip_v ^ local_fv;
+        let eff_local_rot = if parent_flip_h ^ parent_flip_v {
+            -local_rot
+        } else {
+            local_rot
+        };
+        let acc_rot = (parent_rot_deg + eff_local_rot).rem_euclid(360.0);
+        let acc_extra = if acc_rot.abs() > 0.05 && (360.0 - acc_rot) > 0.05
+            || acc_fh
+            || acc_fv
+        {
+            Some((acc_rot, if acc_fh { -1 } else { 1 }, if acc_fv { -1 } else { 1 }))
+        } else {
+            None
+        };
+
         let (ch_x, ch_y) = grp_xfrm
             .and_then(|xf| child_ns(xf, A_NS, "chOff"))
             .map(|o| {
@@ -4044,6 +4975,9 @@ impl<'a> ExtractCtx<'a> {
         } else {
             1.0 / 12_700.0
         };
+        let grp_cx = dst_x_pt + dst_w_pt * 0.5;
+        let grp_cy = dst_y_pt + dst_h_pt * 0.5;
+        let (rot_sin, rot_cos) = acc_rot.to_radians().sin_cos();
 
         let parse_child_rect = |node: Node, pr_name: &str| -> Option<(f64, f64, f64, f64)> {
             let xfrm = node
@@ -4056,12 +4990,25 @@ impl<'a> ExtractCtx<'a> {
             let oy = off.attribute("y")?.parse::<f64>().ok()?;
             let ecx = ext.attribute("cx")?.parse::<f64>().ok()?;
             let ecy = ext.attribute("cy")?.parse::<f64>().ok()?;
-            Some((
-                dst_x_pt + (ox - ch_x) * sx,
-                dst_y_pt + (oy - ch_y) * sy,
-                (ecx * sx).max(0.5),
-                (ecy * sy).max(0.5),
-            ))
+            let raw_x = dst_x_pt + (ox - ch_x) * sx;
+            let raw_y = dst_y_pt + (oy - ch_y) * sy;
+            let w = (ecx * sx).max(0.0);
+            let h = (ecy * sy).max(0.0);
+            let mut dcx = (raw_x + w * 0.5) - grp_cx;
+            let mut dcy = (raw_y + h * 0.5) - grp_cy;
+            if acc_fh {
+                dcx = -dcx;
+            }
+            if acc_fv {
+                dcy = -dcy;
+            }
+            if acc_rot.abs() > 0.05 && (360.0 - acc_rot) > 0.05 {
+                let rx = dcx * rot_cos - dcy * rot_sin;
+                let ry = dcx * rot_sin + dcy * rot_cos;
+                dcx = rx;
+                dcy = ry;
+            }
+            Some((grp_cx + dcx - w * 0.5, grp_cy + dcy - h * 0.5, w, h))
         };
 
         for (child_idx, ch) in group.children().filter(|c| c.is_element()).enumerate() {
@@ -4070,17 +5017,61 @@ impl<'a> ExtractCtx<'a> {
                 "grpSp" | "wgp" => {
                     let (nx, ny, nw, nh) = parse_child_rect(ch, "grpSpPr")
                         .unwrap_or((dst_x_pt, dst_y_pt, dst_w_pt, dst_h_pt));
+                    if !group_has_nonempty_txbx(ch) {
+                        if let Some((image_id, ox, oy, _vw, _vh)) = self.try_render_drawing_node_svg(
+                            ch,
+                            nw,
+                            nh,
+                            part_path,
+                            rels,
+                            acc_extra,
+                        ) {
+                            anchored_images.push(AnchoredImageIR {
+                                image_id,
+                                width_pt: nw,
+                                height_pt: nh,
+                                offset_x_pt: nx,
+                                offset_y_pt: ny,
+                                h_align: None,
+                                v_align: None,
+                                rel_h,
+                                rel_v,
+                                behind_doc,
+                                relative_height: z_order,
+                                allow_overlap: true,
+                                wrap_mode,
+                                dist_left_pt,
+                                dist_right_pt,
+                                dist_top_pt,
+                                dist_bottom_pt,
+                                wrap_polygon: Vec::new(),
+                                crop: None,
+                                rotation_deg: 0.0,
+                                flip_h: false,
+                                flip_v: false,
+                                opacity: 1.0,
+                                svg_pad_x_pt: (-ox).max(0.0),
+                                svg_pad_y_pt: (-oy).max(0.0),
+                                after_page_break: false,
+                                anchor_inline_idx: 0,
+                            });
+                            continue;
+                        }
+                    }
                     self.extract_wpg_group(
                         ch,
                         nx,
                         ny,
-                        nw,
-                        nh,
+                        nw.max(0.5),
+                        nh.max(0.5),
+                        acc_rot,
+                        acc_fh,
+                        acc_fv,
                         rel_h,
                         rel_v,
                         behind_doc,
                         z_order,
-                        allow_overlap,
+                        true,
                         wrap_mode,
                         dist_left_pt,
                         dist_right_pt,
@@ -4094,9 +5085,52 @@ impl<'a> ExtractCtx<'a> {
                     );
                 }
                 "pic" => {
-                    let Some((px, py, pw, ph)) = parse_child_rect(ch, "spPr") else {
+                    let Some((px, py, pw_raw, ph_raw)) = parse_child_rect(ch, "spPr") else {
                         continue;
                     };
+                    let pw = pw_raw.max(0.5);
+                    let ph = ph_raw.max(0.5);
+                    if pic_needs_rich_svg(ch) {
+                        if let Some((image_id, ox, oy, _vw, _vh)) = self.try_render_drawing_node_svg(
+                            ch,
+                            pw,
+                            ph,
+                            part_path,
+                            rels,
+                            acc_extra,
+                        ) {
+                            anchored_images.push(AnchoredImageIR {
+                                image_id,
+                                width_pt: pw,
+                                height_pt: ph,
+                                offset_x_pt: px,
+                                offset_y_pt: py,
+                                h_align: None,
+                                v_align: None,
+                                rel_h,
+                                rel_v,
+                                behind_doc,
+                                relative_height: z_order,
+                                allow_overlap: true,
+                                wrap_mode,
+                                dist_left_pt,
+                                dist_right_pt,
+                                dist_top_pt,
+                                dist_bottom_pt,
+                                wrap_polygon: Vec::new(),
+                                crop: None,
+                                rotation_deg: 0.0,
+                                flip_h: false,
+                                flip_v: false,
+                                opacity: 1.0,
+                                svg_pad_x_pt: (-ox).max(0.0),
+                                svg_pad_y_pt: (-oy).max(0.0),
+                                after_page_break: false,
+                                anchor_inline_idx: 0,
+                            });
+                            continue;
+                        }
+                    }
                     let Some(blip) = desc_ns(ch, A_NS, "blip") else {
                         continue;
                     };
@@ -4105,13 +5139,14 @@ impl<'a> ExtractCtx<'a> {
                             desc_ns(ext, SVG_NS, "svgBlip")
                                 .or_else(|| ext.descendants().find(|n| n.is_element() && n.tag_name().name() == "svgBlip"))
                         })
-                        .and_then(|svg| attr_ns(svg, R_NS, "embed"));
+                        .and_then(|svg| attr_ns(svg, R_NS, "embed").or_else(|| attr_ns(svg, R_NS, "link")));
                     let (blip_gain, blip_bl, blip_gs) = extract_blip_tone(blip);
                     let Some(image_id) = svg_rid
                         .and_then(|rid| rels.get(rid).filter(|e| !e.external))
                         .and_then(|entry| self.intern_image(&entry.target))
                         .or_else(|| {
-                            let rid = attr_ns(blip, R_NS, "embed")?;
+                            let rid = attr_ns(blip, R_NS, "embed")
+                                .or_else(|| attr_ns(blip, R_NS, "link"))?;
                             let entry = rels.get(rid).filter(|e| !e.external)?;
                             self.intern_image_with_tone(&entry.target, blip_gain, blip_bl, blip_gs)
                         })
@@ -4122,11 +5157,20 @@ impl<'a> ExtractCtx<'a> {
                         .parent()
                         .and_then(|bf| child_ns(bf, A_NS, "srcRect"))
                         .and_then(parse_src_rect);
-                    let rot_deg = desc_ns(ch, A_NS, "xfrm")
-                        .and_then(|xf| xf.attribute("rot"))
+                    let xf = desc_ns(ch, A_NS, "xfrm");
+                    let local_pic_rot = xf
+                        .and_then(|x| x.attribute("rot"))
                         .and_then(|s| s.parse::<f64>().ok())
                         .map(|r| (r / 60_000.0).rem_euclid(360.0))
                         .unwrap_or(0.0);
+                    let pic_fh = xf.is_some_and(|x| matches!(x.attribute("flipH"), Some("1" | "true"))) ^ acc_fh;
+                    let pic_fv = xf.is_some_and(|x| matches!(x.attribute("flipV"), Some("1" | "true"))) ^ acc_fv;
+                    let rot_deg = (acc_rot + if acc_fh ^ acc_fv { -local_pic_rot } else { local_pic_rot }).rem_euclid(360.0);
+                    let opacity = child_ns(blip, A_NS, "alphaModFix")
+                        .and_then(|n| n.attribute("amt"))
+                        .and_then(drawing_percentage)
+                        .map(|v| v.clamp(0.0, 1.0) as f32)
+                        .unwrap_or(1.0);
                     anchored_images.push(AnchoredImageIR {
                         image_id,
                         width_pt: pw,
@@ -4139,7 +5183,7 @@ impl<'a> ExtractCtx<'a> {
                         rel_v,
                         behind_doc,
                         relative_height: z_order,
-                        allow_overlap,
+                        allow_overlap: true,
                         wrap_mode,
                         dist_left_pt,
                         dist_right_pt,
@@ -4148,40 +5192,56 @@ impl<'a> ExtractCtx<'a> {
                         wrap_polygon: Vec::new(),
                         crop,
                         rotation_deg: rot_deg,
+                        flip_h: pic_fh,
+                        flip_v: pic_fv,
+                        opacity,
+                        svg_pad_x_pt: 0.0,
+                        svg_pad_y_pt: 0.0,
                         after_page_break: false,
+                        anchor_inline_idx: 0,
                     });
                 }
-                "wsp" => {
-                    let Some((tx, ty, tw, th)) = parse_child_rect(ch, "spPr") else {
+                "wsp" | "cxnSp" => {
+                    let Some((tx, ty, tw_raw, th_raw)) = parse_child_rect(ch, "spPr") else {
                         continue;
                     };
+                    let tw = tw_raw.max(0.5);
+                    let th = th_raw.max(0.5);
                     let (mut fill_color, mut border) =
                         parse_drawing_shape_appearance(ch, &self.styles.theme.colors);
-                    let (inset_left_pt, inset_right_pt, inset_top_pt, inset_bottom_pt, v_align) =
-                        parse_txbx_body_pr(ch);
-                    let blocks = if let Some(txbx_content) = desc_ns(ch, W_NS, "txbxContent") {
+                    let (inset_left_pt, inset_right_pt, inset_top_pt, inset_bottom_pt, v_align, font_scale, ln_spc_scale, auto_fit_height) =
+                        parse_txbx_body_pr_full(ch);
+                    let mut blocks = if let Some(txbx_content) = find_txbx_content(ch) {
                         let inner_w = (tw - inset_left_pt - inset_right_pt).max(12.0);
                         self.extract_txbx_blocks(txbx_content, part_path, inner_w, fill_color)
                     } else {
                         Vec::new()
                     };
-                    if let Some((image_id, ox, oy, vw, vh)) =
-                        self.try_render_wsp_vector_svg(ch, tw, th)
-                    {
+                    if font_scale < 0.999 || ln_spc_scale < 0.999 {
+                        apply_autofit_to_blocks(&mut blocks, font_scale, ln_spc_scale);
+                    }
+                    if let Some((image_id, ox, oy, _vw, _vh)) = self.try_render_wsp_vector_svg(
+                        ch,
+                        tw_raw,
+                        th_raw,
+                        part_path,
+                        rels,
+                        acc_extra,
+                    ) {
                         anchored_images.push(AnchoredImageIR {
                             image_id,
-                            width_pt: vw,
-                            height_pt: vh,
-                            offset_x_pt: tx + ox,
-                            offset_y_pt: ty + oy,
+                            width_pt: tw_raw,
+                            height_pt: th_raw,
+                            offset_x_pt: tx,
+                            offset_y_pt: ty,
                             h_align: None,
                             v_align: None,
                             rel_h,
                             rel_v,
                             behind_doc,
                             relative_height: z_order,
-                            allow_overlap,
-                            wrap_mode,
+                            allow_overlap: true,
+                            wrap_mode: if !blocks.is_empty() { WrapMode::None } else { wrap_mode },
                             dist_left_pt,
                             dist_right_pt,
                             dist_top_pt,
@@ -4189,12 +5249,19 @@ impl<'a> ExtractCtx<'a> {
                             wrap_polygon: Vec::new(),
                             crop: None,
                             rotation_deg: 0.0,
+                            flip_h: false,
+                            flip_v: false,
+                            opacity: 1.0,
+                            svg_pad_x_pt: (-ox).max(0.0),
+                            svg_pad_y_pt: (-oy).max(0.0),
                             after_page_break: false,
+                            anchor_inline_idx: 0,
                         });
                         fill_color = None;
                         border = None;
                     }
                     if !blocks.is_empty() || fill_color.is_some() || border.is_some() {
+                        let text_rot = (parse_wsp_text_rotation_deg(ch) + acc_rot).rem_euclid(360.0);
                         anchored_textboxes.push(AnchoredTextBoxIR {
                             width_pt: tw,
                             height_pt: th,
@@ -4206,7 +5273,7 @@ impl<'a> ExtractCtx<'a> {
                             rel_v,
                             behind_doc,
                             relative_height: z_order.saturating_add(1),
-                            allow_overlap,
+                            allow_overlap: true,
                             wrap_mode,
                             dist_left_pt,
                             dist_right_pt,
@@ -4218,10 +5285,13 @@ impl<'a> ExtractCtx<'a> {
                             inset_top_pt,
                             inset_bottom_pt,
                             v_align,
+                            auto_fit_height,
+                            rotation_deg: text_rot,
                             fill_color,
                             border,
                             blocks,
                             after_page_break: false,
+                            anchor_inline_idx: 0,
                         });
                     }
                 }
@@ -4241,12 +5311,19 @@ impl<'a> ExtractCtx<'a> {
         anchored_images: &mut Vec<AnchoredImageIR>,
         anchored_textboxes: &mut Vec<AnchoredTextBoxIR>,
     ) {
+        let orig_w = int_attr(Some(pict), "dxaOrig")
+            .filter(|&v| v > 0)
+            .map(|v| v as f64 / 20.0);
+        let orig_h = int_attr(Some(pict), "dyaOrig")
+            .filter(|&v| v > 0)
+            .map(|v| v as f64 / 20.0);
+        let orig_size_fb = (orig_w.is_some() || orig_h.is_some()).then_some((orig_w, orig_h));
         let mut handled_any = false;
         for (idx, ch) in pict.children().filter(|c| c.is_element()).enumerate() {
             let tag = ch.tag_name().name();
             if matches!(
                 tag,
-                "group" | "shape" | "rect" | "roundrect" | "oval" | "line"
+                "group" | "shape" | "rect" | "roundrect" | "oval" | "line" | "polyline"
             ) {
                 handled_any = true;
                 self.extract_vml_node(
@@ -4255,6 +5332,7 @@ impl<'a> ExtractCtx<'a> {
                     rels,
                     avail_w,
                     None,
+                    orig_size_fb,
                     idx as u32,
                     inlines,
                     anchored_images,
@@ -4269,6 +5347,9 @@ impl<'a> ExtractCtx<'a> {
         // Fallback for nested shapes wrapped inside non-standard VML containers.
         if let Some(imagedata) = desc_ns(pict, V_NS, "imagedata") {
             let rid = attr_ns(imagedata, R_NS, "id")
+                .or_else(|| attr_ns(imagedata, O_NS, "relid"))
+                .or_else(|| attr_ns(imagedata, R_NS, "embed"))
+                .or_else(|| attr_ns(imagedata, R_NS, "blip"))
                 .or_else(|| imagedata.attribute("id"))
                 .unwrap_or("");
             if let Some(entry) = rels.get(rid).filter(|e| !e.external) {
@@ -4278,31 +5359,34 @@ impl<'a> ExtractCtx<'a> {
                         .parent()
                         .and_then(|sh| sh.attribute("style"))
                         .unwrap_or("");
-                    let orig_w = int_attr(Some(pict), "dxaOrig")
-                        .filter(|&v| v > 0)
-                        .map(|v| v as f64 / 20.0);
-                    let orig_h = int_attr(Some(pict), "dyaOrig")
-                        .filter(|&v| v > 0)
-                        .map(|v| v as f64 / 20.0);
-                    let (mut w_pt, mut h_pt) = parse_vml_size(style_attr)
-                        .or_else(|| Some((orig_w?, orig_h?)))
-                        .unwrap_or((120.0, 90.0));
+                    let (mut w_pt, mut h_pt) =
+                        parse_vml_size_with_fallback(style_attr, orig_size_fb)
+                            .unwrap_or((120.0, 90.0));
                     if w_pt > avail_w && avail_w > 10.0 {
                         let scale = avail_w / w_pt;
                         w_pt = avail_w;
                         h_pt *= scale;
                     }
+                    let crop = parse_vml_imagedata_crop(imagedata);
+                    let (rot_deg, flip_h, flip_v) = parse_vml_flip_and_rotation(style_attr);
+                    let opacity = imagedata
+                        .parent()
+                        .map_or(1.0, parse_vml_fill_opacity) as f32;
                     inlines.push(InlineIR::InlineImage(InlineImageIR {
                         image_id,
                         width_pt: w_pt,
                         height_pt: h_pt,
                         orig_width_pt: w_pt,
                         orig_height_pt: h_pt,
-                        rotation_deg: 0.0,
-                        crop: None,
+                        rotation_deg: rot_deg,
+                        flip_h,
+                        flip_v,
+                        opacity,
+                        crop,
                         effect_top_pt: 0.0,
                         effect_bottom_pt: 0.0,
                         position_pt: 0.0,
+                        run_line_metrics: None,
                     }));
                 }
             }
@@ -4317,6 +5401,7 @@ impl<'a> ExtractCtx<'a> {
         rels: &HashMap<String, RelEntry>,
         avail_w: f64,
         parent_group: Option<(f64, f64, f64, f64, f64, f64, AnchorRelH, AnchorRelV, bool, WrapMode)>,
+        orig_size_fb: Option<(Option<f64>, Option<f64>)>,
         z_order: u32,
         inlines: &mut Vec<InlineIR>,
         anchored_images: &mut Vec<AnchoredImageIR>,
@@ -4366,7 +5451,30 @@ impl<'a> ExtractCtx<'a> {
                         w_pt = avail_w;
                         h_pt *= sc;
                     }
-                    let (rh, off_x, _ha, rv, off_y, _va) = parse_vml_position(style_attr, avail_w, w_pt);
+                    let (rh, raw_off_x, ha, rv, raw_off_y, va) = parse_vml_position(style_attr, avail_w, w_pt);
+                    let ref_w = match rh {
+                        AnchorRelH::Page => self.current_page_w_pt,
+                        _ => avail_w,
+                    };
+                    let off_x = match ha {
+                        Some(ParaAlign::Right) => (ref_w - w_pt).max(0.0),
+                        Some(ParaAlign::Center) => ((ref_w - w_pt) * 0.5).max(0.0),
+                        Some(ParaAlign::Left) => 0.0,
+                        _ => raw_off_x,
+                    };
+                    let ref_h = match rv {
+                        AnchorRelV::Page => self.current_page_h_pt,
+                        _ => (self.current_page_h_pt
+                            - self.current_mar_top_pt
+                            - self.current_mar_bottom_pt)
+                            .max(36.0),
+                    };
+                    let off_y = match va {
+                        Some(CellVAlign::Bottom) => (ref_h - h_pt).max(0.0),
+                        Some(CellVAlign::Center) => ((ref_h - h_pt) * 0.5).max(0.0),
+                        Some(CellVAlign::Top) => 0.0,
+                        _ => raw_off_y,
+                    };
                     let beh = style_attr.contains("z-index:-");
                     let wm = parse_vml_wrap_mode(node);
                     (
@@ -4390,13 +5498,14 @@ impl<'a> ExtractCtx<'a> {
                 let mut dummy_inlines = Vec::new();
                 for (ci, child) in node.children().filter(|c| c.is_element()).enumerate() {
                     let ctag = child.tag_name().name();
-                    if matches!(ctag, "group" | "shape" | "rect" | "roundrect" | "oval" | "line") {
+                    if matches!(ctag, "group" | "shape" | "rect" | "roundrect" | "oval" | "line" | "polyline") {
                         self.extract_vml_node(
                             child,
                             part_path,
                             rels,
                             gw,
                             gctx,
+                            None,
                             z_order.saturating_add(ci as u32),
                             &mut dummy_inlines,
                             &mut sub_imgs,
@@ -4416,13 +5525,14 @@ impl<'a> ExtractCtx<'a> {
             } else {
                 for (ci, child) in node.children().filter(|c| c.is_element()).enumerate() {
                     let ctag = child.tag_name().name();
-                    if matches!(ctag, "group" | "shape" | "rect" | "roundrect" | "oval" | "line") {
+                    if matches!(ctag, "group" | "shape" | "rect" | "roundrect" | "oval" | "line" | "polyline") {
                         self.extract_vml_node(
                             child,
                             part_path,
                             rels,
                             avail_w,
                             gctx,
+                            None,
                             z_order.saturating_add(ci as u32),
                             inlines,
                             anchored_images,
@@ -4461,23 +5571,51 @@ impl<'a> ExtractCtx<'a> {
                     )
                 } else {
                     let is_abs = style_attr.to_ascii_lowercase().contains("position:absolute");
-                    let (rh, off_x, _ha, rv, off_y, _va) = parse_vml_position(style_attr, avail_w, (tx - fx).abs().max(1.0));
+                    let line_w = (tx - fx).abs().max(1.0);
+                    let (rh, raw_off_x, ha, rv, off_y, _va) = parse_vml_position(style_attr, avail_w, line_w);
+                    let ref_w = match rh {
+                        AnchorRelH::Page => self.current_page_w_pt,
+                        _ => avail_w,
+                    };
+                    let off_x = match ha {
+                        Some(ParaAlign::Right) => (ref_w - line_w).max(0.0),
+                        Some(ParaAlign::Center) => ((ref_w - line_w) * 0.5).max(0.0),
+                        Some(ParaAlign::Left) => 0.0,
+                        _ => raw_off_x,
+                    };
                     let beh = style_attr.contains("z-index:-");
                     let wm = parse_vml_wrap_mode(node);
                     (off_x + fx, off_y + fy, off_x + tx, off_y + ty, rh, rv, beh, wm, is_abs)
                 };
+            let stroke_el = node
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name() == "stroke");
+            let start_arrow = stroke_el.and_then(|s| s.attribute("startarrow")).filter(|&a| !a.eq_ignore_ascii_case("none"));
+            let end_arrow = stroke_el.and_then(|s| s.attribute("endarrow")).filter(|&a| !a.eq_ignore_ascii_case("none"));
+            let has_arrow = start_arrow.is_some() || end_arrow.is_some();
             let min_x = x1.min(x2);
             let min_y = y1.min(y2);
-            let pad = (stroke_w * 0.5).max(0.5);
-            let bw = ((x2 - x1).abs() + stroke_w).max(1.0);
-            let bh = ((y2 - y1).abs() + stroke_w).max(1.0);
+            let pad = if has_arrow {
+                (stroke_w * 4.5).max(6.0)
+            } else {
+                (stroke_w * 0.5).max(0.5)
+            };
+            let bw = ((x2 - x1).abs() + pad * 2.0).max(1.0);
+            let bh = ((y2 - y1).abs() + pad * 2.0).max(1.0);
             let lx1 = x1 - min_x + pad;
             let ly1 = y1 - min_y + pad;
             let lx2 = x2 - min_x + pad;
             let ly2 = y2 - min_y + pad;
             let stroke_hex = format!("#{:02x}{:02x}{:02x}", stroke_col.r, stroke_col.g, stroke_col.b);
+            let mut arrows_svg = String::new();
+            if let Some(kind) = start_arrow {
+                append_vml_arrow_svg(&mut arrows_svg, (lx2, ly2), (lx1, ly1), kind, stroke_w, &stroke_hex);
+            }
+            if let Some(kind) = end_arrow {
+                append_vml_arrow_svg(&mut arrows_svg, (lx1, ly1), (lx2, ly2), kind, stroke_w, &stroke_hex);
+            }
             let svg = format!(
-                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{bw:.3}\" height=\"{bh:.3}\" viewBox=\"0 0 {bw:.3} {bh:.3}\"><line x1=\"{lx1:.3}\" y1=\"{ly1:.3}\" x2=\"{lx2:.3}\" y2=\"{ly2:.3}\" stroke=\"{stroke_hex}\" stroke-width=\"{stroke_w:.3}\"{dash_attr}/></svg>"
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{bw:.3}\" height=\"{bh:.3}\" viewBox=\"0 0 {bw:.3} {bh:.3}\"><line x1=\"{lx1:.3}\" y1=\"{ly1:.3}\" x2=\"{lx2:.3}\" y2=\"{ly2:.3}\" stroke=\"{stroke_hex}\" stroke-width=\"{stroke_w:.3}\"{dash_attr}/>{arrows_svg}</svg>"
             );
             let image_id = self.intern_svg_bytes(svg.into_bytes());
             if is_abs {
@@ -4502,7 +5640,13 @@ impl<'a> ExtractCtx<'a> {
                     wrap_polygon: Vec::new(),
                     crop: None,
                     rotation_deg: 0.0,
+                    flip_h: false,
+                    flip_v: false,
+                    opacity: 1.0,
+                    svg_pad_x_pt: 0.0,
+                    svg_pad_y_pt: 0.0,
                     after_page_break: false,
+                    anchor_inline_idx: 0,
                 });
             } else {
                 inlines.push(InlineIR::InlineImage(InlineImageIR {
@@ -4512,11 +5656,154 @@ impl<'a> ExtractCtx<'a> {
                     orig_width_pt: bw,
                     orig_height_pt: bh,
                     rotation_deg: 0.0,
+                    flip_h: false,
+                    flip_v: false,
+                    opacity: 1.0,
                     crop: None,
                     effect_top_pt: 0.0,
                     effect_bottom_pt: 0.0,
                     position_pt: 0.0,
+                    run_line_metrics: None,
                 }));
+            }
+            return;
+        }
+
+        if tag == "polyline" {
+            let pts_raw = node.attribute("points").unwrap_or("");
+            let tokens: Vec<&str> = pts_raw
+                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut raw_pts: Vec<(f64, f64)> = Vec::new();
+            for pair in tokens.chunks_exact(2) {
+                let parse_coord = |s: &str| -> Option<f64> {
+                    if parent_group.is_some() {
+                        s.parse::<f64>().ok().or_else(|| parse_css_pt(s))
+                    } else {
+                        parse_css_pt(s).or_else(|| s.parse::<f64>().ok())
+                    }
+                };
+                if let (Some(x), Some(y)) = (parse_coord(pair[0]), parse_coord(pair[1])) {
+                    raw_pts.push((x, y));
+                }
+            }
+            if raw_pts.len() >= 2 {
+                let (fill_color, border) = parse_vml_shape_appearance(node);
+                let stroke_col = border.map_or(RgbColor::BLACK, |b| b.color);
+                let stroke_w = border.map_or(0.75, |b| b.width_pt).max(0.5);
+                let dash_attr = match border.map(|b| b.dash) {
+                    Some(DashKind::Dashed) => " stroke-dasharray=\"4,2\"",
+                    Some(DashKind::Dotted) => " stroke-dasharray=\"1.5,1.5\"",
+                    _ => "",
+                };
+                let (pts, rel_h, rel_v, behind_doc, wrap_mode, is_abs) =
+                    if let Some((px, py, pox, poy, psx, psy, prh, prv, pbeh, pwrap)) = parent_group {
+                        let mapped: Vec<(f64, f64)> = raw_pts
+                            .iter()
+                            .map(|&(x, y)| (px + (x - pox) * psx, py + (y - poy) * psy))
+                            .collect();
+                        (mapped, prh, prv, pbeh, pwrap, true)
+                    } else {
+                        let is_abs = style_attr.to_ascii_lowercase().contains("position:absolute");
+                        let (rh, off_x, _, rv, off_y, _) = parse_vml_position(style_attr, avail_w, 72.0);
+                        let beh = style_attr.contains("z-index:-");
+                        let wm = parse_vml_wrap_mode(node);
+                        let mapped: Vec<(f64, f64)> = raw_pts
+                            .iter()
+                            .map(|&(x, y)| (off_x + x, off_y + y))
+                            .collect();
+                        (mapped, rh, rv, beh, wm, is_abs)
+                    };
+                let min_x = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                let min_y = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                let max_x = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                let max_y = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                let stroke_el = node
+                    .children()
+                    .find(|c| c.is_element() && c.tag_name().name() == "stroke");
+                let start_arrow = stroke_el.and_then(|s| s.attribute("startarrow")).filter(|&a| !a.eq_ignore_ascii_case("none"));
+                let end_arrow = stroke_el.and_then(|s| s.attribute("endarrow")).filter(|&a| !a.eq_ignore_ascii_case("none"));
+                let pad = if start_arrow.is_some() || end_arrow.is_some() {
+                    (stroke_w * 4.5).max(6.0)
+                } else {
+                    (stroke_w * 0.5).max(0.5)
+                };
+                let bw = ((max_x - min_x) + pad * 2.0).max(1.0);
+                let bh = ((max_y - min_y) + pad * 2.0).max(1.0);
+                let fill_attr = fill_color
+                    .map(|c| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b))
+                    .unwrap_or_else(|| "none".to_string());
+                let stroke_hex = format!("#{:02x}{:02x}{:02x}", stroke_col.r, stroke_col.g, stroke_col.b);
+                let local_pts: Vec<(f64, f64)> = pts
+                    .iter()
+                    .map(|&(x, y)| (x - min_x + pad, y - min_y + pad))
+                    .collect();
+                let mut pts_str = String::new();
+                for &(x, y) in &local_pts {
+                    let _ = std::fmt::Write::write_fmt(&mut pts_str, format_args!("{x:.3},{y:.3} "));
+                }
+                let mut arrows_svg = String::new();
+                if let Some(kind) = start_arrow {
+                    append_vml_arrow_svg(&mut arrows_svg, local_pts[1], local_pts[0], kind, stroke_w, &stroke_hex);
+                }
+                if let Some(kind) = end_arrow {
+                    let n = local_pts.len();
+                    append_vml_arrow_svg(&mut arrows_svg, local_pts[n - 2], local_pts[n - 1], kind, stroke_w, &stroke_hex);
+                }
+                let svg = format!(
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{bw:.3}\" height=\"{bh:.3}\" viewBox=\"0 0 {bw:.3} {bh:.3}\"><polyline points=\"{}\" fill=\"{fill_attr}\" stroke=\"{stroke_hex}\" stroke-width=\"{stroke_w:.3}\"{dash_attr}/>{arrows_svg}</svg>",
+                    pts_str.trim_end()
+                );
+                let image_id = self.intern_svg_bytes(svg.into_bytes());
+                if is_abs {
+                    anchored_images.push(AnchoredImageIR {
+                        image_id,
+                        width_pt: bw,
+                        height_pt: bh,
+                        offset_x_pt: min_x - pad,
+                        offset_y_pt: min_y - pad,
+                        h_align: None,
+                        v_align: None,
+                        rel_h,
+                        rel_v,
+                        behind_doc,
+                        relative_height: z_order,
+                        allow_overlap: true,
+                        wrap_mode,
+                        dist_left_pt: 0.0,
+                        dist_right_pt: 0.0,
+                        dist_top_pt: 0.0,
+                        dist_bottom_pt: 0.0,
+                        wrap_polygon: Vec::new(),
+                        crop: None,
+                        rotation_deg: 0.0,
+                        flip_h: false,
+                        flip_v: false,
+                        opacity: 1.0,
+                        svg_pad_x_pt: 0.0,
+                        svg_pad_y_pt: 0.0,
+                        after_page_break: false,
+                        anchor_inline_idx: 0,
+                    });
+                } else {
+                    inlines.push(InlineIR::InlineImage(InlineImageIR {
+                        image_id,
+                        width_pt: bw,
+                        height_pt: bh,
+                        orig_width_pt: bw,
+                        orig_height_pt: bh,
+                        rotation_deg: 0.0,
+                        flip_h: false,
+                        flip_v: false,
+                        opacity: 1.0,
+                        crop: None,
+                        effect_top_pt: 0.0,
+                        effect_bottom_pt: 0.0,
+                        position_pt: 0.0,
+                        run_line_metrics: None,
+                    }));
+                }
             }
             return;
         }
@@ -4547,18 +5834,59 @@ impl<'a> ExtractCtx<'a> {
                     pwrap,
                 )
             } else {
-                let (w, h) = parse_vml_size(style_attr).unwrap_or((avail_w.min(240.0), 36.0));
+                let (w, h) = parse_vml_size_with_fallback(style_attr, orig_size_fb)
+                    .unwrap_or((avail_w.min(240.0), 36.0));
                 let (rh, ox, ha, rv, oy, va) = parse_vml_position(style_attr, avail_w, w);
                 let beh = style_attr.contains("z-index:-");
                 let wm = parse_vml_wrap_mode(node);
                 (ox, oy, w, h, rh, rv, ha, va, beh, wm)
             };
 
-        if let Some(txbx_content) = desc_ns(node, W_NS, "txbxContent") {
+        let (vml_rot_deg, vml_flip_h, vml_flip_v) = parse_vml_flip_and_rotation(style_attr);
+
+        if let Some(txbx_content) = find_txbx_content(node) {
             let (fill_color, border) = parse_vml_shape_appearance(node);
             let (il, ir, it, ib) = parse_vml_textbox_inset(node);
+            let tb_v_align = parse_vml_textbox_v_align(node);
             let blocks = self.extract_txbx_blocks(txbx_content, part_path, (w_pt - il - ir).max(12.0), fill_color);
             if !blocks.is_empty() || fill_color.is_some() || border.is_some() {
+                let mut tb_fill = fill_color;
+                let mut tb_border = border;
+                let mut bg_img: Option<AnchoredImageIR> = None;
+                if let Some((svg_bytes, pad)) = build_vml_rich_shape_svg(node, tag, w_pt, h_pt, fill_color, border, vml_rot_deg, vml_flip_h, vml_flip_v) {
+                    let image_id = self.intern_svg_bytes(svg_bytes);
+                    bg_img = Some(AnchoredImageIR {
+                        image_id,
+                        width_pt: w_pt,
+                        height_pt: h_pt,
+                        offset_x_pt: if is_abs { off_x } else { 0.0 },
+                        offset_y_pt: if is_abs { off_y } else { 0.0 },
+                        h_align: if is_abs { h_align } else { None },
+                        v_align: if is_abs { v_align } else { None },
+                        rel_h,
+                        rel_v,
+                        behind_doc,
+                        relative_height: z_order,
+                        allow_overlap: true,
+                        wrap_mode: WrapMode::None,
+                        dist_left_pt: 0.0,
+                        dist_right_pt: 0.0,
+                        dist_top_pt: 0.0,
+                        dist_bottom_pt: 0.0,
+                        wrap_polygon: Vec::new(),
+                        crop: None,
+                        rotation_deg: 0.0,
+                        flip_h: false,
+                        flip_v: false,
+                        opacity: 1.0,
+                        svg_pad_x_pt: pad,
+                        svg_pad_y_pt: pad,
+                        after_page_break: false,
+                        anchor_inline_idx: 0,
+                    });
+                    tb_fill = None;
+                    tb_border = None;
+                }
                 let tb = AnchoredTextBoxIR {
                     width_pt: w_pt,
                     height_pt: h_pt,
@@ -4569,7 +5897,7 @@ impl<'a> ExtractCtx<'a> {
                     rel_h,
                     rel_v,
                     behind_doc,
-                    relative_height: z_order,
+                    relative_height: z_order.saturating_add(1),
                     allow_overlap: true,
                     wrap_mode,
                     dist_left_pt: if parent_group.is_some() { 0.0 } else { 9.0 },
@@ -4581,19 +5909,25 @@ impl<'a> ExtractCtx<'a> {
                     inset_right_pt: ir,
                     inset_top_pt: it,
                     inset_bottom_pt: ib,
-                    v_align: CellVAlign::Top,
-                    fill_color,
-                    border,
+                    v_align: tb_v_align,
+                    auto_fit_height: false,
+                    rotation_deg: vml_rot_deg,
+                    fill_color: tb_fill,
+                    border: tb_border,
                     blocks,
                     after_page_break: false,
+                    anchor_inline_idx: 0,
                 };
                 if is_abs {
+                    if let Some(img) = bg_img {
+                        anchored_images.push(img);
+                    }
                     anchored_textboxes.push(tb);
                 } else {
                     inlines.push(InlineIR::InlineComposite(InlineCompositeIR {
                         width_pt: w_pt,
                         height_pt: h_pt,
-                        images: Vec::new(),
+                        images: bg_img.into_iter().collect(),
                         textboxes: vec![tb],
                     }));
                 }
@@ -4645,7 +5979,13 @@ impl<'a> ExtractCtx<'a> {
                             wrap_polygon: Vec::new(),
                             crop: None,
                             rotation_deg: rot_deg,
+                            flip_h: false,
+                            flip_v: false,
+                            opacity: 1.0,
+                            svg_pad_x_pt: 0.0,
+                            svg_pad_y_pt: 0.0,
                             after_page_break: false,
+                            anchor_inline_idx: 0,
                         });
                     } else {
                         inlines.push(InlineIR::InlineImage(InlineImageIR {
@@ -4654,11 +5994,15 @@ impl<'a> ExtractCtx<'a> {
                             height_pt: box_h,
                             orig_width_pt: box_w,
                             orig_height_pt: box_h,
-                            rotation_deg: 0.0,
+                            rotation_deg: rot_deg,
+                            flip_h: false,
+                            flip_v: false,
+                            opacity: 1.0,
                             crop: None,
                             effect_top_pt: 0.0,
                             effect_bottom_pt: 0.0,
                             position_pt: 0.0,
+                            run_line_metrics: None,
                         }));
                     }
                     return;
@@ -4668,10 +6012,20 @@ impl<'a> ExtractCtx<'a> {
 
         if let Some(imagedata) = desc_ns(node, V_NS, "imagedata") {
             let rid = attr_ns(imagedata, R_NS, "id")
+                .or_else(|| attr_ns(imagedata, O_NS, "relid"))
+                .or_else(|| attr_ns(imagedata, R_NS, "embed"))
+                .or_else(|| attr_ns(imagedata, R_NS, "blip"))
                 .or_else(|| imagedata.attribute("id"))
                 .unwrap_or("");
             if let Some(entry) = rels.get(rid).filter(|e| !e.external) {
                 let (v_gain, v_bl, v_gs) = extract_vml_imagedata_tone(imagedata);
+                let crop = parse_vml_imagedata_crop(imagedata);
+                let wm_behind = behind_doc
+                    || style_attr.to_ascii_lowercase().contains("z-index:-")
+                    || node
+                        .attribute("id")
+                        .is_some_and(|id| id.to_ascii_lowercase().contains("watermark"));
+                let img_opacity = parse_vml_fill_opacity(node) as f32;
                 if let Some(image_id) = self.intern_image_with_tone(&entry.target, v_gain, v_bl, v_gs) {
                     if is_abs {
                         anchored_images.push(AnchoredImageIR {
@@ -4684,7 +6038,7 @@ impl<'a> ExtractCtx<'a> {
                             v_align,
                             rel_h,
                             rel_v,
-                            behind_doc,
+                            behind_doc: wm_behind,
                             relative_height: z_order,
                             allow_overlap: true,
                             wrap_mode,
@@ -4693,9 +6047,15 @@ impl<'a> ExtractCtx<'a> {
                             dist_top_pt: 0.0,
                             dist_bottom_pt: 0.0,
                             wrap_polygon: Vec::new(),
-                            crop: None,
-                            rotation_deg: 0.0,
+                            crop,
+                            rotation_deg: vml_rot_deg,
+                            flip_h: vml_flip_h,
+                            flip_v: vml_flip_v,
+                            opacity: img_opacity,
+                            svg_pad_x_pt: 0.0,
+                            svg_pad_y_pt: 0.0,
                             after_page_break: false,
+                            anchor_inline_idx: 0,
                         });
                     } else {
                         let (mut iw, mut ih) = (w_pt, h_pt);
@@ -4710,11 +6070,15 @@ impl<'a> ExtractCtx<'a> {
                             height_pt: ih,
                             orig_width_pt: iw,
                             orig_height_pt: ih,
-                            rotation_deg: 0.0,
-                            crop: None,
+                            rotation_deg: vml_rot_deg,
+                            flip_h: vml_flip_h,
+                            flip_v: vml_flip_v,
+                            opacity: img_opacity,
+                            crop,
                             effect_top_pt: 0.0,
                             effect_bottom_pt: 0.0,
                             position_pt: 0.0,
+                            run_line_metrics: None,
                         }));
                     }
                 }
@@ -4725,40 +6089,20 @@ impl<'a> ExtractCtx<'a> {
         // Pure filled/stroked VML graphic (`rect`, `roundrect`, `oval`, `shape`).
         let (fill_color, border) = parse_vml_shape_appearance(node);
         if fill_color.is_some() || border.is_some() {
-            if tag == "oval" || tag == "roundrect" {
-                let fill_attr = fill_color
-                    .map(|c| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b))
-                    .unwrap_or_else(|| "none".to_string());
-                let stroke_w = border.map_or(0.0, |b| b.width_pt);
-                let stroke_attr = border
-                    .map(|b| {
-                        format!(
-                            " stroke=\"#{:02x}{:02x}{:02x}\" stroke-width=\"{:.3}\"",
-                            b.color.r, b.color.g, b.color.b, b.width_pt
-                        )
-                    })
-                    .unwrap_or_default();
-                let elem = if tag == "oval" {
-                    let cx = w_pt * 0.5;
-                    let cy = h_pt * 0.5;
-                    let rx = (cx - stroke_w * 0.5).max(0.25);
-                    let ry = (cy - stroke_w * 0.5).max(0.25);
-                    format!(
-                        "<ellipse cx=\"{cx:.3}\" cy=\"{cy:.3}\" rx=\"{rx:.3}\" ry=\"{ry:.3}\" fill=\"{fill_attr}\"{stroke_attr}/>"
-                    )
-                } else {
-                    let r = (w_pt.min(h_pt) * 0.16667).max(1.0);
-                    let ins = stroke_w * 0.5;
-                    let rw = (w_pt - stroke_w).max(0.5);
-                    let rh = (h_pt - stroke_w).max(0.5);
-                    format!(
-                        "<rect x=\"{ins:.3}\" y=\"{ins:.3}\" width=\"{rw:.3}\" height=\"{rh:.3}\" rx=\"{r:.3}\" ry=\"{r:.3}\" fill=\"{fill_attr}\"{stroke_attr}/>"
-                    )
-                };
-                let svg = format!(
-                    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w_pt:.3}\" height=\"{h_pt:.3}\" viewBox=\"0 0 {w_pt:.3} {h_pt:.3}\">{elem}</svg>"
-                );
-                let image_id = self.intern_svg_bytes(svg.into_bytes());
+            if let Some((svg_bytes, pad)) = build_vml_rich_shape_svg(
+                node,
+                tag,
+                w_pt,
+                h_pt,
+                fill_color,
+                border,
+                vml_rot_deg,
+                vml_flip_h,
+                vml_flip_v,
+            ) {
+                let image_id = self.intern_svg_bytes(svg_bytes);
+                let vw = w_pt + 2.0 * pad;
+                let vh = h_pt + 2.0 * pad;
                 if is_abs {
                     anchored_images.push(AnchoredImageIR {
                         image_id,
@@ -4767,7 +6111,7 @@ impl<'a> ExtractCtx<'a> {
                         offset_x_pt: off_x,
                         offset_y_pt: off_y,
                         h_align,
-                        v_align: None,
+                        v_align,
                         rel_h,
                         rel_v,
                         behind_doc,
@@ -4781,20 +6125,30 @@ impl<'a> ExtractCtx<'a> {
                         wrap_polygon: Vec::new(),
                         crop: None,
                         rotation_deg: 0.0,
+                        flip_h: false,
+                        flip_v: false,
+                        opacity: 1.0,
+                        svg_pad_x_pt: pad,
+                        svg_pad_y_pt: pad,
                         after_page_break: false,
+                        anchor_inline_idx: 0,
                     });
                 } else {
                     inlines.push(InlineIR::InlineImage(InlineImageIR {
                         image_id,
-                        width_pt: w_pt,
-                        height_pt: h_pt,
-                        orig_width_pt: w_pt,
-                        orig_height_pt: h_pt,
+                        width_pt: vw,
+                        height_pt: vh,
+                        orig_width_pt: vw,
+                        orig_height_pt: vh,
                         rotation_deg: 0.0,
+                        flip_h: false,
+                        flip_v: false,
+                        opacity: 1.0,
                         crop: None,
                         effect_top_pt: 0.0,
                         effect_bottom_pt: 0.0,
                         position_pt: 0.0,
+                        run_line_metrics: None,
                     }));
                 }
             } else {
@@ -4821,10 +6175,13 @@ impl<'a> ExtractCtx<'a> {
                     inset_top_pt: 0.0,
                     inset_bottom_pt: 0.0,
                     v_align: CellVAlign::Top,
+                    auto_fit_height: false,
+                    rotation_deg: vml_rot_deg,
                     fill_color,
                     border,
                     blocks: Vec::new(),
                     after_page_break: false,
+                    anchor_inline_idx: 0,
                 };
                 if is_abs {
                     anchored_textboxes.push(tb);
@@ -4859,8 +6216,12 @@ impl<'a> ExtractCtx<'a> {
         let (tbl_style_id, style_chain) = self.styles.resolve_table_style_chain(tbl_el);
 
         // Resolve table-level borders and cell margins from style chain + direct `tblPr`.
+        // ECMA-376 §17.4.42: when `styles.xml` defines no default table style (`TableNormal`)
+        // and the table resolves to a defined table style that omits `<w:tblCellMar>`, default
+        // side cell insets are `0pt` rather than Word's `108 dxa` (`5.4pt`) fallback.
         let default_side_margin = if self.styles.uses_template_defaults
             || (tbl_style_id.is_none() && !self.styles.styles_by_id.is_empty())
+            || (self.styles.default_tbl_style.is_none() && !style_chain.is_empty())
         {
             0.0
         } else {
@@ -4992,6 +6353,7 @@ impl<'a> ExtractCtx<'a> {
             left: tbl_borders.get("left").and_then(convert_border_def),
             right: tbl_borders.get("right").and_then(convert_border_def),
             between: None,
+            bar: None,
         };
         let inside_h = tbl_borders.get("insideH").and_then(convert_border_def);
         let inside_v = tbl_borders.get("insideV").and_then(convert_border_def);
@@ -5013,6 +6375,8 @@ impl<'a> ExtractCtx<'a> {
                 has_explicit_cell_spacing,
                 default_cell_margins,
                 tbl_borders: tbl_box_borders,
+                outer_top_compound_bdr_pt: 0.0,
+                outer_bottom_compound_bdr_pt: 0.0,
                 inside_h,
                 inside_v,
                 rows: Vec::new(),
@@ -5033,11 +6397,13 @@ impl<'a> ExtractCtx<'a> {
             && !self.in_endnote_body
             && !tbl_el
                 .ancestors()
-                .any(|n| is_w(n, "txbxContent") || is_w(n, "tc"));
+                .any(|n| is_txbx_content(n) || is_w(n, "tc"));
         let num_rows = tr_nodes.len();
         let tbl_look = parse_tbl_look(tbl_pr);
         let mut rows = Vec::with_capacity(num_rows);
         let mut revised_cont_rows: Vec<Vec<bool>> = Vec::with_capacity(num_rows);
+        let mut outer_top_compound_bdr_pt = 0.0f64;
+        let mut outer_bottom_compound_bdr_pt = 0.0f64;
 
         for (row_idx, &tr) in tr_nodes.iter().enumerate() {
             let tr_pr = child_w(tr, "trPr");
@@ -5074,6 +6440,7 @@ impl<'a> ExtractCtx<'a> {
             let mut row_default_margins = default_cell_margins;
             let mut row_has_explicit_v_mar = has_explicit_tbl_v_mar;
             let mut row_tbl_borders_override: Option<HashMap<String, BorderDef>> = None;
+            let mut row_tbl_bg_override: Option<Option<RgbColor>> = None;
             if let Some(ex) = row_tbl_pr_ex {
                 let ex_mar = extract_cell_mar(child_w(ex, "tblCellMar"));
                 if !ex_mar.is_empty() {
@@ -5100,8 +6467,19 @@ impl<'a> ExtractCtx<'a> {
                     }
                     row_tbl_borders_override = Some(merged);
                 }
+                if let Some(ex_shd) = child_w(ex, "shd") {
+                    if let Some(hex) = shading_fill(ex_shd, &self.styles.theme.colors) {
+                        row_tbl_bg_override = Some(RgbColor::parse_hex(&hex));
+                    } else if shading_clears_background(ex_shd, &self.styles.theme.colors) {
+                        row_tbl_bg_override = Some(None);
+                    }
+                }
             }
             let eff_tbl_borders = row_tbl_borders_override.as_ref().unwrap_or(&tbl_borders);
+            let eff_tbl_bg = match row_tbl_bg_override {
+                Some(ov) => (ov, ov.is_none()),
+                None => (None, false),
+            };
 
             let mut tc_nodes = Vec::new();
             collect_row_cells(tr, &mut tc_nodes);
@@ -5155,6 +6533,16 @@ impl<'a> ExtractCtx<'a> {
                     },
                 };
 
+                let row_band_size = style_chain
+                    .iter()
+                    .rev()
+                    .find_map(|s| s.table_bands[0])
+                    .unwrap_or(0);
+                let col_band_size = style_chain
+                    .iter()
+                    .rev()
+                    .find_map(|s| s.table_bands[1])
+                    .unwrap_or(0);
                 let cnf = build_cell_cnf_map(
                     tr_pr,
                     tc_pr,
@@ -5164,37 +6552,64 @@ impl<'a> ExtractCtx<'a> {
                     col_cursor + eff_span,
                     max_cols,
                     &tbl_look,
+                    row_band_size,
+                    col_band_size,
                 );
 
                 let cell_mar_map = extract_cell_mar(tc_pr.and_then(|pr| child_w(pr, "tcMar")));
+                let mut eff_default_margins = row_default_margins;
+                let mut region_has_explicit_v_mar = false;
+                for sp in table_regions(&style_chain, &cnf) {
+                    if let Some(&v) = sp.tc_mar.get("top") {
+                        eff_default_margins.top_pt = v;
+                        region_has_explicit_v_mar = true;
+                    }
+                    if let Some(&v) = sp.tc_mar.get("bottom") {
+                        eff_default_margins.bottom_pt = v;
+                        region_has_explicit_v_mar = true;
+                    }
+                    if let Some(&v) = sp.tc_mar.get("left") {
+                        eff_default_margins.left_pt = v;
+                    }
+                    if let Some(&v) = sp.tc_mar.get("right") {
+                        eff_default_margins.right_pt = v;
+                    }
+                }
                 let has_direct_tc_top_mar = cell_mar_map.contains_key("top");
                 let has_direct_tc_bottom_mar = cell_mar_map.contains_key("bottom");
                 let has_direct_tc_v_mar = has_direct_tc_top_mar || has_direct_tc_bottom_mar;
-                let has_explicit_v_mar = row_has_explicit_v_mar || has_direct_tc_v_mar;
+                let has_explicit_v_mar =
+                    row_has_explicit_v_mar || region_has_explicit_v_mar || has_direct_tc_v_mar;
                 let margins = CellMargins {
                     top_pt: cell_mar_map
                         .get("top")
                         .copied()
-                        .unwrap_or(row_default_margins.top_pt),
+                        .unwrap_or(eff_default_margins.top_pt),
                     bottom_pt: cell_mar_map
                         .get("bottom")
                         .copied()
-                        .unwrap_or(row_default_margins.bottom_pt),
+                        .unwrap_or(eff_default_margins.bottom_pt),
                     left_pt: cell_mar_map
                         .get("left")
                         .copied()
-                        .unwrap_or(row_default_margins.left_pt),
+                        .unwrap_or(eff_default_margins.left_pt),
                     right_pt: cell_mar_map
                         .get("right")
                         .copied()
-                        .unwrap_or(row_default_margins.right_pt),
+                        .unwrap_or(eff_default_margins.right_pt),
                 };
 
                 let v_align = resolve_cell_valign(tc_pr, &style_chain, &cnf);
 
-                let bg_color =
-                    resolve_cell_background(tc_pr, &style_chain, &cnf, &self.styles.theme.colors);
-                let borders = resolve_cell_borders(
+                let bg_color = resolve_cell_background(
+                    tc_pr,
+                    eff_tbl_bg.0,
+                    eff_tbl_bg.1,
+                    &style_chain,
+                    &cnf,
+                    &self.styles.theme.colors,
+                );
+                let (borders, top_comp_pt, bot_comp_pt) = resolve_cell_borders(
                     tc_pr,
                     eff_tbl_borders,
                     &style_chain,
@@ -5205,6 +6620,8 @@ impl<'a> ExtractCtx<'a> {
                     col_cursor == grid_before,
                     col_cursor + eff_span == max_cols,
                 );
+                outer_top_compound_bdr_pt = outer_top_compound_bdr_pt.max(top_comp_pt);
+                outer_bottom_compound_bdr_pt = outer_bottom_compound_bdr_pt.max(bot_comp_pt);
 
                 let inner_w = (cell_w - margins.left_pt - margins.right_pt).max(8.0);
                 let para_avail_w = if is_fixed_layout {
@@ -5212,6 +6629,10 @@ impl<'a> ExtractCtx<'a> {
                 } else {
                     (avail_w - margins.left_pt - margins.right_pt).max(inner_w)
                 };
+                let prev_dark_cell = self.dark_bg_auto_white;
+                if let Some(c) = bg_color {
+                    self.dark_bg_auto_white = is_dark_auto_contrast_bg(c);
+                }
                 let mut cell_nodes = Vec::new();
                 collect_story_elements(tc, &mut cell_nodes);
                 let mut cell_blocks = Vec::with_capacity(cell_nodes.len());
@@ -5234,6 +6655,7 @@ impl<'a> ExtractCtx<'a> {
                         )));
                     }
                 }
+                self.dark_bg_auto_white = prev_dark_cell;
 
                 let has_visible_or_anchor_blocks = cell_blocks.iter().any(|b| match b {
                     BlockIR::Paragraph(p) => {
@@ -5388,6 +6810,8 @@ impl<'a> ExtractCtx<'a> {
             has_explicit_cell_spacing,
             default_cell_margins,
             tbl_borders: tbl_box_borders,
+            outer_top_compound_bdr_pt,
+            outer_bottom_compound_bdr_pt,
             inside_h,
             inside_v,
             rows,
@@ -5395,21 +6819,77 @@ impl<'a> ExtractCtx<'a> {
     }
 }
 
+/// ECMA-376 §17.3.2.6: MS Word automatically switches `w:color="auto"` runs from black to white
+/// over dark table cells, shaded paragraphs, dark highlights, or dark page backgrounds.
+fn is_dark_auto_contrast_bg(c: RgbColor) -> bool {
+    let luma = 0.299 * f64::from(c.r) + 0.587 * f64::from(c.g) + 0.114 * f64::from(c.b);
+    luma < 96.0
+}
+
+fn is_arabic_latin_delegating_cs_font(font: &str) -> bool {
+    matches!(
+        font.trim().to_ascii_lowercase().as_str(),
+        "simplified arabic"
+            | "simplified arabic fixed"
+            | "traditional arabic"
+            | "arabic typesetting"
+            | "sakkal majalla"
+            | "andalus"
+    )
+}
+
+fn flush_rtl_run_text_with_latin(
+    buf: &mut String,
+    out: &mut Vec<InlineIR>,
+    cs_st: &ResolvedRunStyle,
+    latin_st: &ResolvedRunStyle,
+    run_border: Option<BorderStroke>,
+) {
+    if buf.is_empty() {
+        return;
+    }
+    if !buf
+        .chars()
+        .any(|c| c.is_ascii_digit() || c.is_ascii_alphabetic())
+    {
+        flush_run_text_bordered(buf, out, cs_st, run_border);
+        return;
+    }
+    let full = std::mem::take(buf);
+    let chars: Vec<char> = full.chars().collect();
+    let mut seg = String::new();
+    let mut cur_latin = false;
+    for (idx, &ch) in chars.iter().enumerate() {
+        let is_inner_num_sep = matches!(ch, ',' | '.')
+            && idx > 0
+            && chars[idx - 1].is_ascii_digit()
+            && chars.get(idx + 1).is_some_and(|c| c.is_ascii_digit());
+        let ch_latin = ch.is_ascii_digit() || ch.is_ascii_alphabetic() || is_inner_num_sep;
+        if !seg.is_empty() && ch_latin != cur_latin {
+            flush_run_text_bordered(&mut seg, out, if cur_latin { latin_st } else { cs_st }, run_border);
+        }
+        cur_latin = ch_latin;
+        seg.push(ch);
+    }
+    flush_run_text_bordered(&mut seg, out, if cur_latin { latin_st } else { cs_st }, run_border);
+}
+
 fn flush_run_text_with_cs(
     buf: &mut String,
     out: &mut Vec<InlineIR>,
     latin_st: &ResolvedRunStyle,
     cs_st: Option<&ResolvedRunStyle>,
+    run_border: Option<BorderStroke>,
 ) {
     if buf.is_empty() {
         return;
     }
     let Some(cs) = cs_st else {
-        flush_run_text(buf, out, latin_st);
+        flush_run_text_bordered(buf, out, latin_st, run_border);
         return;
     };
     if !buf.chars().any(is_complex_script_char) {
-        flush_run_text(buf, out, latin_st);
+        flush_run_text_bordered(buf, out, latin_st, run_border);
         return;
     }
     let full = std::mem::take(buf);
@@ -5424,12 +6904,12 @@ fn flush_run_text_with_cs(
             cur_cs
         };
         if !seg.is_empty() && ch_cs != cur_cs {
-            flush_run_text(&mut seg, out, if cur_cs { cs } else { latin_st });
+            flush_run_text_bordered(&mut seg, out, if cur_cs { cs } else { latin_st }, run_border);
         }
         cur_cs = ch_cs;
         seg.push(ch);
     }
-    flush_run_text(&mut seg, out, if cur_cs { cs } else { latin_st });
+    flush_run_text_bordered(&mut seg, out, if cur_cs { cs } else { latin_st }, run_border);
 }
 
 fn is_complex_script_char(ch: char) -> bool {
@@ -5439,7 +6919,11 @@ fn is_complex_script_char(ch: char) -> bool {
             | 0x0600..=0x06FF
             | 0x0700..=0x077F
             | 0x0780..=0x07BF
-            | 0x08A0..=0x08FF
+            | 0x0870..=0x08FF
+            | 0x0900..=0x0DFF
+            | 0x0E80..=0x109F
+            | 0x1780..=0x17FF
+            | 0xAA60..=0xAA7F
             | 0xFB1D..=0xFDFF
             | 0xFE70..=0xFEFF
     )
@@ -5459,6 +6943,15 @@ fn has_distinct_complex_style(rpr: &RPr) -> bool {
 }
 
 fn flush_run_text(buf: &mut String, out: &mut Vec<InlineIR>, st: &ResolvedRunStyle) {
+    flush_run_text_bordered(buf, out, st, None);
+}
+
+fn flush_run_text_bordered(
+    buf: &mut String,
+    out: &mut Vec<InlineIR>,
+    st: &ResolvedRunStyle,
+    run_border: Option<BorderStroke>,
+) {
     if !buf.is_empty() {
         let text = if st.caps {
             buf.to_uppercase()
@@ -5466,6 +6959,22 @@ fn flush_run_text(buf: &mut String, out: &mut Vec<InlineIR>, st: &ResolvedRunSty
             std::mem::take(buf)
         };
         buf.clear();
+        if let Some(b) = run_border {
+            if let Some(InlineIR::BorderedText { run: prev, border: pb }) = out.last_mut() {
+                if *pb == b && styles_coalescible(&prev.style, st) {
+                    prev.text.push_str(&text);
+                    return;
+                }
+            }
+            out.push(InlineIR::BorderedText {
+                run: TextRunIR {
+                    text,
+                    style: st.clone(),
+                },
+                border: b,
+            });
+            return;
+        }
         // Coalesce adjacent text runs with identical rendering style.
         if let Some(InlineIR::Text(prev)) = out.last_mut() {
             if styles_coalescible(&prev.style, st) {
@@ -5633,8 +7142,9 @@ fn parse_cell_text_direction(tc_pr: Option<Node>) -> CellTextDirection {
         return CellTextDirection::LrTb;
     };
     match val.to_ascii_lowercase().as_str() {
-        "btlr" => CellTextDirection::BtLr,
-        "tbrl" | "tbrlv" | "rlv" => CellTextDirection::TbRl,
+        "btlr" | "btlrv" => CellTextDirection::BtLr,
+        "tbrl" | "tbrlv" | "rlv" | "tblrv" => CellTextDirection::TbRl,
+        "lrtbv" | "lrv" => CellTextDirection::LrTbV,
         _ => CellTextDirection::LrTb,
     }
 }
@@ -5659,7 +7169,8 @@ fn classify_dynamic_field(instr: &str) -> Option<DynamicFieldKind> {
         .to_ascii_uppercase();
     match first_token.as_str() {
         "PAGE" => Some(DynamicFieldKind::PageNumber),
-        "NUMPAGES" | "SECTIONPAGES" => Some(DynamicFieldKind::NumPages),
+        "NUMPAGES" => Some(DynamicFieldKind::NumPages),
+        "SECTIONPAGES" => Some(DynamicFieldKind::SectionPages),
         _ => None,
     }
 }
@@ -5727,13 +7238,58 @@ fn collect_row_cells<'a, 'input>(parent: Node<'a, 'input>, out: &mut Vec<Node<'a
     }
 }
 
+fn collect_paragraph_runs<'a, 'input>(parent: Node<'a, 'input>, out: &mut Vec<Node<'a, 'input>>) {
+    for ch in parent.children().filter(|c| c.is_element()) {
+        if ch.tag_name().name() == "AlternateContent" {
+            if let Some(branch) = alternate_content_branch(ch) {
+                collect_paragraph_runs(branch, out);
+            }
+            continue;
+        }
+        if ch.tag_name().namespace() != Some(W_NS) {
+            continue;
+        }
+        match ch.tag_name().name() {
+            "r" => out.push(ch),
+            "sdt" => {
+                if let Some(sc) = child_w(ch, "sdtContent") {
+                    collect_paragraph_runs(sc, out);
+                }
+            }
+            "hyperlink" | "fldSimple" | "smartTag" | "ins" | "moveTo" | "customXml" => {
+                collect_paragraph_runs(ch, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn has_any_paragraph_run(parent: Node) -> bool {
+    let mut runs = Vec::new();
+    collect_paragraph_runs(parent, &mut runs);
+    !runs.is_empty()
+}
+
 fn paragraph_has_content_or_break(p: Node) -> bool {
-    let has_visible_shd = ppr_child_last(p, "shd")
-        .and_then(|s| attr_w(s, "fill"))
-        .is_some_and(|f| {
-            let low = f.trim().to_ascii_lowercase();
-            !low.is_empty() && low != "auto" && low != "ffffff" && low != "none"
-        });
+    let has_visible_shd = ppr_child_last(p, "shd").is_some_and(|s| {
+        let val = attr_w(s, "val").unwrap_or("clear").trim().to_ascii_lowercase();
+        if matches!(val.as_str(), "nil" | "none") {
+            return false;
+        }
+        let non_white = |a: Option<&str>| {
+            a.is_some_and(|f| {
+                let low = f.trim().to_ascii_lowercase();
+                !low.is_empty() && low != "auto" && low != "ffffff" && low != "none"
+            })
+        };
+        if val == "solid" {
+            return true;
+        }
+        if non_white(attr_w(s, "fill")) || attr_w(s, "themeFill").is_some() {
+            return true;
+        }
+        val != "clear" && (non_white(attr_w(s, "color")) || attr_w(s, "themeColor").is_some())
+    });
     let has_visible_bdr = ppr_child_last(p, "pBdr").is_some_and(|pb| {
         pb.children().any(|b| {
             attr_w(b, "val").is_some_and(|v| {
@@ -5783,15 +7339,100 @@ fn parse_ooxml_measure_pt(node: Node, attr_name: &str) -> Option<f64> {
     num.trim().parse::<f64>().ok().map(|v| v * mult)
 }
 
+fn parse_page_border_edge(
+    node: Node,
+    theme_colors: &HashMap<String, String>,
+) -> Option<PageBorderEdgeIR> {
+    let bd = parse_border_node(node, theme_colors);
+    if bd.none || bd.pt <= 0.0 {
+        return None;
+    }
+    let val = attr_w(node, "val").unwrap_or("single").to_ascii_lowercase();
+    let w = bd.pt;
+    let bands: Vec<(f64, f64)> = if val == "double" {
+        vec![(0.0, w), (w * 2.0, w)]
+    } else if val == "triple" {
+        vec![(0.0, w), (w * 2.0, w), (w * 4.0, w)]
+    } else if val.starts_with("thickthin") {
+        let thin = (w * 0.45).max(0.35);
+        let gap = (w * 0.6).max(0.75);
+        vec![(0.0, w), (w + gap, thin)]
+    } else if val.starts_with("thinthick") {
+        let thin = (w * 0.45).max(0.35);
+        let gap = (w * 0.6).max(0.75);
+        vec![(0.0, thin), (thin + gap, w)]
+    } else {
+        vec![(0.0, w)]
+    };
+    let dash = match bd.dash.as_deref() {
+        Some("dashed") => DashKind::Dashed,
+        Some("dotted") => DashKind::Dotted,
+        _ => DashKind::Solid,
+    };
+    let space_pt = int_attr(Some(node), "space")
+        .map(|v| (v as f64).clamp(0.0, 72.0))
+        .unwrap_or(24.0);
+    Some(PageBorderEdgeIR {
+        color: RgbColor::parse_hex(&bd.color).unwrap_or(RgbColor::BLACK),
+        dash,
+        space_pt,
+        bands,
+    })
+}
+
+fn parse_page_borders(
+    node_opt: Option<Node>,
+    theme_colors: &HashMap<String, String>,
+) -> Option<PageBordersIR> {
+    let node = node_opt?;
+    let top = child_w(node, "top").and_then(|n| parse_page_border_edge(n, theme_colors));
+    let left = child_w(node, "start")
+        .or_else(|| child_w(node, "left"))
+        .and_then(|n| parse_page_border_edge(n, theme_colors));
+    let bottom = child_w(node, "bottom").and_then(|n| parse_page_border_edge(n, theme_colors));
+    let right = child_w(node, "end")
+        .or_else(|| child_w(node, "right"))
+        .and_then(|n| parse_page_border_edge(n, theme_colors));
+    if top.is_none() && left.is_none() && bottom.is_none() && right.is_none() {
+        return None;
+    }
+    let display = match attr_w(node, "display")
+        .unwrap_or("allPages")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "firstpage" => PageBorderDisplay::FirstPage,
+        "notfirstpage" => PageBorderDisplay::NotFirstPage,
+        _ => PageBorderDisplay::All,
+    };
+    let offset_from_page = !attr_w(node, "offsetFrom")
+        .is_some_and(|v| v.eq_ignore_ascii_case("text"));
+    let behind_doc = attr_w(node, "zOrder")
+        .is_some_and(|v| v.eq_ignore_ascii_case("back"));
+    Some(PageBordersIR {
+        edges: [top, left, bottom, right],
+        display,
+        offset_from_page,
+        behind_doc,
+    })
+}
+
 fn parse_raw_sect_pr(
     sect_pr: Option<Node>,
     prev: Option<&RawSectRefs>,
     doc_rels: &HashMap<String, RelEntry>,
     normal_font_size_pt: f64,
+    uses_template_defaults: bool,
+    theme_colors: &HashMap<String, String>,
 ) -> RawSectRefs {
+    let (default_w_pt, default_h_pt) = if sect_pr.is_none() && prev.is_none() && uses_template_defaults {
+        (595.3, 841.9)
+    } else {
+        (612.0, 792.0)
+    };
     let mut cfg = RawSectRefs {
-        width_pt: prev.map_or(612.0, |p| p.width_pt),
-        height_pt: prev.map_or(792.0, |p| p.height_pt),
+        width_pt: prev.map_or(default_w_pt, |p| p.width_pt),
+        height_pt: prev.map_or(default_h_pt, |p| p.height_pt),
         margins: PageMargins {
             top_pt: 56.7,
             bottom_pt: 56.7,
@@ -5804,6 +7445,7 @@ fn parse_raw_sect_pr(
             fixed_bottom: false,
         },
         break_kind: SectionBreakKind::NextPage,
+        v_align: SectionVAlign::Top,
         title_pg: false,
         page_num_start: None,
         page_num_format: "decimal".to_string(),
@@ -5815,7 +7457,9 @@ fn parse_raw_sect_pr(
         doc_grid_line_pitch_pt: None,
         doc_grid_char_delta_pt: None,
         doc_grid_char_pitch_pt: None,
+        text_direction: CellTextDirection::LrTb,
         line_num_raw: None,
+        page_borders: None,
         headers: prev.map(|p| p.headers.clone()).unwrap_or_default(),
         footers: prev.map(|p| p.footers.clone()).unwrap_or_default(),
     };
@@ -5823,6 +7467,8 @@ fn parse_raw_sect_pr(
     let Some(sp) = sect_pr else {
         return cfg;
     };
+    cfg.text_direction = parse_cell_text_direction(Some(sp));
+    cfg.page_borders = parse_page_borders(child_w(sp, "pgBorders"), theme_colors);
 
     if let Some(pg_sz) = child_w(sp, "pgSz") {
         if let Some(w) = parse_ooxml_measure_pt(pg_sz, "w").filter(|&v| v > 0.0) {
@@ -5871,7 +7517,17 @@ fn parse_raw_sect_pr(
             "continuous" => SectionBreakKind::Continuous,
             "evenPage" => SectionBreakKind::EvenPage,
             "oddPage" => SectionBreakKind::OddPage,
+            "nextColumn" => SectionBreakKind::NextColumn,
             _ => SectionBreakKind::NextPage,
+        };
+    }
+
+    if let Some(va) = child_w(sp, "vAlign").and_then(|n| attr_w(n, "val")) {
+        cfg.v_align = match va.to_ascii_lowercase().as_str() {
+            "center" => SectionVAlign::Center,
+            "bottom" => SectionVAlign::Bottom,
+            "both" => SectionVAlign::Both,
+            _ => SectionVAlign::Top,
         };
     }
 
@@ -5915,8 +7571,16 @@ fn parse_raw_sect_pr(
             }
         }
         if matches!(dgt.as_str(), "linesandchars" | "snaptochars") {
+            // Some non-Word writers (e.g. LibreOffice) serialize negative signed 32-bit
+            // `charSpace` values as unsigned 32-bit integers (e.g. `4294961151` -> `-6145`).
             let delta = int_attr(Some(dg), "charSpace")
-                .and_then(|v| i32::try_from(v).ok())
+                .and_then(|v| {
+                    if v > i64::from(i32::MAX) && v <= i64::from(u32::MAX) {
+                        Some((v as u32) as i32)
+                    } else {
+                        i32::try_from(v).ok()
+                    }
+                })
                 .map_or(0.0, |raw| f64::from(raw) / 4096.0);
             let pitch = normal_font_size_pt + delta;
             if pitch >= 1.0 {
@@ -5952,6 +7616,17 @@ fn parse_raw_sect_pr(
             }
             if !cfg.col_widths_pt.is_empty() {
                 cfg.cols_num = cfg.col_widths_pt.len();
+            } else if cfg.cols_num <= 1 {
+                // When `<w:cols w:equalWidth="0"/>` omits `<w:col>` definitions in a single-column
+                // section, MS Word initializes the single column width to
+                // `page_width - 1in - col_space` (e.g. `487.3pt` on A4 regardless of narrower/wider
+                // section margins) unless the standard margin-bounded width is already wider.
+                let col_sp = parse_ooxml_measure_pt(cols, "space")
+                    .map(|v| v.max(0.0))
+                    .unwrap_or(36.0);
+                let std_w = (cfg.width_pt - cfg.margins.left_pt - cfg.margins.right_pt).max(72.0);
+                let expanded = (cfg.width_pt - 72.0 - col_sp).max(std_w).max(72.0);
+                cfg.col_widths_pt.push((expanded, 0.0));
             }
         }
     }
@@ -5989,8 +7664,9 @@ fn is_toc_style_id(style_id: Option<&str>) -> bool {
     let Some(sid) = style_id else {
         return false;
     };
-    let low = sid.to_ascii_lowercase();
+    let low = sid.trim().to_ascii_lowercase();
     if let Some(rest) = low.strip_prefix("toc") {
+        let rest = rest.trim_start();
         return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
     }
     false
@@ -6046,12 +7722,14 @@ impl<'a> ExtractCtx<'a> {
         link_url: Option<String>,
     ) -> ResolvedRunStyle {
         let mut style = resolve_run_style_for_cs(rpr, use_cs, link_url);
-        if self.dark_bg_auto_white
-            && rpr.color.as_deref().and_then(RgbColor::parse_hex).is_none()
-            && style.bg_color.is_none()
-            && style.highlight.is_none()
-        {
-            style.color = RgbColor::WHITE;
+        if rpr.color.as_deref().and_then(RgbColor::parse_hex).is_none() {
+            let eff_dark = match style.highlight.or(style.bg_color) {
+                Some(c) => is_dark_auto_contrast_bg(c),
+                None => self.dark_bg_auto_white,
+            };
+            if eff_dark {
+                style.color = RgbColor::WHITE;
+            }
         }
         if style.kern_pt == 0.0 && self.default_template_kerning {
             style.kern_pt = 1.0;
@@ -6130,6 +7808,24 @@ fn resolve_run_style_for_cs(
     } else {
         normalize_font_name(Some(eff_font))
     };
+    let high_ansi_family = if !use_cs {
+        rpr.latin_high_ansi()
+            .filter(|ha| !ha.trim().is_empty() && !ha.eq_ignore_ascii_case(eff_font))
+            .map(|ha| {
+                if ha.trim().eq_ignore_ascii_case("ms-pgothic") {
+                    "MS-PGothic".to_string()
+                } else {
+                    let alt = crate::metrics::font_table_alternate(Some(ha));
+                    let ha_eff = alt.as_deref().unwrap_or(ha);
+                    super::linebreak::canonical_east_asian_declared_font(ha_eff)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| canonical_ms_family(Some(ha)))
+                }
+            })
+            .filter(|ha| !ha.eq_ignore_ascii_case(&requested_family))
+    } else {
+        None
+    };
     let east_asia_family = rpr.east_asia_font.as_ref().map(|f| {
         if f.trim().eq_ignore_ascii_case("ms-pgothic") {
             "Yu Gothic".to_string()
@@ -6164,6 +7860,7 @@ fn resolve_run_style_for_cs(
     ResolvedRunStyle {
         requested_family,
         resolved_family,
+        high_ansi_family,
         east_asia_family,
         size_pt: eff_size.max(1.0),
         bold: eff_bold,
@@ -6188,11 +7885,30 @@ fn resolve_run_style_for_cs(
         rtl: rpr.rtl,
         lang: rpr.language.clone(),
         east_asia_lang: rpr.east_asia_language.clone(),
+        bidi_lang: rpr.bidi_language.clone(),
+        emphasis_mark: match rpr.emphasis_mark.as_deref() {
+            Some("dot") => EmphasisMarkKind::Dot,
+            Some("comma") => EmphasisMarkKind::Comma,
+            Some("circle") => EmphasisMarkKind::Circle,
+            Some("underdot") => EmphasisMarkKind::UnderDot,
+            _ => EmphasisMarkKind::None,
+        },
+        east_asian_combine: rpr.east_asian_combine,
+        east_asian_combine_brackets: match rpr.east_asian_combine_brackets.as_deref() {
+            Some("round") => CombineBracketsKind::Round,
+            Some("square") => CombineBracketsKind::Square,
+            Some("angle") => CombineBracketsKind::Angle,
+            Some("curly") => CombineBracketsKind::Curly,
+            _ => CombineBracketsKind::None,
+        },
+        east_asian_vert: rpr.east_asian_vert,
+        east_asian_vert_compress: rpr.east_asian_vert_compress,
         link_url,
         has_revision: false,
         win_ascent_ratio: fm.win_ascent_ratio,
         win_descent_ratio: fm.win_descent_ratio,
         word_single_ratio: fm.word_single_ratio.max(fm_reg.word_single_ratio),
+        ext_leading_ratio: fm.ext_leading_ratio,
         typo_ascent_ratio: fm.ascent_ratio,
         typo_descent_ratio: fm.descent_ratio,
     }
@@ -6201,6 +7917,7 @@ fn resolve_run_style_for_cs(
 fn styles_coalescible(a: &ResolvedRunStyle, b: &ResolvedRunStyle) -> bool {
     a.requested_family == b.requested_family
         && a.resolved_family == b.resolved_family
+        && a.high_ansi_family == b.high_ansi_family
         && a.east_asia_family == b.east_asia_family
         && (a.size_pt - b.size_pt).abs() < 1e-4
         && a.bold == b.bold
@@ -6226,7 +7943,90 @@ fn styles_coalescible(a: &ResolvedRunStyle, b: &ResolvedRunStyle) -> bool {
         && a.rtl == b.rtl
         && a.east_asia_lang == b.east_asia_lang
         && a.lang == b.lang
+        && a.bidi_lang == b.bidi_lang
+        && a.emphasis_mark == b.emphasis_mark
+        && a.east_asian_combine == b.east_asian_combine
+        && a.east_asian_combine_brackets == b.east_asian_combine_brackets
+        && a.east_asian_vert == b.east_asian_vert
+        && a.east_asian_vert_compress == b.east_asian_vert_compress
         && a.link_url == b.link_url
+}
+
+/// Folds contiguous `<w:eastAsianLayout w:combine="1"/>` runs into native two-lines-in-one
+/// (`InlineIR::CombinedText`) blocks, splitting characters evenly between top and bottom lines
+/// at half point size with optional enclosing brackets.
+fn apply_east_asian_combine_groups(inlines: &mut Vec<InlineIR>) {
+    let has_combine = inlines
+        .iter()
+        .any(|inl| matches!(inl, InlineIR::Text(tr) if tr.style.east_asian_combine && !tr.text.is_empty()));
+    if !has_combine {
+        return;
+    }
+    let old = std::mem::take(inlines);
+    let mut i = 0usize;
+    while i < old.len() {
+        let is_comb = matches!(
+            &old[i],
+            InlineIR::Text(tr) if tr.style.east_asian_combine && !tr.text.is_empty()
+        );
+        if !is_comb {
+            inlines.push(old[i].clone());
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        let mut combined_chars: Vec<(char, ResolvedRunStyle)> = Vec::new();
+        let mut base_style = None;
+        let mut brackets = CombineBracketsKind::None;
+        while j < old.len() {
+            if let InlineIR::Text(tr) = &old[j] {
+                if tr.style.east_asian_combine && !tr.text.is_empty() {
+                    if base_style.is_none() {
+                        base_style = Some(tr.style.clone());
+                        brackets = tr.style.east_asian_combine_brackets;
+                    }
+                    let mut half_style = tr.style.clone();
+                    half_style.size_pt = (tr.style.size_pt * 0.5).max(3.0);
+                    half_style.east_asian_combine = false;
+                    half_style.skip_doc_grid_char_delta = true;
+                    for ch in tr.text.chars() {
+                        combined_chars.push((ch, half_style.clone()));
+                    }
+                    j += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if let Some(bs) = base_style {
+            let split_at = combined_chars.len().div_ceil(2);
+            let build_runs = |slice: &[(char, ResolvedRunStyle)]| -> Vec<TextRunIR> {
+                let mut runs: Vec<TextRunIR> = Vec::new();
+                for (ch, st) in slice {
+                    if let Some(last) = runs.last_mut() {
+                        if styles_coalescible(&last.style, st) {
+                            last.text.push(*ch);
+                            continue;
+                        }
+                    }
+                    runs.push(TextRunIR {
+                        text: ch.to_string(),
+                        style: st.clone(),
+                    });
+                }
+                runs
+            };
+            let top = build_runs(&combined_chars[..split_at]);
+            let bottom = build_runs(&combined_chars[split_at..]);
+            inlines.push(InlineIR::CombinedText(CombinedTextInlineIR {
+                top,
+                bottom,
+                brackets,
+                base_style: bs,
+            }));
+        }
+        i = j;
+    }
 }
 
 fn ppr_child_last<'a, 'input>(p_el: Node<'a, 'input>, tag: &str) -> Option<Node<'a, 'input>> {
@@ -6263,31 +8063,33 @@ fn resolve_outline_level(pp: &PPr, p_el: Node, in_hf: bool) -> Option<u8> {
     None
 }
 
-fn convert_para_borders(map: &HashMap<String, ParaBorder>) -> BoxBorders {
-    let conv = |b: &ParaBorder| -> Option<BorderStroke> {
-        if b.style == "none" || b.style == "nil" || b.pt <= 0.0 {
-            return None;
-        }
-        let dash = if b.style.contains("dash") {
-            DashKind::Dashed
-        } else if b.style.contains("dot") {
-            DashKind::Dotted
-        } else {
-            DashKind::Solid
-        };
-        Some(BorderStroke {
-            width_pt: b.pt,
-            color: RgbColor::parse_hex(&b.color).unwrap_or(RgbColor::BLACK),
-            dash,
-            space_pt: b.space_pt,
-        })
+fn convert_para_border_single(b: &ParaBorder) -> Option<BorderStroke> {
+    if b.style == "none" || b.style == "nil" || b.pt <= 0.0 {
+        return None;
+    }
+    let dash = if b.style.contains("dash") {
+        DashKind::Dashed
+    } else if b.style.contains("dot") {
+        DashKind::Dotted
+    } else {
+        DashKind::Solid
     };
+    Some(BorderStroke {
+        width_pt: b.pt,
+        color: RgbColor::parse_hex(&b.color).unwrap_or(RgbColor::BLACK),
+        dash,
+        space_pt: b.space_pt,
+    })
+}
+
+fn convert_para_borders(map: &HashMap<String, ParaBorder>) -> BoxBorders {
     BoxBorders {
-        top: map.get("top").and_then(conv),
-        bottom: map.get("bottom").and_then(conv),
-        left: map.get("left").and_then(conv),
-        right: map.get("right").and_then(conv),
-        between: map.get("between").and_then(conv),
+        top: map.get("top").and_then(convert_para_border_single),
+        bottom: map.get("bottom").and_then(convert_para_border_single),
+        left: map.get("left").and_then(convert_para_border_single),
+        right: map.get("right").and_then(convert_para_border_single),
+        between: map.get("between").and_then(convert_para_border_single),
+        bar: map.get("bar").and_then(convert_para_border_single),
     }
 }
 
@@ -6309,29 +8111,22 @@ fn convert_border_def(b: &BorderDef) -> Option<BorderStroke> {
 }
 
 fn decode_symbol_codepoint(code: u32, sym_font: &str) -> char {
-    let low = sym_font.to_ascii_lowercase();
-    let is_sym = low.contains("symbol") || low.contains("wingdings") || low.contains("webdings");
-    if is_sym && (0xF020..=0xF0FF).contains(&code) {
-        match code {
-            0xF0B7 | 0xF0A7 => '•',
-            0xF02D => '–',
-            0xF0BE => '—',
-            0xF0B0 => '°',
-            0xF0D8 => '➢',
-            0xF0FC => '✓',
-            0xF0A8 => '□',
-            _ => char::from_u32(code).unwrap_or('•'),
+    if super::font_pool::is_legacy_symbol_family(sym_font) {
+        if (0x20..=0xFF).contains(&code) {
+            return char::from_u32(0xF000 + code).unwrap_or('•');
         }
-    } else {
-        char::from_u32(code).unwrap_or('•')
+        if (0xF020..=0xF0FF).contains(&code) {
+            return char::from_u32(code).unwrap_or('•');
+        }
     }
+    char::from_u32(code).unwrap_or('•')
 }
 
 fn parse_src_rect(node: Node) -> Option<ImageCropRect> {
     let pct = |attr: &str| -> f64 {
         node.attribute(attr)
-            .and_then(|s| s.parse::<f64>().ok())
-            .map(|v| (v / 100_000.0).clamp(0.0, 0.95))
+            .and_then(drawing_percentage)
+            .map(|v| v.clamp(-0.5, 0.98))
             .unwrap_or(0.0)
     };
     let rect = ImageCropRect {
@@ -6340,10 +8135,14 @@ fn parse_src_rect(node: Node) -> Option<ImageCropRect> {
         right: pct("r"),
         bottom: pct("b"),
     };
-    if rect.left + rect.right >= 0.95 || rect.top + rect.bottom >= 0.95 {
+    if rect.left + rect.right >= 0.99 || rect.top + rect.bottom >= 0.99 {
         return None;
     }
-    (rect.left > 1e-4 || rect.top > 1e-4 || rect.right > 1e-4 || rect.bottom > 1e-4).then_some(rect)
+    (rect.left.abs() > 1e-4
+        || rect.top.abs() > 1e-4
+        || rect.right.abs() > 1e-4
+        || rect.bottom.abs() > 1e-4)
+        .then_some(rect)
 }
 
 fn parse_wrap_side(node: Node) -> WrapSide {
@@ -6482,46 +8281,59 @@ fn parse_anchor_pos_h(
     anchor: Node,
     avail_w: f64,
     page_w: f64,
-    obj_w: f64,
+    _obj_w: f64,
 ) -> (AnchorRelH, f64, Option<ParaAlign>) {
+    let parse_emu_pt = |raw: &str| -> Option<f64> {
+        universal_measure_in_points(raw).or_else(|| {
+            raw.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(|v| v / 12_700.0)
+        })
+    };
     if matches!(anchor.attribute("simplePos"), Some("1" | "true")) {
-        if let Some(sp) = child_ns(anchor, WP_NS, "simplePos") {
-            let x = sp
-                .attribute("x")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0)
-                / 12_700.0;
+        if let Some(sp) = anchor_child_wp(anchor, "simplePos") {
+            let x = sp.attribute("x").and_then(parse_emu_pt).unwrap_or(0.0);
             return (AnchorRelH::Page, x, None);
         }
     }
-    let Some(pos_h) = child_ns(anchor, WP_NS, "positionH") else {
+    let Some(pos_h) = anchor_child_wp(anchor, "positionH") else {
         return (AnchorRelH::Column, 0.0, None);
     };
     let rel = match pos_h.attribute("relativeFrom").unwrap_or("column") {
         "page" => AnchorRelH::Page,
         "margin" => AnchorRelH::Margin,
-        "leftMargin" | "insideMargin" => AnchorRelH::LeftMargin,
-        "rightMargin" | "outsideMargin" => AnchorRelH::RightMargin,
+        "leftMargin" => AnchorRelH::LeftMargin,
+        "rightMargin" => AnchorRelH::RightMargin,
+        "insideMargin" => AnchorRelH::InsideMargin,
+        "outsideMargin" => AnchorRelH::OutsideMargin,
         _ => AnchorRelH::Column,
     };
-    if let Some(off) = child_ns(pos_h, WP_NS, "posOffset")
+    if let Some(off_pt) = child_ns(pos_h, WP_NS, "posOffset")
         .and_then(|n| n.text())
-        .and_then(|t| t.trim().parse::<f64>().ok())
+        .and_then(parse_emu_pt)
     {
-        return (rel, off / 12_700.0, None);
+        return (rel, off_pt, None);
     }
     if let Some(al) = child_ns(pos_h, WP_NS, "align").and_then(|n| n.text()) {
-        let ref_w = if rel == AnchorRelH::Page {
-            page_w
-        } else {
-            avail_w
+        // Downstream placement computes alignment against the live reference box
+        // (`resolve_anchor_x` / cell / header placement) and adds `offset_x_pt` as
+        // an auxiliary delta (e.g. SVG viewBox origin). Keep `offset_x_pt == 0.0`
+        // here so aligned anchors are never offset twice.
+        let align_kind = match al.trim().to_ascii_lowercase().as_str() {
+            "center" => ParaAlign::Center,
+            "right" | "outside" | "end" => ParaAlign::Right,
+            _ => ParaAlign::Left,
         };
-        let (align_kind, x) = match al.trim().to_ascii_lowercase().as_str() {
-            "center" => (ParaAlign::Center, ((ref_w - obj_w) * 0.5).max(0.0)),
-            "right" | "outside" => (ParaAlign::Right, (ref_w - obj_w).max(0.0)),
-            _ => (ParaAlign::Left, 0.0),
-        };
-        return (rel, x, Some(align_kind));
+        return (rel, 0.0, Some(align_kind));
+    }
+    if let Some(frac) = child_ns(pos_h, WP14_NS, "pctPosHOffset")
+        .and_then(|n| n.text())
+        .and_then(drawing_percentage)
+    {
+        let ref_w = if rel == AnchorRelH::Page { page_w } else { avail_w };
+        return (rel, ref_w * frac, None);
     }
     (rel, 0.0, None)
 }
@@ -6531,19 +8343,24 @@ fn parse_anchor_pos_v(
     page_h: f64,
     mar_top: f64,
     mar_bottom: f64,
-    obj_h: f64,
+    _obj_h: f64,
 ) -> (AnchorRelV, f64, Option<CellVAlign>) {
+    let parse_emu_pt = |raw: &str| -> Option<f64> {
+        universal_measure_in_points(raw).or_else(|| {
+            raw.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(|v| v / 12_700.0)
+        })
+    };
     if matches!(anchor.attribute("simplePos"), Some("1" | "true")) {
-        if let Some(sp) = child_ns(anchor, WP_NS, "simplePos") {
-            let y = sp
-                .attribute("y")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0)
-                / 12_700.0;
+        if let Some(sp) = anchor_child_wp(anchor, "simplePos") {
+            let y = sp.attribute("y").and_then(parse_emu_pt).unwrap_or(0.0);
             return (AnchorRelV::Page, y, None);
         }
     }
-    let Some(pos_v) = child_ns(anchor, WP_NS, "positionV") else {
+    let Some(pos_v) = anchor_child_wp(anchor, "positionV") else {
         return (AnchorRelV::Paragraph, 0.0, None);
     };
     let rel = match pos_v.attribute("relativeFrom").unwrap_or("paragraph") {
@@ -6556,12 +8373,24 @@ fn parse_anchor_pos_v(
     };
     if let Some(off_pt) = child_ns(pos_v, WP_NS, "posOffset")
         .and_then(|n| n.text())
-        .and_then(|t| t.trim().parse::<f64>().ok())
-        .map(|v| v / 12_700.0)
+        .and_then(parse_emu_pt)
     {
         return (rel, off_pt, None);
     }
     if let Some(al) = child_ns(pos_v, WP_NS, "align").and_then(|n| n.text()) {
+        // Keep `offset_y_pt == 0.0` so `resolve_anchor_y` / header placement does
+        // not double-apply the alignment offset.
+        let align_kind = match al.trim().to_ascii_lowercase().as_str() {
+            "center" => CellVAlign::Center,
+            "bottom" | "outside" => CellVAlign::Bottom,
+            _ => CellVAlign::Top,
+        };
+        return (rel, 0.0, Some(align_kind));
+    }
+    if let Some(frac) = child_ns(pos_v, WP14_NS, "pctPosVOffset")
+        .and_then(|n| n.text())
+        .and_then(drawing_percentage)
+    {
         let ref_h = match rel {
             AnchorRelV::Page => page_h,
             AnchorRelV::TopMargin => mar_top,
@@ -6570,12 +8399,7 @@ fn parse_anchor_pos_v(
                 (page_h - mar_top - mar_bottom).max(36.0)
             }
         };
-        let (align_kind, y) = match al.trim().to_ascii_lowercase().as_str() {
-            "center" => (CellVAlign::Center, ((ref_h - obj_h) * 0.5).max(0.0)),
-            "bottom" | "outside" => (CellVAlign::Bottom, (ref_h - obj_h).max(0.0)),
-            _ => (CellVAlign::Top, 0.0),
-        };
-        return (rel, y, Some(align_kind));
+        return (rel, ref_h * frac, None);
     }
     (rel, 0.0, None)
 }
@@ -6586,11 +8410,7 @@ fn apply_drawing_color_transforms(base: RgbColor, clr_node: Node) -> RgbColor {
     let mut b = f64::from(base.b) / 255.0;
     let mut alpha = 1.0f64;
 
-    let read_pct = |n: Node| -> Option<f64> {
-        n.attribute("val")
-            .and_then(|s| s.parse::<f64>().ok())
-            .map(|v| v / 100_000.0)
-    };
+    let read_pct = |n: Node| -> Option<f64> { n.attribute("val").and_then(drawing_percentage) };
 
     let mut lum_mod: Option<f64> = None;
     let mut lum_off: Option<f64> = None;
@@ -6769,7 +8589,9 @@ fn apply_fit_text_groups(p_el: Node, inlines: &mut [InlineIR]) {
     let mut cur_id: Option<(f64, Option<String>)> = None;
     let mut cur_text = String::new();
 
-    for ch in p_el.children().filter(|c| is_w(*c, "r")) {
+    let mut p_runs = Vec::new();
+    collect_paragraph_runs(p_el, &mut p_runs);
+    for ch in p_runs {
         let ft = child_w(ch, "rPr")
             .and_then(|rpr| child_w(rpr, "fitText"))
             .and_then(|f| {
@@ -7041,6 +8863,10 @@ fn parse_floating_table_pr(tbl_pr: Option<Node>) -> Option<FloatingTablePrIR> {
     let bottom_from_text_pt = parse_ooxml_measure_pt(tblp, "bottomFromText")
         .unwrap_or(0.0)
         .max(0.0);
+    let allow_overlap = !tbl_pr
+        .and_then(|pr| child_w(pr, "tblOverlap"))
+        .and_then(|ov| attr_w(ov, "val"))
+        .is_some_and(|v| v.eq_ignore_ascii_case("never"));
 
     Some(FloatingTablePrIR {
         horz_anchor,
@@ -7053,6 +8879,7 @@ fn parse_floating_table_pr(tbl_pr: Option<Node>) -> Option<FloatingTablePrIR> {
         right_from_text_pt,
         top_from_text_pt,
         bottom_from_text_pt,
+        allow_overlap,
     })
 }
 
@@ -7249,24 +9076,46 @@ fn parse_vml_textbox_inset(shape_node: Node) -> (f64, f64, f64, f64) {
 fn extract_empty_sdt_checkbox<'a>(sdt: Node<'a, '_>) -> Option<(char, Option<&'a str>)> {
     let props = child_w(sdt, "sdtPr")?;
     let checkbox = child_ns(props, W14_NS, "checkbox")?;
-    if child_w(sdt, "sdtContent").is_some_and(|content| {
-        !iter_text(content).trim().is_empty() || desc_ns(content, W_NS, "sym").is_some()
-    }) {
-        return None;
-    }
+    let w14_attr = |el: Node<'a, '_>, name: &str| {
+        attr_ns(el, W14_NS, name)
+            .or_else(|| attr_w(el, name))
+            .or_else(|| el.attribute(name))
+    };
     let checked = child_ns(checkbox, W14_NS, "checked")
-        .and_then(|state| attr_ns(state, W14_NS, "val"))
-        .is_some_and(|value| matches!(value, "1" | "true" | "on"));
+        .and_then(|state| w14_attr(state, "val"))
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
     let symbol = child_ns(
         checkbox,
         W14_NS,
         if checked { "checkedState" } else { "uncheckedState" },
     );
-    let custom = symbol.and_then(|state| {
-        let value = u32::from_str_radix(attr_ns(state, W14_NS, "val")?, 16).ok()?;
-        Some((char::from_u32(value)?, attr_ns(state, W14_NS, "font")))
-    });
-    Some(custom.unwrap_or((if checked { '\u{2612}' } else { '\u{2610}' }, None)))
+    let target = symbol
+        .and_then(|state| {
+            let value = u32::from_str_radix(w14_attr(state, "val")?.trim(), 16).ok()?;
+            Some((char::from_u32(value)?, w14_attr(state, "font")))
+        })
+        .unwrap_or((if checked { '\u{2612}' } else { '\u{2610}' }, None));
+    if let Some(content) = child_w(sdt, "sdtContent") {
+        let cached = iter_text(content);
+        let trimmed = cached.trim();
+        let has_sym = desc_ns(content, W_NS, "sym").is_some();
+        if !trimmed.is_empty() || has_sym {
+            // If cached sdtContent holds a single stale checkbox glyph that disagrees with
+            // `w14:checked` (common in non-Word generators), synchronize to the live state.
+            let is_stale_checkbox_glyph = !has_sym
+                && trimmed.chars().count() == 1
+                && trimmed.chars().next().is_some_and(|c| {
+                    matches!(
+                        c,
+                        '\u{2610}' | '\u{2611}' | '\u{2612}' | '\u{F06F}' | '\u{F0A8}' | '\u{F0FD}' | '\u{F0FE}'
+                    ) && c != target.0
+                });
+            if !is_stale_checkbox_glyph {
+                return None;
+            }
+        }
+    }
+    Some(target)
 }
 
 fn parse_ff_data(fld_char: Node, default_size_pt: f64) -> (Option<(bool, f64)>, Option<String>) {
@@ -7320,6 +9169,13 @@ fn build_form_checkbox_svg(size_pt: f64, checked: bool, color: RgbColor) -> Stri
 }
 
 fn parse_vml_size(style: &str) -> Option<(f64, f64)> {
+    parse_vml_size_with_fallback(style, None)
+}
+
+fn parse_vml_size_with_fallback(
+    style: &str,
+    fallback: Option<(Option<f64>, Option<f64>)>,
+) -> Option<(f64, f64)> {
     let mut w = None;
     let mut h = None;
     for item in style.split(';') {
@@ -7334,7 +9190,30 @@ fn parse_vml_size(style: &str) -> Option<(f64, f64)> {
             h = val;
         }
     }
+    if let Some((fw, fh)) = fallback {
+        w = w.or(fw);
+        h = h.or(fh);
+    }
     Some((w?.max(1.0), h?.max(1.0)))
+}
+
+fn parse_vml_fill_opacity(shape: Node) -> f64 {
+    let Some(fill_el) = child_ns(shape, V_NS, "fill") else {
+        return 1.0;
+    };
+    let Some(op_s) = fill_el.attribute("opacity") else {
+        return 1.0;
+    };
+    let s = op_s.trim();
+    if let Some(f) = s.strip_suffix('f').and_then(|n| n.parse::<f64>().ok()) {
+        (f / 65536.0).clamp(0.05, 1.0)
+    } else if let Some(p) = s.strip_suffix('%').and_then(|n| n.parse::<f64>().ok()) {
+        (p / 100.0).clamp(0.05, 1.0)
+    } else if let Ok(v) = s.parse::<f64>() {
+        v.clamp(0.05, 1.0)
+    } else {
+        1.0
+    }
 }
 
 fn parse_vml_position(
@@ -7399,13 +9278,13 @@ fn parse_vml_position(
             _ => {}
         }
     }
-    if let Some(al) = h_align {
-        match al {
-            ParaAlign::Right => left_pt = (avail_w - obj_w).max(0.0),
-            ParaAlign::Center => left_pt = ((avail_w - obj_w) * 0.5).max(0.0),
-            _ => left_pt = 0.0,
-        }
+    if h_align.is_some() {
+        left_pt = 0.0;
     }
+    if v_align.is_some() {
+        top_pt = 0.0;
+    }
+    let _ = (avail_w, obj_w);
     (rel_h, left_pt, h_align, rel_v, top_pt, v_align)
 }
 
@@ -7530,31 +9409,34 @@ fn count_max_table_columns(rows: &[Node], cached_grid_len: usize) -> usize {
             .and_then(|n| int_attr(Some(n), "val"))
             .unwrap_or(0)
             .max(0) as usize;
-        let grid_before = if raw_before < before_limit {
-            raw_before
+        let mut cells = Vec::new();
+        collect_row_cells(tr, &mut cells);
+        let row_span_sum: usize = cells
+            .into_iter()
+            .map(|tc| {
+                child_w(tc, "tcPr")
+                    .and_then(|pr| child_w(pr, "gridSpan"))
+                    .and_then(|n| int_attr(Some(n), "val"))
+                    .unwrap_or(1)
+                    .max(1) as usize
+            })
+            .sum();
+        let grid_before = if cached_grid_len == 0 || raw_before < before_limit || row_span_sum > cached_grid_len {
+            raw_before.min(64)
         } else {
             0
         };
-        let mut cells = Vec::new();
-        collect_row_cells(tr, &mut cells);
-        let cell_end: usize = grid_before
-            + cells
-                .into_iter()
-                .map(|tc| {
-                    child_w(tc, "tcPr")
-                        .and_then(|pr| child_w(pr, "gridSpan"))
-                        .and_then(|n| int_attr(Some(n), "val"))
-                        .unwrap_or(1)
-                        .max(1) as usize
-                })
-                .sum::<usize>();
+        let cell_end = grid_before + row_span_sum;
         let raw_after = tr_pr
             .and_then(|pr| child_w(pr, "gridAfter"))
             .and_then(|n| int_attr(Some(n), "val"))
             .unwrap_or(0)
             .max(0) as usize;
-        let grid_after = if cached_grid_len == 0 || raw_after == cached_grid_len.saturating_sub(cell_end) {
-            raw_after
+        let grid_after = if cached_grid_len == 0
+            || raw_after == cached_grid_len.saturating_sub(cell_end)
+            || cell_end > cached_grid_len
+        {
+            raw_after.min(64)
         } else {
             0
         };
@@ -7595,7 +9477,7 @@ fn fill_column_widths_from_cells(
                 .unwrap_or(1)
                 .max(1) as usize;
             if span == 1 && grid_cols[col] <= 0.5 {
-                if let Some(tc_w) = tc_pr.and_then(|pr| child_w(pr, "tcW")) {
+                if let Some(tc_w) = tc_pr.and_then(|pr| last_child_w(pr, "tcW")) {
                     let wtype = attr_w(tc_w, "type").unwrap_or("dxa");
                     if let Some(val) = int_attr(Some(tc_w), "w").filter(|&v| v > 0) {
                         if wtype.eq_ignore_ascii_case("dxa") {
@@ -7623,7 +9505,14 @@ fn fill_column_widths_from_cells(
         for (wi, &col_idx) in missing_indices.iter().enumerate() {
             let mut max_chars = 2usize;
             for &tr in rows {
-                let mut c = 0usize;
+                let mut c = child_w(tr, "trPr")
+                    .and_then(|pr| child_w(pr, "gridBefore"))
+                    .and_then(|n| int_attr(Some(n), "val"))
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                if c >= n_cols {
+                    c = 0;
+                }
                 let mut cells = Vec::new();
                 collect_row_cells(tr, &mut cells);
                 for tc in cells {
@@ -7666,6 +9555,7 @@ struct TblLookFlags {
     first_col: bool,
     last_col: bool,
     no_hband: bool,
+    no_vband: bool,
 }
 
 fn parse_tbl_look(tbl_pr: Option<Node>) -> TblLookFlags {
@@ -7676,6 +9566,7 @@ fn parse_tbl_look(tbl_pr: Option<Node>) -> TblLookFlags {
             first_col: true,
             last_col: false,
             no_hband: false,
+            no_vband: true,
         };
     };
     let bit = |attr: &str, mask: u16| -> bool {
@@ -7692,6 +9583,7 @@ fn parse_tbl_look(tbl_pr: Option<Node>) -> TblLookFlags {
         first_col: bit("firstColumn", 0x0080),
         last_col: bit("lastColumn", 0x0100),
         no_hband: bit("noHBand", 0x0200),
+        no_vband: bit("noVBand", 0x0400),
     }
 }
 
@@ -7705,10 +9597,16 @@ fn build_cell_cnf_map(
     col_end: usize,
     max_cols: usize,
     look: &TblLookFlags,
+    row_band_size: usize,
+    col_band_size: usize,
 ) -> HashMap<String, bool> {
     let mut map = HashMap::new();
-    let mut parse_bits = |node_opt: Option<Node>| {
+    let mut has_tr_cnf = false;
+    let mut has_tc_cnf = false;
+    let mut parse_bits = |node_opt: Option<Node>, flag: &mut bool| {
         if let Some(cnf) = node_opt.and_then(|pr| child_w(pr, "cnfStyle")) {
+            *flag = true;
+            // OOXML Transitional/Strict `w:val` 12-bit string (ECMA-376 §17.4.7).
             if let Some(val) = attr_w(cnf, "val") {
                 let names = [
                     "firstRow",
@@ -7730,33 +9628,91 @@ fn build_cell_cnf_map(
                     }
                 }
             }
-        }
-    };
-    parse_bits(tr_pr);
-    parse_bits(tc_pr);
-
-    if map.is_empty() {
-        if look.first_row && row_idx == 0 {
-            map.insert("firstRow".to_string(), true);
-        } else if look.last_row && row_idx + 1 == num_rows && num_rows > 1 {
-            map.insert("lastRow".to_string(), true);
-        } else if !look.no_hband {
-            let body_idx = if look.first_row {
-                row_idx.saturating_sub(1)
-            } else {
-                row_idx
-            };
-            if body_idx % 2 == 0 {
-                map.insert("band1Horz".to_string(), true);
-            } else {
-                map.insert("band2Horz".to_string(), true);
+            // Individual boolean attributes introduced in Word 2010+ / ECMA-376 2nd+ ed.
+            // Row-level (`trPr`) and cell-level (`tcPr`) `cnfStyle` flags combine via OR.
+            for (attr, key) in [
+                ("firstRow", "firstRow"),
+                ("lastRow", "lastRow"),
+                ("firstColumn", "firstCol"),
+                ("lastColumn", "lastCol"),
+                ("oddVBand", "band1Vert"),
+                ("evenVBand", "band2Vert"),
+                ("oddHBand", "band1Horz"),
+                ("evenHBand", "band2Horz"),
+                ("firstRowFirstColumn", "nwCell"),
+                ("firstRowLastColumn", "neCell"),
+                ("lastRowFirstColumn", "swCell"),
+                ("lastRowLastColumn", "seCell"),
+            ] {
+                if let Some(v) = attr_w(cnf, attr) {
+                    if !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off") {
+                        map.insert(key.to_string(), true);
+                    }
+                }
             }
         }
-        if look.first_col && col_start == 0 {
-            map.insert("firstCol".to_string(), true);
+    };
+    parse_bits(tr_pr, &mut has_tr_cnf);
+    parse_bits(tc_pr, &mut has_tc_cnf);
+
+    if !has_tc_cnf {
+        let is_first_row = if has_tr_cnf {
+            map.get("firstRow").copied().unwrap_or(false)
+        } else {
+            look.first_row && row_idx == 0
+        };
+        let is_last_row = if has_tr_cnf {
+            !is_first_row && map.get("lastRow").copied().unwrap_or(false)
+        } else {
+            !is_first_row && look.last_row && row_idx + 1 == num_rows && num_rows > 1
+        };
+        let is_first_col = look.first_col && col_start == 0;
+        let is_last_col = !is_first_col && look.last_col && col_end == max_cols && max_cols > 1;
+        if !has_tr_cnf {
+            if is_first_row {
+                map.insert("firstRow".to_string(), true);
+            } else if is_last_row {
+                map.insert("lastRow".to_string(), true);
+            } else if !look.no_hband && row_band_size > 0 {
+                let body_idx = if look.first_row {
+                    row_idx.saturating_sub(1)
+                } else {
+                    row_idx
+                };
+                if (body_idx / row_band_size) % 2 == 0 {
+                    map.insert("band1Horz".to_string(), true);
+                } else {
+                    map.insert("band2Horz".to_string(), true);
+                }
+            }
         }
-        if look.last_col && col_end == max_cols && max_cols > 1 {
+        if is_first_col {
+            map.insert("firstCol".to_string(), true);
+        } else if is_last_col {
             map.insert("lastCol".to_string(), true);
+        } else if !look.no_vband && col_band_size > 0 {
+            let body_col = if look.first_col {
+                col_start.saturating_sub(1)
+            } else {
+                col_start
+            };
+            if (body_col / col_band_size) % 2 == 0 {
+                map.insert("band1Vert".to_string(), true);
+            } else {
+                map.insert("band2Vert".to_string(), true);
+            }
+        }
+        if is_first_row && is_first_col {
+            map.insert("nwCell".to_string(), true);
+        }
+        if is_first_row && is_last_col {
+            map.insert("neCell".to_string(), true);
+        }
+        if is_last_row && is_first_col {
+            map.insert("swCell".to_string(), true);
+        }
+        if is_last_row && is_last_col {
+            map.insert("seCell".to_string(), true);
         }
     }
     map
@@ -7779,30 +9735,9 @@ fn resolve_cell_valign(
         return parse_va(val);
     }
     let mut resolved = CellVAlign::Top;
-    for st in style_chain {
-        for cond in [
-            "band1Horz",
-            "band2Horz",
-            "band1Vert",
-            "band2Vert",
-            "firstCol",
-            "lastCol",
-            "firstRow",
-            "lastRow",
-            "neCell",
-            "nwCell",
-            "seCell",
-            "swCell",
-        ] {
-            if cnf.get(cond).copied().unwrap_or(false) {
-                for sp in &st.tbl_style_prs {
-                    if sp.ttype == cond {
-                        if let Some(ref va) = sp.tc_valign {
-                            resolved = parse_va(va);
-                        }
-                    }
-                }
-            }
+    for sp in table_regions(style_chain, cnf) {
+        if let Some(ref va) = sp.tc_valign {
+            resolved = parse_va(va);
         }
     }
     resolved
@@ -7810,6 +9745,8 @@ fn resolve_cell_valign(
 
 fn resolve_cell_background(
     tc_pr: Option<Node>,
+    direct_tbl_bg: Option<RgbColor>,
+    direct_tbl_bg_clear: bool,
     style_chain: &[&crate::styles::StyleDef],
     cnf: &HashMap<String, bool>,
     theme_colors: &HashMap<String, String>,
@@ -7818,38 +9755,29 @@ fn resolve_cell_background(
         if let Some(hex) = shading_fill(shd, theme_colors) {
             return RgbColor::parse_hex(&hex);
         }
+        if shading_clears_background(shd, theme_colors) {
+            return None;
+        }
     }
-    let mut bg: Option<&str> = None;
+    let mut bg: Option<RgbColor> = None;
     for st in style_chain {
         if let Some(ref tbg) = st.tbl_bg {
-            bg = Some(tbg.as_str());
-        }
-        for cond in [
-            "band1Horz",
-            "band2Horz",
-            "band1Vert",
-            "band2Vert",
-            "firstCol",
-            "lastCol",
-            "firstRow",
-            "lastRow",
-            "neCell",
-            "nwCell",
-            "seCell",
-            "swCell",
-        ] {
-            if cnf.get(cond).copied().unwrap_or(false) {
-                for sp in &st.tbl_style_prs {
-                    if sp.ttype == cond {
-                        if let Some(ref cbg) = sp.tc_bg {
-                            bg = Some(cbg.as_str());
-                        }
-                    }
-                }
-            }
+            bg = RgbColor::parse_hex(tbg);
         }
     }
-    bg.and_then(RgbColor::parse_hex)
+    if let Some(c) = direct_tbl_bg {
+        bg = Some(c);
+    } else if direct_tbl_bg_clear {
+        bg = None;
+    }
+    for sp in table_regions(style_chain, cnf) {
+        if let Some(ref cbg) = sp.tc_bg {
+            bg = RgbColor::parse_hex(cbg);
+        } else if sp.tc_bg_clear {
+            bg = None;
+        }
+    }
+    bg
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7863,7 +9791,7 @@ fn resolve_cell_borders(
     is_bottom_edge: bool,
     is_left_edge: bool,
     is_right_edge: bool,
-) -> BoxBorders {
+) -> (BoxBorders, f64, f64) {
     let pick_tbl = |edge: &str, inside: &str, at_outer: bool| -> Option<BorderDef> {
         let key = if at_outer { edge } else { inside };
         tbl_borders.get(key).cloned()
@@ -7874,41 +9802,68 @@ fn resolve_cell_borders(
     let mut left = pick_tbl("left", "insideV", is_left_edge);
     let mut right = pick_tbl("right", "insideV", is_right_edge);
 
-    for st in style_chain {
-        for cond in [
-            "band1Horz",
-            "band2Horz",
-            "firstCol",
-            "lastCol",
-            "firstRow",
-            "lastRow",
-            "neCell",
-            "nwCell",
-            "seCell",
-            "swCell",
-        ] {
-            if cnf.get(cond).copied().unwrap_or(false) {
-                for sp in &st.tbl_style_prs {
-                    if sp.ttype == cond {
-                        if let Some(b) = sp.tc_borders.get("top") {
-                            top = Some(b.clone());
-                        }
-                        if let Some(b) = sp.tc_borders.get("bottom") {
-                            bottom = Some(b.clone());
-                        }
-                        if let Some(b) = sp.tc_borders.get("left") {
-                            left = Some(b.clone());
-                        }
-                        if let Some(b) = sp.tc_borders.get("right") {
-                            right = Some(b.clone());
-                        }
-                    }
+    for sp in table_regions(style_chain, cnf) {
+        let applies_inside_h = matches!(
+            sp.ttype.as_str(),
+            "firstCol" | "lastCol" | "band1Vert" | "band2Vert"
+        );
+        let applies_inside_v = matches!(
+            sp.ttype.as_str(),
+            "firstRow" | "lastRow" | "band1Horz" | "band2Horz"
+        );
+        if applies_inside_h {
+            if let Some(b) = sp.tc_borders.get("insideH") {
+                if !is_top_edge {
+                    top = Some(b.clone());
+                }
+                if !is_bottom_edge {
+                    bottom = Some(b.clone());
                 }
             }
+        }
+        if applies_inside_v {
+            if let Some(b) = sp.tc_borders.get("insideV") {
+                if !is_left_edge {
+                    left = Some(b.clone());
+                }
+                if !is_right_edge {
+                    right = Some(b.clone());
+                }
+            }
+        }
+        if let Some(b) = sp.tc_borders.get("top") {
+            top = Some(b.clone());
+        }
+        if let Some(b) = sp.tc_borders.get("bottom") {
+            bottom = Some(b.clone());
+        }
+        if let Some(b) = sp.tc_borders.get("left") {
+            left = Some(b.clone());
+        }
+        if let Some(b) = sp.tc_borders.get("right") {
+            right = Some(b.clone());
         }
     }
 
     if let Some(direct) = tc_pr.map(|pr| extract_borders(child_w(pr, "tcBorders"), theme_colors)) {
+        // ECMA-376 §17.4.67: `<w:insideH w:val="nil|none"/>` / `<w:insideV w:val="nil|none"/>`
+        // emitted on individual cells must not erase inherited table/style outer cell edges.
+        if let Some(b) = direct.get("insideH").filter(|b| !b.none) {
+            if !is_top_edge {
+                top = Some(b.clone());
+            }
+            if !is_bottom_edge {
+                bottom = Some(b.clone());
+            }
+        }
+        if let Some(b) = direct.get("insideV").filter(|b| !b.none) {
+            if !is_left_edge {
+                left = Some(b.clone());
+            }
+            if !is_right_edge {
+                right = Some(b.clone());
+            }
+        }
         if let Some(b) = direct.get("top") {
             top = Some(b.clone());
         }
@@ -7923,23 +9878,114 @@ fn resolve_cell_borders(
         }
     }
 
-    BoxBorders {
-        top: top.as_ref().and_then(convert_border_def),
-        bottom: bottom.as_ref().and_then(convert_border_def),
-        left: left.as_ref().and_then(convert_border_def),
-        right: right.as_ref().and_then(convert_border_def),
-        between: None,
+    let top_comp_pt = if is_top_edge {
+        top.as_ref()
+            .filter(|b| !b.none && b.eff_pt > b.pt + 0.05)
+            .map_or(0.0, |b| b.eff_pt)
+    } else {
+        0.0
+    };
+    let bot_comp_pt = if is_bottom_edge {
+        bottom
+            .as_ref()
+            .filter(|b| !b.none && b.eff_pt > b.pt + 0.05)
+            .map_or(0.0, |b| b.eff_pt)
+    } else {
+        0.0
+    };
+
+    (
+        BoxBorders {
+            top: top.as_ref().and_then(convert_border_def),
+            bottom: bottom.as_ref().and_then(convert_border_def),
+            left: left.as_ref().and_then(convert_border_def),
+            right: right.as_ref().and_then(convert_border_def),
+            between: None,
+            bar: None,
+        },
+        top_comp_pt,
+        bot_comp_pt,
+    )
+}
+
+fn group_has_nonempty_txbx(group: Node) -> bool {
+    group.descendants().any(|n| {
+        is_txbx_content(n)
+            && (!iter_text(n).trim().is_empty()
+                || desc_ns(n, W_NS, "drawing").is_some()
+                || desc_ns(n, W_NS, "tbl").is_some()
+                || desc_ns(n, W_NS, "pict").is_some())
+    })
+}
+
+fn pic_needs_rich_svg(pic: Node) -> bool {
+    let blip_fill = pic
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "blipFill");
+    if blip_fill.is_some_and(|bf| child_ns(bf, A_NS, "tile").is_some()) {
+        return true;
+    }
+    let Some(sp_pr) = pic
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "spPr")
+    else {
+        return false;
+    };
+    if child_ns(sp_pr, A_NS, "custGeom").is_some() {
+        return true;
+    }
+    if child_ns(sp_pr, A_NS, "prstGeom")
+        .and_then(|g| g.attribute("prst"))
+        .is_some_and(|p| p != "rect")
+    {
+        return true;
+    }
+    if child_ns(sp_pr, A_NS, "ln").is_some_and(|ln| {
+        child_ns(ln, A_NS, "noFill").is_none()
+            && (child_ns(ln, A_NS, "solidFill").is_some()
+                || child_ns(ln, A_NS, "gradFill").is_some()
+                || child_ns(ln, A_NS, "pattFill").is_some())
+    }) {
+        return true;
+    }
+    false
+}
+
+fn parse_wsp_text_rotation_deg(wsp: Node) -> f64 {
+    let sp_rot = wsp
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "spPr")
+        .and_then(|sp| child_ns(sp, A_NS, "xfrm"))
+        .and_then(|xf| xf.attribute("rot"))
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|r| r / 60_000.0)
+        .unwrap_or(0.0);
+    let body_rot = wsp
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "bodyPr")
+        .and_then(|bp| bp.attribute("rot"))
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|r| r / 60_000.0)
+        .unwrap_or(0.0);
+    let total = (sp_rot + body_rot).rem_euclid(360.0);
+    if total > 0.05 && (360.0 - total) > 0.05 {
+        total
+    } else {
+        0.0
     }
 }
 
-/// Parses DrawingML `<wps:bodyPr>` / `<a:bodyPr>` text insets (`lIns`/`rIns`/`tIns`/`bIns` in EMU)
-/// and vertical anchor (`t`/`ctr`/`b`), falling back to OOXML defaults (`7.2pt` H / `3.6pt` V).
-fn parse_txbx_body_pr(anchor: Node) -> (f64, f64, f64, f64, CellVAlign) {
+/// Parses DrawingML `<wps:bodyPr>` / `<a:bodyPr>` text insets, vertical anchor,
+/// `<a:normAutofit>` font/line-spacing scales, and `<a:spAutoFit/>`.
+fn parse_txbx_body_pr_full(anchor: Node) -> (f64, f64, f64, f64, CellVAlign, f64, f64, bool) {
     let mut l_ins = 7.2;
     let mut r_ins = 7.2;
     let mut t_ins = 3.6;
     let mut b_ins = 3.6;
     let mut v_align = CellVAlign::Top;
+    let mut font_scale = 1.0;
+    let mut ln_spc_scale = 1.0;
+    let mut sp_auto_fit = false;
 
     if let Some(body_pr) = anchor
         .descendants()
@@ -7964,9 +10010,512 @@ fn parse_txbx_body_pr(anchor: Node) -> (f64, f64, f64, f64, CellVAlign) {
                 _ => CellVAlign::Top,
             };
         }
+        let (fs, ls) = crate::xml_util::drawing_text_scale(Some(body_pr));
+        font_scale = fs;
+        ln_spc_scale = ls;
+        sp_auto_fit = child_ns(body_pr, A_NS, "spAutoFit").is_some();
     }
 
-    (l_ins, r_ins, t_ins, b_ins, v_align)
+    (l_ins, r_ins, t_ins, b_ins, v_align, font_scale, ln_spc_scale, sp_auto_fit)
+}
+
+fn apply_autofit_to_blocks(blocks: &mut [BlockIR], font_scale: f64, ln_spc_scale: f64) {
+    for block in blocks {
+        if let BlockIR::Paragraph(p) = block {
+            if font_scale < 0.999 {
+                p.p_mark_style.size_pt = (p.p_mark_style.size_pt * font_scale).max(4.0);
+                for inl in &mut p.inlines {
+                    if let InlineIR::Text(tr) = inl {
+                        tr.style.size_pt = (tr.style.size_pt * font_scale).max(4.0);
+                    }
+                }
+            }
+            if ln_spc_scale < 0.999 {
+                p.line_spacing = match p.line_spacing {
+                    LineSpacingRule::Auto(m) => LineSpacingRule::Auto((m * ln_spc_scale).max(0.5)),
+                    LineSpacingRule::Exact(v) => LineSpacingRule::Exact((v * ln_spc_scale).max(4.0)),
+                    LineSpacingRule::AtLeast(v) => LineSpacingRule::AtLeast((v * ln_spc_scale).max(4.0)),
+                };
+            }
+        }
+    }
+}
+
+fn parse_vml_flip_and_rotation(style: &str) -> (f64, bool, bool) {
+    let mut rot_deg = 0.0f64;
+    let mut flip_h = false;
+    let mut flip_v = false;
+    for item in style.split(';') {
+        let Some((k, v)) = item.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "rotation" => {
+                if let Some(d) = parse_vml_rotation_deg(val) {
+                    rot_deg = d.rem_euclid(360.0);
+                }
+            }
+            "flip" => {
+                let low = val.to_ascii_lowercase();
+                if low.contains('x') {
+                    flip_h = true;
+                }
+                if low.contains('y') {
+                    flip_v = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    (rot_deg, flip_h, flip_v)
+}
+
+fn parse_vml_imagedata_crop(imagedata: Node) -> Option<ImageCropRect> {
+    let get = |attr: &str| -> f64 {
+        imagedata
+            .attribute(attr)
+            .and_then(parse_vml_fixed_fraction)
+            .map(|v| v.clamp(-0.5, 0.98))
+            .unwrap_or(0.0)
+    };
+    let rect = ImageCropRect {
+        left: get("cropleft"),
+        top: get("croptop"),
+        right: get("cropright"),
+        bottom: get("cropbottom"),
+    };
+    if rect.left + rect.right >= 0.99 || rect.top + rect.bottom >= 0.99 {
+        return None;
+    }
+    (rect.left.abs() > 1e-4
+        || rect.top.abs() > 1e-4
+        || rect.right.abs() > 1e-4
+        || rect.bottom.abs() > 1e-4)
+        .then_some(rect)
+}
+
+fn parse_vml_textbox_v_align(shape_node: Node) -> CellVAlign {
+    let Some(tb) = shape_node
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "textbox")
+    else {
+        return CellVAlign::Top;
+    };
+    let style = tb.attribute("style").unwrap_or("");
+    for item in style.split(';') {
+        let Some((k, v)) = item.split_once(':') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("v-text-anchor") {
+            return match v.trim().to_ascii_lowercase().as_str() {
+                "middle" | "middle-center" => CellVAlign::Center,
+                "bottom" | "bottom-center" => CellVAlign::Bottom,
+                _ => CellVAlign::Top,
+            };
+        }
+    }
+    CellVAlign::Top
+}
+
+fn append_vml_arrow_svg(
+    out: &mut String,
+    prev: (f64, f64),
+    tip: (f64, f64),
+    kind: &str,
+    stroke_w: f64,
+    color_hex: &str,
+) {
+    let dx = tip.0 - prev.0;
+    let dy = tip.1 - prev.1;
+    let len_seg = dx.hypot(dy);
+    if len_seg < 1e-4 {
+        return;
+    }
+    let (ux, uy) = (dx / len_seg, dy / len_seg);
+    let sz = (stroke_w.max(0.75) * 4.2).clamp(3.0, 20.0).min(len_seg * 0.45);
+    let hw = sz * 0.45;
+    let bx = tip.0 - ux * sz;
+    let by = tip.1 - uy * sz;
+    let px = -uy * hw;
+    let py = ux * hw;
+    match kind.to_ascii_lowercase().as_str() {
+        "classic" => {
+            let nx = tip.0 - ux * sz * 0.65;
+            let ny = tip.1 - uy * sz * 0.65;
+            let _ = std::fmt::Write::write_fmt(
+                out,
+                format_args!(
+                    "<polygon points=\"{:.3},{:.3} {:.3},{:.3} {:.3},{:.3} {:.3},{:.3}\" fill=\"{color_hex}\"/>",
+                    tip.0, tip.1, bx + px, by + py, nx, ny, bx - px, by - py
+                ),
+            );
+        }
+        "open" => {
+            let _ = std::fmt::Write::write_fmt(
+                out,
+                format_args!(
+                    "<path d=\"M {:.3} {:.3} L {:.3} {:.3} L {:.3} {:.3}\" fill=\"none\" stroke=\"{color_hex}\" stroke-width=\"{stroke_w:.3}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>",
+                    bx + px, by + py, tip.0, tip.1, bx - px, by - py
+                ),
+            );
+        }
+        "diamond" => {
+            let mx = tip.0 - ux * sz * 0.5;
+            let my = tip.1 - uy * sz * 0.5;
+            let _ = std::fmt::Write::write_fmt(
+                out,
+                format_args!(
+                    "<polygon points=\"{:.3},{:.3} {:.3},{:.3} {:.3},{:.3} {:.3},{:.3}\" fill=\"{color_hex}\"/>",
+                    tip.0, tip.1, mx + px, my + py, bx, by, mx - px, my - py
+                ),
+            );
+        }
+        "oval" => {
+            let r = (hw.max(stroke_w)).max(1.5);
+            let _ = std::fmt::Write::write_fmt(
+                out,
+                format_args!(
+                    "<circle cx=\"{:.3}\" cy=\"{:.3}\" r=\"{r:.3}\" fill=\"{color_hex}\"/>",
+                    tip.0, tip.1
+                ),
+            );
+        }
+        _ => {
+            let _ = std::fmt::Write::write_fmt(
+                out,
+                format_args!(
+                    "<polygon points=\"{:.3},{:.3} {:.3},{:.3} {:.3},{:.3}\" fill=\"{color_hex}\"/>",
+                    tip.0, tip.1, bx + px, by + py, bx - px, by - py
+                ),
+            );
+        }
+    }
+}
+
+/// Converts a VML `path="..."` command string into SVG `<path d="..."/>` in `(0..w, 0..h)`.
+fn vml_path_to_svg_d(
+    raw_path: &str,
+    coord_origin: (f64, f64),
+    coord_size: (f64, f64),
+    w_pt: f64,
+    h_pt: f64,
+) -> Option<(String, bool, bool)> {
+    let cw = if coord_size.0.abs() > 1e-3 { coord_size.0 } else { 21600.0 };
+    let ch = if coord_size.1.abs() > 1e-3 { coord_size.1 } else { 21600.0 };
+    let map_x = |vx: f64| (vx - coord_origin.0) / cw * w_pt;
+    let map_y = |vy: f64| (vy - coord_origin.1) / ch * h_pt;
+
+    let bytes = raw_path.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut d = String::new();
+    let mut cur = (0.0f64, 0.0f64);
+    let mut no_fill = false;
+    let mut no_stroke = false;
+
+    // VML omits zero coordinates around commas (e.g. `r3811,e` means `r 3811, 0`, `m,500` means `m 0, 500`).
+    let read_nums = |pos: &mut usize| -> Vec<f64> {
+        let mut nums = Vec::new();
+        let mut expect_value = false;
+        while *pos < len {
+            while *pos < len && bytes[*pos].is_ascii_whitespace() {
+                *pos += 1;
+            }
+            if *pos >= len {
+                break;
+            }
+            let b = bytes[*pos];
+            if b == b',' {
+                if expect_value || nums.is_empty() {
+                    nums.push(0.0);
+                }
+                expect_value = true;
+                *pos += 1;
+                continue;
+            }
+            if !(b.is_ascii_digit() || b == b'-' || b == b'+') {
+                if expect_value {
+                    nums.push(0.0);
+                }
+                break;
+            }
+            let start = *pos;
+            *pos += 1;
+            while *pos < len && (bytes[*pos].is_ascii_digit() || bytes[*pos] == b'.') {
+                *pos += 1;
+            }
+            if let Ok(v) = raw_path[start..*pos].parse::<f64>() {
+                nums.push(v);
+            }
+            expect_value = false;
+        }
+        if expect_value {
+            nums.push(0.0);
+        }
+        nums
+    };
+
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let b = bytes[i];
+        if !b.is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let cmd_start = i;
+        i += 1;
+        if i < len && bytes[i].is_ascii_alphabetic() {
+            let two = &raw_path[cmd_start..=i];
+            if matches!(two, "nf" | "ns" | "qb" | "qy" | "qx" | "at" | "wa" | "ae" | "al") {
+                i += 1;
+            }
+        }
+        let cmd = &raw_path[cmd_start..i];
+        match cmd {
+            "m" => {
+                let nums = read_nums(&mut i);
+                if nums.len() >= 2 {
+                    cur = (nums[0], nums[1]);
+                    let _ = std::fmt::Write::write_fmt(&mut d, format_args!("M {:.3} {:.3} ", map_x(cur.0), map_y(cur.1)));
+                    for pair in nums[2..].chunks_exact(2) {
+                        cur = (pair[0], pair[1]);
+                        let _ = std::fmt::Write::write_fmt(&mut d, format_args!("L {:.3} {:.3} ", map_x(cur.0), map_y(cur.1)));
+                    }
+                }
+            }
+            "t" => {
+                let nums = read_nums(&mut i);
+                if nums.len() >= 2 {
+                    cur = (cur.0 + nums[0], cur.1 + nums[1]);
+                    let _ = std::fmt::Write::write_fmt(&mut d, format_args!("M {:.3} {:.3} ", map_x(cur.0), map_y(cur.1)));
+                }
+            }
+            "l" => {
+                let nums = read_nums(&mut i);
+                for pair in nums.chunks_exact(2) {
+                    cur = (pair[0], pair[1]);
+                    let _ = std::fmt::Write::write_fmt(&mut d, format_args!("L {:.3} {:.3} ", map_x(cur.0), map_y(cur.1)));
+                }
+            }
+            "r" => {
+                let nums = read_nums(&mut i);
+                for pair in nums.chunks_exact(2) {
+                    cur = (cur.0 + pair[0], cur.1 + pair[1]);
+                    let _ = std::fmt::Write::write_fmt(&mut d, format_args!("L {:.3} {:.3} ", map_x(cur.0), map_y(cur.1)));
+                }
+            }
+            "c" => {
+                let nums = read_nums(&mut i);
+                for seg in nums.chunks_exact(6) {
+                    cur = (seg[4], seg[5]);
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut d,
+                        format_args!(
+                            "C {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} ",
+                            map_x(seg[0]), map_y(seg[1]),
+                            map_x(seg[2]), map_y(seg[3]),
+                            map_x(seg[4]), map_y(seg[5]),
+                        ),
+                    );
+                }
+            }
+            "v" => {
+                let nums = read_nums(&mut i);
+                for seg in nums.chunks_exact(6) {
+                    let c1 = (cur.0 + seg[0], cur.1 + seg[1]);
+                    let c2 = (cur.0 + seg[2], cur.1 + seg[3]);
+                    let end = (cur.0 + seg[4], cur.1 + seg[5]);
+                    cur = end;
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut d,
+                        format_args!(
+                            "C {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} ",
+                            map_x(c1.0), map_y(c1.1),
+                            map_x(c2.0), map_y(c2.1),
+                            map_x(end.0), map_y(end.1),
+                        ),
+                    );
+                }
+            }
+            "x" => d.push_str("Z "),
+            "e" => break,
+            "nf" => no_fill = true,
+            "ns" => no_stroke = true,
+            _ => {
+                let _ = read_nums(&mut i);
+            }
+        }
+    }
+    let trimmed = d.trim();
+    (!trimmed.is_empty()).then(|| (trimmed.to_string(), no_fill, no_stroke))
+}
+
+/// Builds an SVG representation for VML shapes that need vector rendering (oval, roundrect,
+/// custom VML `path`, gradient fill, fill opacity, rotation/flip, or dashed/arrow strokes).
+#[allow(clippy::too_many_arguments)]
+fn build_vml_rich_shape_svg(
+    node: Node,
+    tag: &str,
+    w_pt: f64,
+    h_pt: f64,
+    fill_color: Option<RgbColor>,
+    border: Option<BorderStroke>,
+    rot_deg: f64,
+    flip_h: bool,
+    flip_v: bool,
+) -> Option<(Vec<u8>, f64)> {
+    let fill_el = node
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "fill");
+    let is_grad = fill_el
+        .and_then(|f| f.attribute("type"))
+        .is_some_and(|t| t.eq_ignore_ascii_case("gradient") || t.eq_ignore_ascii_case("gradientRadial"));
+    let fill_opacity = fill_el
+        .and_then(|f| f.attribute("opacity"))
+        .and_then(parse_vml_fixed_fraction)
+        .map(|v| v.clamp(0.0, 1.0))
+        .unwrap_or(1.0);
+    let raw_vml_path = if tag == "shape" {
+        node.attribute("path").or_else(|| {
+            node.children()
+                .find(|c| c.is_element() && c.tag_name().name() == "path")
+                .and_then(|p| p.attribute("v"))
+        })
+    } else {
+        None
+    };
+    let custom_path = raw_vml_path.and_then(|p| {
+        let orig = parse_vml_coord_pair(node.attribute("coordorigin")).unwrap_or((0.0, 0.0));
+        let size = parse_vml_coord_pair(node.attribute("coordsize")).unwrap_or((21600.0, 21600.0));
+        vml_path_to_svg_d(p, orig, size, w_pt, h_pt)
+    });
+    let has_rot_or_flip = (rot_deg.abs() > 0.05 && (360.0 - rot_deg).abs() > 0.05) || flip_h || flip_v;
+    let needs_svg = matches!(tag, "oval" | "roundrect")
+        || custom_path.is_some()
+        || is_grad
+        || fill_opacity < 0.999
+        || has_rot_or_flip;
+    if !needs_svg {
+        return None;
+    }
+
+    let mut defs = String::new();
+    let fill_attr = if is_grad {
+        let c1 = fill_color.unwrap_or(RgbColor::WHITE);
+        let c2 = fill_el
+            .and_then(|f| f.attribute("color2"))
+            .and_then(parse_vml_color)
+            .unwrap_or(RgbColor::WHITE);
+        let ang_deg = fill_el
+            .and_then(|f| f.attribute("angle"))
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let rad = (90.0 - ang_deg).to_radians();
+        let (dx, dy) = (rad.cos() * 0.5, rad.sin() * 0.5);
+        let (x1, y1, x2, y2) = (0.5 - dx, 0.5 - dy, 0.5 + dx, 0.5 + dy);
+        let _ = std::fmt::Write::write_fmt(
+            &mut defs,
+            format_args!(
+                "<defs><linearGradient id=\"vmlg\" x1=\"{x1:.4}\" y1=\"{y1:.4}\" x2=\"{x2:.4}\" y2=\"{y2:.4}\"><stop offset=\"0\" stop-color=\"#{:02x}{:02x}{:02x}\" stop-opacity=\"{fill_opacity:.4}\"/><stop offset=\"1\" stop-color=\"#{:02x}{:02x}{:02x}\" stop-opacity=\"{fill_opacity:.4}\"/></linearGradient></defs>",
+                c1.r, c1.g, c1.b, c2.r, c2.g, c2.b
+            ),
+        );
+        "url(#vmlg)".to_string()
+    } else if let Some(c) = fill_color {
+        format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
+    } else {
+        "none".to_string()
+    };
+    let fill_op_attr = if !is_grad && fill_color.is_some() && fill_opacity < 0.999 {
+        format!(" fill-opacity=\"{fill_opacity:.4}\"")
+    } else {
+        String::new()
+    };
+    let stroke_w = border.map_or(0.0, |b| b.width_pt);
+    let dash_attr = match border.map(|b| b.dash) {
+        Some(DashKind::Dashed) => " stroke-dasharray=\"4,2\"",
+        Some(DashKind::Dotted) => " stroke-dasharray=\"1.5,1.5\"",
+        _ => "",
+    };
+    let stroke_attr = border
+        .map(|b| {
+            format!(
+                " stroke=\"#{:02x}{:02x}{:02x}\" stroke-width=\"{:.3}\"{dash_attr}",
+                b.color.r, b.color.g, b.color.b, b.width_pt
+            )
+        })
+        .unwrap_or_default();
+
+    let elem = if let Some((d_str, path_nf, path_ns)) = custom_path {
+        let eff_fill = if path_nf { "none" } else { fill_attr.as_str() };
+        let eff_stroke = if path_ns { "" } else { stroke_attr.as_str() };
+        format!("<path d=\"{d_str}\" fill=\"{eff_fill}\"{fill_op_attr}{eff_stroke}/>")
+    } else if tag == "oval" {
+        let cx = w_pt * 0.5;
+        let cy = h_pt * 0.5;
+        let rx = (cx - stroke_w * 0.5).max(0.25);
+        let ry = (cy - stroke_w * 0.5).max(0.25);
+        format!(
+            "<ellipse cx=\"{cx:.3}\" cy=\"{cy:.3}\" rx=\"{rx:.3}\" ry=\"{ry:.3}\" fill=\"{fill_attr}\"{fill_op_attr}{stroke_attr}/>"
+        )
+    } else if tag == "roundrect" {
+        let arc = node
+            .attribute("arcsize")
+            .and_then(parse_vml_fixed_fraction)
+            .unwrap_or(0.16667)
+            .clamp(0.0, 0.5);
+        let r = (w_pt.min(h_pt) * arc).max(0.5);
+        let ins = stroke_w * 0.5;
+        let rw = (w_pt - stroke_w).max(0.5);
+        let rh = (h_pt - stroke_w).max(0.5);
+        format!(
+            "<rect x=\"{ins:.3}\" y=\"{ins:.3}\" width=\"{rw:.3}\" height=\"{rh:.3}\" rx=\"{r:.3}\" ry=\"{r:.3}\" fill=\"{fill_attr}\"{fill_op_attr}{stroke_attr}/>"
+        )
+    } else {
+        let ins = stroke_w * 0.5;
+        let rw = (w_pt - stroke_w).max(0.5);
+        let rh = (h_pt - stroke_w).max(0.5);
+        format!(
+            "<rect x=\"{ins:.3}\" y=\"{ins:.3}\" width=\"{rw:.3}\" height=\"{rh:.3}\" fill=\"{fill_attr}\"{fill_op_attr}{stroke_attr}/>"
+        )
+    };
+
+    let rot_pad = if rot_deg.abs() > 0.05 && (360.0 - rot_deg).abs() > 0.05 {
+        let rad = rot_deg.to_radians();
+        let (s, c) = (rad.sin().abs(), rad.cos().abs());
+        let aabb_w = w_pt * c + h_pt * s;
+        let aabb_h = w_pt * s + h_pt * c;
+        (((aabb_w - w_pt) * 0.5).max((aabb_h - h_pt) * 0.5)).max(0.0)
+    } else {
+        0.0
+    };
+    let pad = (rot_pad + stroke_w * 0.75).ceil();
+    let vw = (w_pt + 2.0 * pad).max(1.0);
+    let vh = (h_pt + 2.0 * pad).max(1.0);
+    let body = if has_rot_or_flip {
+        let cx = w_pt * 0.5;
+        let cy = h_pt * 0.5;
+        let sx = if flip_h { -1 } else { 1 };
+        let sy = if flip_v { -1 } else { 1 };
+        format!(
+            "<g transform=\"translate({cx:.3} {cy:.3}) rotate({rot_deg:.3}) scale({sx} {sy}) translate({:.3} {:.3})\">{elem}</g>",
+            -cx, -cy
+        )
+    } else {
+        elem
+    };
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{vw:.3}\" height=\"{vh:.3}\" viewBox=\"{:.3} {:.3} {vw:.3} {vh:.3}\">{defs}{body}</svg>",
+        -pad, -pad
+    );
+    Some((svg.into_bytes(), pad))
 }
 
 /// Builds an SVG vector rendering for VML WordArt / watermark `<v:textpath>` shapes.
@@ -8036,42 +10585,35 @@ fn build_vml_textpath_svg(
     let fill_hex = shape
         .attribute("fillcolor")
         .and_then(parse_vml_color_hex)
+        .or_else(|| {
+            child_ns(shape, V_NS, "fill")
+                .and_then(|f| f.attribute("color"))
+                .and_then(parse_vml_color_hex)
+        })
         .unwrap_or_else(|| "C0C0C0".to_string());
-    let mut opacity = 1.0f64;
-    if let Some(fill_el) = child_ns(shape, V_NS, "fill") {
-        if let Some(op_s) = fill_el.attribute("opacity") {
-            let s = op_s.trim();
-            if let Some(f) = s.strip_suffix('f').and_then(|n| n.parse::<f64>().ok()) {
-                opacity = (f / 65536.0).clamp(0.05, 1.0);
-            } else if let Some(p) = s.strip_suffix('%').and_then(|n| n.parse::<f64>().ok()) {
-                opacity = (p / 100.0).clamp(0.05, 1.0);
-            } else if let Ok(v) = s.parse::<f64>() {
-                opacity = v.clamp(0.05, 1.0);
-            }
-        }
-    }
+    let opacity = parse_vml_fill_opacity(shape);
 
     let angle_norm = rot_deg.rem_euclid(360.0);
-    if !bold && !italic {
-        if let Some((svg, dx_center, dy_center)) = crate::wordart::svg(
-            raw_text,
-            &font_family,
-            &fill_hex,
-            opacity,
+    if let Some((svg, dx_center, dy_center)) = crate::wordart::svg_styled(
+        raw_text,
+        &font_family,
+        &fill_hex,
+        opacity,
+        w_pt,
+        h_pt,
+        angle_norm,
+        bold,
+        italic,
+    ) {
+        return Some((
+            svg.into_bytes(),
             w_pt,
             h_pt,
+            v_align,
+            dx_center,
+            dy_center,
             angle_norm,
-        ) {
-            return Some((
-                svg.into_bytes(),
-                w_pt,
-                h_pt,
-                v_align,
-                dx_center,
-                dy_center,
-                angle_norm,
-            ));
-        }
+        ));
     }
 
     let rad = rot_deg.to_radians();
@@ -8119,8 +10661,9 @@ fn parse_vml_rotation_deg(val: &str) -> Option<f64> {
 
 fn parse_vml_color_hex(raw: &str) -> Option<String> {
     let token = raw.split_whitespace().next()?.trim();
-    if let Some(hex) = parse_color(Some(token), None) {
-        return Some(hex);
+    let stripped = token.trim_start_matches('#');
+    if let Some(hex) = parse_color(Some(stripped), None) {
+        return Some(hex.trim_start_matches('#').to_string());
     }
     let named = match token.to_ascii_lowercase().as_str() {
         "silver" => "C0C0C0",

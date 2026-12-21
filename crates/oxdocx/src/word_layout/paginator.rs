@@ -7,12 +7,14 @@
 //! - Two-phase running headers/footers (`default`, `first`, `even`) with live `PAGE` / `NUMPAGES`
 //!   fields and automatic body margin expansion
 
+use std::collections::HashMap;
+
 use super::font_pool::FontPool;
 use super::ir::*;
 use super::linebreak::{
-    FieldEvalContext, FloatExclusion, LaidOutLine, MathMeasurer, PlacedInline,
+    FieldEvalContext, FloatExclusion, LaidOutLine, MathMeasurer, PageNumFormat, PlacedInline,
     layout_paragraph_lines, layout_paragraph_lines_from_token, layout_paragraph_lines_with_floats,
-    layout_paragraph_lines_with_floats_from_token,
+    layout_paragraph_lines_with_floats_from_token, paragraph_inline_token_offsets,
 };
 use super::shaper::ShapedSegment;
 
@@ -56,6 +58,9 @@ pub enum DrawCmd {
         h: f64,
         image_id: usize,
         crop: Option<ImageCropRect>,
+        flip_h: bool,
+        flip_v: bool,
+        opacity: f32,
     },
     MathBox {
         x: f64,
@@ -143,6 +148,8 @@ pub struct PaginatedDocument {
 struct PreparedFootnote {
     items: Vec<CellFlowItem>,
     total_h: f64,
+    first_space_before_pt: f64,
+    last_space_after_pt: f64,
 }
 
 type FootnoteCache = std::collections::HashMap<(i64, i64), PreparedFootnote>;
@@ -152,9 +159,12 @@ struct PlacedFootnoteEntry {
     fid: i64,
     items: Vec<CellFlowItem>,
     total_h: f64,
+    first_space_before_pt: f64,
+    last_space_after_pt: f64,
     is_continuation: bool,
 }
 
+#[derive(Clone)]
 struct PageFootnotesState {
     ids: Vec<i64>,
     entries: Vec<PlacedFootnoteEntry>,
@@ -166,6 +176,94 @@ struct PageFootnotesState {
     sep_bidi: bool,
     sep_indent_pt: f64,
     cont_notice_reserve_pt: f64,
+    active_cols: Vec<(f64, f64)>,
+    active_cols_sep: bool,
+}
+
+/// Balances footnote items across `num_cols >= 2` columns, returning `(max_col_height, col_assignments)`
+/// where each entry in `col_assignments[c]` is `(entry_idx, item_idx, item_advance_h)`.
+fn balance_footnote_items(
+    entries: &[&PlacedFootnoteEntry],
+    extra_pfs: &[&PreparedFootnote],
+    num_cols: usize,
+) -> (f64, Vec<Vec<(usize, usize, f64)>>) {
+    let mut flat: Vec<(usize, usize, f64)> = Vec::new();
+    for (ei, e) in entries.iter().enumerate() {
+        let n = e.items.len();
+        if n == 0 {
+            continue;
+        }
+        let base_y = if e.is_continuation { e.items[0].y_pt } else { 0.0 };
+        for (ii, it) in e.items.iter().enumerate() {
+            let adv = if ii + 1 < n {
+                (e.items[ii + 1].y_pt - it.y_pt).max(it.height_pt)
+            } else {
+                (e.total_h - (it.y_pt - base_y)).max(it.height_pt)
+            };
+            flat.push((ei, ii, adv));
+        }
+    }
+    let base_e = entries.len();
+    for (k, pf) in extra_pfs.iter().enumerate() {
+        let n = pf.items.len();
+        for (ii, it) in pf.items.iter().enumerate() {
+            let adv = if ii + 1 < n {
+                (pf.items[ii + 1].y_pt - it.y_pt).max(it.height_pt)
+            } else {
+                (pf.total_h - it.y_pt).max(it.height_pt)
+            };
+            flat.push((base_e + k, ii, adv));
+        }
+    }
+    if flat.is_empty() {
+        return (0.0, vec![Vec::new(); num_cols]);
+    }
+    let total_h: f64 = flat.iter().map(|x| x.2).sum();
+    let max_item: f64 = flat.iter().map(|x| x.2).fold(0.0, f64::max);
+    let fits = |limit: f64| -> bool {
+        let mut col = 0usize;
+        let mut y = 0.0f64;
+        for &(_, _, h) in &flat {
+            if y > 0.0 && y + h > limit + 0.05 {
+                col += 1;
+                if col >= num_cols {
+                    return false;
+                }
+                y = 0.0;
+            }
+            if h > limit + 0.05 {
+                return false;
+            }
+            y += h;
+        }
+        true
+    };
+    let mut lo = max_item;
+    let mut hi = total_h;
+    for _ in 0..24 {
+        let mid = (lo + hi) * 0.5;
+        if fits(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let limit = hi + 0.05;
+    let mut cols: Vec<Vec<(usize, usize, f64)>> = vec![Vec::new(); num_cols];
+    let mut col = 0usize;
+    let mut y = 0.0f64;
+    let mut max_h = 0.0f64;
+    for item in flat {
+        if y > 0.0 && y + item.2 > limit && col + 1 < num_cols {
+            max_h = max_h.max(y);
+            col += 1;
+            y = 0.0;
+        }
+        y += item.2;
+        cols[col].push(item);
+    }
+    max_h = max_h.max(y);
+    (max_h, cols)
 }
 
 impl PageFootnotesState {
@@ -187,15 +285,71 @@ impl PageFootnotesState {
             sep_bidi,
             sep_indent_pt,
             cont_notice_reserve_pt,
+            active_cols: Vec::new(),
+            active_cols_sep: false,
         }
+    }
+
+    fn sync_page_layout(&mut self, bind: Option<&PageFurnitureBinding>) {
+        if let Some(b) = bind {
+            self.active_cols = b.fn_cols.clone();
+            self.active_cols_sep = b.fn_cols_sep;
+        } else {
+            self.active_cols.clear();
+            self.active_cols_sep = false;
+        }
+    }
+
+    fn recompute_reserved_h(&mut self) {
+        if self.entries.is_empty() {
+            self.reserved_h = 0.0;
+            return;
+        }
+        let body_h = if self.active_cols.len() >= 2 {
+            let refs: Vec<&PlacedFootnoteEntry> = self.entries.iter().collect();
+            balance_footnote_items(&refs, &[], self.active_cols.len()).0
+        } else {
+            let mut sum = 0.0f64;
+            let mut prev_after = 0.0f64;
+            for (ei, e) in self.entries.iter().enumerate() {
+                if ei > 0 && !e.is_continuation {
+                    sum += (e.first_space_before_pt - prev_after).max(0.0);
+                }
+                sum += e.total_h;
+                prev_after = e.last_space_after_pt;
+            }
+            sum
+        };
+        self.reserved_h = self.sep_height_pt + self.cont_notice_reserve_pt + body_h;
     }
 
     fn measure_new_delta(&self, fids: &[i64], w_key: i64, cache: &FootnoteCache) -> f64 {
         if fids.is_empty() {
             return 0.0;
         }
+        if self.active_cols.len() >= 2 {
+            let mut new_pfs: Vec<&PreparedFootnote> = Vec::new();
+            let mut seen_local: Vec<i64> = Vec::new();
+            for &fid in fids {
+                if self.ids.contains(&fid) || seen_local.contains(&fid) {
+                    continue;
+                }
+                if let Some(pf) = cache.get(&(fid, w_key)) {
+                    new_pfs.push(pf);
+                    seen_local.push(fid);
+                }
+            }
+            if new_pfs.is_empty() {
+                return 0.0;
+            }
+            let refs: Vec<&PlacedFootnoteEntry> = self.entries.iter().collect();
+            let new_body_h = balance_footnote_items(&refs, &new_pfs, self.active_cols.len()).0;
+            let new_total = self.sep_height_pt + self.cont_notice_reserve_pt + new_body_h;
+            return (new_total - self.reserved_h).max(0.0);
+        }
         let mut delta = 0.0;
         let mut count_on_page = self.entries.len();
+        let mut prev_after = self.entries.last().map_or(0.0, |e| e.last_space_after_pt);
         let mut seen_local: Vec<i64> = Vec::new();
         for &fid in fids {
             if self.ids.contains(&fid) || seen_local.contains(&fid) {
@@ -204,8 +358,11 @@ impl PageFootnotesState {
             if let Some(pf) = cache.get(&(fid, w_key)) {
                 if count_on_page == 0 {
                     delta += self.sep_height_pt + self.cont_notice_reserve_pt;
+                } else {
+                    delta += (pf.first_space_before_pt - prev_after).max(0.0);
                 }
                 delta += pf.total_h;
+                prev_after = pf.last_space_after_pt;
                 count_on_page += 1;
                 seen_local.push(fid);
             }
@@ -279,7 +436,8 @@ impl PageFootnotesState {
             let sep_extra = if self.entries.is_empty() {
                 self.sep_height_pt + self.cont_notice_reserve_pt
             } else {
-                0.0
+                let prev_after = self.entries.last().map_or(0.0, |e| e.last_space_after_pt);
+                (pf.first_space_before_pt - prev_after).max(0.0)
             };
             let avail_for_this = max_extra_h - used_extra - sep_extra;
             if pf.total_h <= avail_for_this + 0.25 || pf.items.len() < 2 {
@@ -290,6 +448,8 @@ impl PageFootnotesState {
                     fid,
                     items: pf.items.clone(),
                     total_h: pf.total_h,
+                    first_space_before_pt: pf.first_space_before_pt,
+                    last_space_after_pt: pf.last_space_after_pt,
                     is_continuation: false,
                 });
                 continue;
@@ -325,6 +485,8 @@ impl PageFootnotesState {
                     fid,
                     items: pf.items.clone(),
                     total_h: pf.total_h,
+                    first_space_before_pt: pf.first_space_before_pt,
+                    last_space_after_pt: pf.last_space_after_pt,
                     is_continuation: false,
                 });
             } else {
@@ -344,22 +506,29 @@ impl PageFootnotesState {
                     fid,
                     items: head_items,
                     total_h: head_h,
+                    first_space_before_pt: pf.first_space_before_pt,
+                    last_space_after_pt: 0.0,
                     is_continuation: false,
                 });
                 self.overflow.push(PlacedFootnoteEntry {
                     fid,
                     items: tail_items,
                     total_h: tail_h,
+                    first_space_before_pt: 0.0,
+                    last_space_after_pt: pf.last_space_after_pt,
                     is_continuation: true,
                 });
             }
+        }
+        if self.active_cols.len() >= 2 && !self.entries.is_empty() {
+            self.recompute_reserved_h();
         }
     }
 
     fn flush(
         &mut self,
         pages: &mut [LaidOutPage],
-        bindings: &[PageFurnitureBinding],
+        bindings: &mut [PageFurnitureBinding],
         body_bottom_y: f64,
     ) {
         if self.entries.is_empty() || pages.is_empty() {
@@ -368,50 +537,138 @@ impl PageFootnotesState {
             self.reserved_h = 0.0;
         } else {
             let page = pages.last_mut().unwrap();
-            let bind = bindings.last().unwrap();
-            let fn_x = bind.margin_left_pt;
-            let max_rule_w = (page.width_pt - fn_x - bind.margin_right_pt).max(36.0);
-            let sep_top_y = (body_bottom_y - self.reserved_h).max(0.0);
-            let rule_y = sep_top_y + self.sep_rule_offset_pt;
-            let is_cont_page = self.entries.first().is_some_and(|e| e.is_continuation);
-            let rule_w = if is_cont_page {
-                max_rule_w
+            let bind = bindings.last_mut().unwrap();
+            let fn_cols = if bind.fn_cols.len() >= 2 {
+                bind.fn_cols.clone()
             } else {
-                144.0_f64.min(max_rule_w)
+                Vec::new()
             };
-            let rx1 = if self.sep_bidi {
-                fn_x + (max_rule_w - rule_w).max(0.0)
-            } else {
-                fn_x + self.sep_indent_pt.min((max_rule_w - rule_w).max(0.0))
-            };
-            page.ops.push(DrawCmd::StrokeLine {
-                x1: rx1,
-                y1: rule_y,
-                x2: rx1 + rule_w,
-                y2: rule_y,
-                stroke: BorderStroke {
-                    width_pt: 0.5,
-                    color: RgbColor::BLACK,
-                    dash: DashKind::Solid,
-                    space_pt: 0.0,
-                },
-            });
-            let mut fy = sep_top_y + self.sep_height_pt;
-            for entry in self.entries.drain(..) {
-                let base_y = if entry.is_continuation {
-                    entry.items.first().map_or(0.0, |it| it.y_pt)
+            let fn_cols_sep = bind.fn_cols_sep;
+            if fn_cols.len() >= 2 {
+                let refs: Vec<&PlacedFootnoteEntry> = self.entries.iter().collect();
+                let (bal_h, col_assign) = balance_footnote_items(&refs, &[], fn_cols.len());
+                self.reserved_h = self.sep_height_pt + self.cont_notice_reserve_pt + bal_h;
+                bind.ops_before_fn_len = Some(page.ops.len());
+                bind.fn_reserved_on_page = self.reserved_h;
+                let fn_x = fn_cols[0].0;
+                let max_rule_w = fn_cols[0].1.max(36.0);
+                let sep_top_y = (body_bottom_y - self.reserved_h).max(0.0);
+                let rule_y = sep_top_y + self.sep_rule_offset_pt;
+                let is_cont_page = self.entries.first().is_some_and(|e| e.is_continuation);
+                let rule_w = if is_cont_page {
+                    max_rule_w
                 } else {
-                    0.0
+                    144.0_f64.min(max_rule_w)
                 };
-                for it in &entry.items {
-                    let mut tr = translate_cmds(&it.ops, fn_x, fy - base_y);
-                    page.ops.append(&mut tr);
+                let rx1 = if self.sep_bidi {
+                    fn_x + (max_rule_w - rule_w).max(0.0)
+                } else {
+                    fn_x + self.sep_indent_pt.min((max_rule_w - rule_w).max(0.0))
+                };
+                page.ops.push(DrawCmd::StrokeLine {
+                    x1: rx1,
+                    y1: rule_y,
+                    x2: rx1 + rule_w,
+                    y2: rule_y,
+                    stroke: BorderStroke {
+                        width_pt: 0.6,
+                        color: RgbColor::BLACK,
+                        dash: DashKind::Solid,
+                        space_pt: 0.0,
+                    },
+                });
+                let area_top = sep_top_y + self.sep_height_pt;
+                let mut used_cols = 0usize;
+                for (ci, items_in_col) in col_assign.iter().enumerate() {
+                    if items_in_col.is_empty() {
+                        continue;
+                    }
+                    used_cols = ci + 1;
+                    let col_x = fn_cols[ci].0;
+                    let mut cy = area_top;
+                    for &(ei, ii, adv) in items_in_col {
+                        let it = &self.entries[ei].items[ii];
+                        let mut tr = translate_cmds(&it.ops, col_x, cy - it.y_pt);
+                        page.ops.append(&mut tr);
+                        cy += adv;
+                    }
                 }
-                fy += entry.total_h;
+                if fn_cols_sep && used_cols >= 2 && bal_h > 1.0 {
+                    let sep_count = used_cols.saturating_sub(1).min(fn_cols.len().saturating_sub(1));
+                    for ci in 0..sep_count {
+                        let x_l = fn_cols[ci].0 + fn_cols[ci].1;
+                        let x_r = fn_cols[ci + 1].0;
+                        let sep_x = (x_l + x_r) * 0.5;
+                        page.ops.push(DrawCmd::StrokeLine {
+                            x1: sep_x,
+                            y1: area_top,
+                            x2: sep_x,
+                            y2: area_top + bal_h,
+                            stroke: BorderStroke {
+                                width_pt: 0.5,
+                                color: RgbColor::BLACK,
+                                dash: DashKind::Solid,
+                                space_pt: 0.0,
+                            },
+                        });
+                    }
+                }
+                self.entries.clear();
+                let page_idx = pages.len() - 1;
+                self.flushed_pages.push((page_idx, std::mem::take(&mut self.ids), sep_top_y));
+                self.reserved_h = 0.0;
+            } else {
+                bind.ops_before_fn_len = Some(page.ops.len());
+                bind.fn_reserved_on_page = self.reserved_h;
+                let fn_x = bind.margin_left_pt;
+                let max_rule_w = (page.width_pt - fn_x - bind.margin_right_pt).max(36.0);
+                let sep_top_y = (body_bottom_y - self.reserved_h).max(0.0);
+                let rule_y = sep_top_y + self.sep_rule_offset_pt;
+                let is_cont_page = self.entries.first().is_some_and(|e| e.is_continuation);
+                let rule_w = if is_cont_page {
+                    max_rule_w
+                } else {
+                    144.0_f64.min(max_rule_w)
+                };
+                let rx1 = if self.sep_bidi {
+                    fn_x + (max_rule_w - rule_w).max(0.0)
+                } else {
+                    fn_x + self.sep_indent_pt.min((max_rule_w - rule_w).max(0.0))
+                };
+                page.ops.push(DrawCmd::StrokeLine {
+                    x1: rx1,
+                    y1: rule_y,
+                    x2: rx1 + rule_w,
+                    y2: rule_y,
+                    stroke: BorderStroke {
+                        width_pt: 0.6,
+                        color: RgbColor::BLACK,
+                        dash: DashKind::Solid,
+                        space_pt: 0.0,
+                    },
+                });
+                let mut fy = sep_top_y + self.sep_height_pt;
+                let mut prev_after = 0.0f64;
+                for (ei, entry) in self.entries.drain(..).enumerate() {
+                    if ei > 0 && !entry.is_continuation {
+                        fy += (entry.first_space_before_pt - prev_after).max(0.0);
+                    }
+                    let base_y = if entry.is_continuation {
+                        entry.items.first().map_or(0.0, |it| it.y_pt)
+                    } else {
+                        0.0
+                    };
+                    for it in &entry.items {
+                        let mut tr = translate_cmds(&it.ops, fn_x, fy - base_y);
+                        page.ops.append(&mut tr);
+                    }
+                    fy += entry.total_h;
+                    prev_after = entry.last_space_after_pt;
+                }
+                let page_idx = pages.len() - 1;
+                self.flushed_pages.push((page_idx, std::mem::take(&mut self.ids), sep_top_y));
+                self.reserved_h = 0.0;
             }
-            let page_idx = pages.len() - 1;
-            self.flushed_pages.push((page_idx, std::mem::take(&mut self.ids), sep_top_y));
-            self.reserved_h = 0.0;
         }
         // Seed any split footnote tails onto the upcoming page.
         if !self.overflow.is_empty() {
@@ -442,6 +699,7 @@ struct AnchorPageOrigin {
 struct PageFurnitureBinding {
     sec_idx: usize,
     is_first_in_sec: bool,
+    suppress_hf: bool,
     logical_page_number: usize,
     margin_left_pt: f64,
     margin_right_pt: f64,
@@ -449,6 +707,15 @@ struct PageFurnitureBinding {
     hf_margin_right_pt: f64,
     header_dist_pt: f64,
     footer_dist_pt: f64,
+    v_align: SectionVAlign,
+    body_top_y: f64,
+    body_bottom_y: f64,
+    content_bottom_y: f64,
+    fn_reserved_on_page: f64,
+    ops_before_fn_len: Option<usize>,
+    has_continuous_continuation: bool,
+    fn_cols: Vec<(f64, f64)>,
+    fn_cols_sep: bool,
 }
 
 #[derive(Clone)]
@@ -469,6 +736,9 @@ enum PreparedBlock<'a> {
         ir: &'a ParagraphIR,
         lines: Vec<LaidOutLine>,
         meta: BlockSpacingMeta,
+        /// Pre-wrapped lines and minimum vertical drop-cap span when this paragraph immediately
+        /// follows a `DropCapKind::Drop` paragraph (used for accurate balanced-column estimation).
+        drop_cap_balance: Option<(Vec<LaidOutLine>, f64)>,
     },
     Table {
         ir: &'a TableIR,
@@ -558,6 +828,37 @@ impl ColumnRegionState {
 }
 
 #[derive(Clone)]
+struct PageFrameCheckpoint {
+    page_count: usize,
+    start_b_idx: usize,
+    start_token: usize,
+    cur_col_idx: usize,
+    cur_y: f64,
+    body_top_y: f64,
+    body_bottom_y: f64,
+    at_col_top: bool,
+    is_first_page_of_sec: bool,
+    page_started_by_auto_overflow: bool,
+    suppress_next_para_gap: bool,
+    prev_meta: Option<BlockSpacingMeta>,
+    col_region: ColumnRegionState,
+    fn_state: PageFootnotesState,
+    live_balanced_page: Option<usize>,
+    logical_page_counter: usize,
+    ops_len: usize,
+    bg_ops_len: usize,
+    fg_ops_len: usize,
+    outlines_len: usize,
+    bind_content_bottom_y: f64,
+    line_num_next: u32,
+    line_num_last_page_idx: usize,
+    line_num_last_sec_idx: usize,
+    page_exclusions: Vec<FloatExclusion>,
+    float_tbl_boxes_len: usize,
+    anchor_boxes_len: usize,
+}
+
+#[derive(Clone)]
 struct CellFlowItem {
     y_pt: f64,
     height_pt: f64,
@@ -569,6 +870,14 @@ struct CellFlowItem {
     /// Cell-top-anchored background commands (e.g. `behindDoc="1"` shapes inside vertically
     /// aligned cells) that must not shift with `<w:vAlign w:val="center|bottom"/>`.
     unaligned_bg_ops: Vec<DrawCmd>,
+    /// Page-fragment-anchored (`relativeFrom="page"` with `layoutInCell="1"`) background and
+    /// foreground commands inside split table cells: positioned relative to the cell slice top on
+    /// the page where this item lands rather than subtracting the cumulative `base_y` offset.
+    page_rel_bg_ops: Vec<DrawCmd>,
+    page_rel_fg_ops: Vec<DrawCmd>,
+    /// Minimum cell-slice inner height required on the landing page to accommodate wrapping
+    /// `page_rel` anchors (e.g. signature boxes anchored to a multi-page cell's trailing fragment).
+    page_rel_min_bottom_pt: f64,
     referenced_footnotes: Vec<i64>,
     /// `(para_idx, line_idx, total_lines)` when `widowControl` is enabled on a multi-line paragraph.
     widow_group: Option<(u32, usize, usize)>,
@@ -587,6 +896,8 @@ struct PreparedTable {
     cell_frame_pr: Option<FramePrIR>,
     cell_spacing_pt: f64,
     tbl_borders: BoxBorders,
+    outer_top_compound_bdr_pt: f64,
+    outer_bottom_compound_bdr_pt: f64,
     inside_h: Option<BorderStroke>,
     rows: Vec<PreparedTableRow>,
 }
@@ -635,6 +946,49 @@ pub fn paginate_document(
     pool: &mut FontPool,
     math_measurer: &mut dyn MathMeasurer,
 ) -> PaginatedDocument {
+    if doc.sections.iter().any(|s| s.text_direction.is_vertical()) {
+        let mut rotated_doc = doc.clone();
+        let mut orig_dirs: Vec<(f64, f64, CellTextDirection)> =
+            Vec::with_capacity(doc.sections.len());
+        for sec in &mut rotated_doc.sections {
+            orig_dirs.push((sec.page_width_pt, sec.page_height_pt, sec.text_direction));
+            if sec.text_direction.is_vertical() {
+                let ow = sec.page_width_pt;
+                let oh = sec.page_height_pt;
+                let m = sec.margins;
+                sec.page_width_pt = oh;
+                sec.page_height_pt = ow;
+                sec.margins = match sec.text_direction {
+                    CellTextDirection::TbRl => PageMargins {
+                        top_pt: m.right_pt,
+                        bottom_pt: m.left_pt,
+                        left_pt: m.top_pt,
+                        right_pt: m.bottom_pt,
+                        ..m
+                    },
+                    CellTextDirection::BtLr => PageMargins {
+                        top_pt: m.left_pt,
+                        bottom_pt: m.right_pt,
+                        left_pt: m.bottom_pt,
+                        right_pt: m.top_pt,
+                        ..m
+                    },
+                    _ => m,
+                };
+                sec.text_direction = CellTextDirection::LrTb;
+            }
+        }
+        return paginate_document_inner(&rotated_doc, &orig_dirs, pool, math_measurer);
+    }
+    paginate_document_inner(doc, &[], pool, math_measurer)
+}
+
+fn paginate_document_inner(
+    doc: &WordDocIR,
+    orig_section_dirs: &[(f64, f64, CellTextDirection)],
+    pool: &mut FontPool,
+    math_measurer: &mut dyn MathMeasurer,
+) -> PaginatedDocument {
     if doc.sections.is_empty() {
         return PaginatedDocument {
             pages: vec![LaidOutPage {
@@ -655,6 +1009,8 @@ pub fn paginate_document(
     let dummy_fields = FieldEvalContext {
         page_number: 1,
         total_pages: 1,
+        section_pages: 1,
+        page_num_format: PageNumFormat::Decimal,
     };
     let mut sec_hf_heights: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(doc.sections.len());
     for sec in &doc.sections {
@@ -663,33 +1019,93 @@ pub fn paginate_document(
             .headers_footers
             .default_header
             .as_ref()
-            .map_or(0.0, |s| measure_story_height(&s.blocks, cw, &doc.settings, pool, math_measurer, dummy_fields));
+            .map_or(0.0, |s| {
+                measure_story_height(
+                    &s.blocks,
+                    cw,
+                    &doc.settings,
+                    pool,
+                    math_measurer,
+                    dummy_fields,
+                    sec.margins.header_dist_pt,
+                )
+            });
         let h_fst = sec
             .headers_footers
             .first_header
             .as_ref()
-            .map_or(0.0, |s| measure_story_height(&s.blocks, cw, &doc.settings, pool, math_measurer, dummy_fields));
+            .map_or(0.0, |s| {
+                measure_story_height(
+                    &s.blocks,
+                    cw,
+                    &doc.settings,
+                    pool,
+                    math_measurer,
+                    dummy_fields,
+                    sec.margins.header_dist_pt,
+                )
+            });
         let h_evn = sec
             .headers_footers
             .even_header
             .as_ref()
-            .map_or(0.0, |s| measure_story_height(&s.blocks, cw, &doc.settings, pool, math_measurer, dummy_fields));
+            .map_or(0.0, |s| {
+                measure_story_height(
+                    &s.blocks,
+                    cw,
+                    &doc.settings,
+                    pool,
+                    math_measurer,
+                    dummy_fields,
+                    sec.margins.header_dist_pt,
+                )
+            });
 
         let f_def = sec
             .headers_footers
             .default_footer
             .as_ref()
-            .map_or(0.0, |s| measure_story_height(&s.blocks, cw, &doc.settings, pool, math_measurer, dummy_fields));
+            .map_or(0.0, |s| {
+                measure_story_height(
+                    &s.blocks,
+                    cw,
+                    &doc.settings,
+                    pool,
+                    math_measurer,
+                    dummy_fields,
+                    0.0,
+                )
+            });
         let f_fst = sec
             .headers_footers
             .first_footer
             .as_ref()
-            .map_or(0.0, |s| measure_story_height(&s.blocks, cw, &doc.settings, pool, math_measurer, dummy_fields));
+            .map_or(0.0, |s| {
+                measure_story_height(
+                    &s.blocks,
+                    cw,
+                    &doc.settings,
+                    pool,
+                    math_measurer,
+                    dummy_fields,
+                    0.0,
+                )
+            });
         let f_evn = sec
             .headers_footers
             .even_footer
             .as_ref()
-            .map_or(0.0, |s| measure_story_height(&s.blocks, cw, &doc.settings, pool, math_measurer, dummy_fields));
+            .map_or(0.0, |s| {
+                measure_story_height(
+                    &s.blocks,
+                    cw,
+                    &doc.settings,
+                    pool,
+                    math_measurer,
+                    dummy_fields,
+                    0.0,
+                )
+            });
 
         sec_hf_heights.push(([h_def, h_fst, h_evn], [f_def, f_fst, f_evn]));
     }
@@ -710,7 +1126,9 @@ pub fn paginate_document(
     let mut exclusions_page_count: usize = 0;
 
     let mut logical_page_counter: usize = 1;
-    let mut cur_col_idx: usize;
+    let mut cur_col_idx: usize = 0;
+    let mut prev_sec_cols_len: usize = 1;
+    let mut prev_col_region_top_y: f64 = 0.0;
     let mut cur_y: f64 = 0.0;
     let mut body_top_y: f64 = 0.0;
     let mut body_bottom_y: f64 = 0.0;
@@ -789,6 +1207,31 @@ pub fn paginate_document(
         let mirror_phys = sec_mirror_margins
             && doc.margin_comments.page_width(sec.page_width_pt, sec.margins.right_pt) == 0.0;
         let (eff_ml, eff_mr) = effective_lr_margins(sec, mirror_phys, logical_num);
+        let (bt, bb) = compute_page_bounds(sec, sec_idx, is_first_in_sec, logical_num);
+        let (fn_cols, fn_cols_sep) = {
+            let full_w = (sec.page_width_pt - eff_ml - eff_mr).max(72.0);
+            if let Some(explicit_n) = doc.settings.footnote_columns {
+                if explicit_n <= 1 {
+                    (vec![(eff_ml, full_w)], false)
+                } else {
+                    let gap = sec.cols_space_pt;
+                    let cw = ((full_w - gap * (explicit_n - 1) as f64) / explicit_n as f64).max(24.0);
+                    let cs = (0..explicit_n)
+                        .map(|i| (eff_ml + i as f64 * (cw + gap), cw))
+                        .collect();
+                    (cs, sec.cols_sep)
+                }
+            } else if !doc.settings.footnote_layout_like_ww8 && sec.cols_num >= 2 {
+                let cs = compute_section_columns(sec, eff_ml, eff_mr);
+                if cs.len() >= 2 {
+                    (cs, sec.cols_sep)
+                } else {
+                    (vec![(eff_ml, full_w)], false)
+                }
+            } else {
+                (vec![(eff_ml, full_w)], false)
+            }
+        };
         pages.push(LaidOutPage {
             width_pt: sec.page_width_pt,
             height_pt: sec.page_height_pt,
@@ -802,6 +1245,7 @@ pub fn paginate_document(
         bindings.push(PageFurnitureBinding {
             sec_idx,
             is_first_in_sec,
+            suppress_hf: false,
             logical_page_number: logical_num,
             margin_left_pt: eff_ml,
             margin_right_pt: eff_mr,
@@ -809,76 +1253,95 @@ pub fn paginate_document(
             hf_margin_right_pt: eff_mr,
             header_dist_pt: sec.margins.header_dist_pt,
             footer_dist_pt: sec.margins.footer_dist_pt,
+            v_align: sec.v_align,
+            body_top_y: bt,
+            body_bottom_y: bb,
+            content_bottom_y: bt,
+            fn_reserved_on_page: 0.0,
+            ops_before_fn_len: None,
+            has_continuous_continuation: false,
+            fn_cols,
+            fn_cols_sep,
         });
-        compute_page_bounds(sec, sec_idx, is_first_in_sec, logical_num)
+        (bt, bb)
     };
 
     for (sec_idx, sec) in doc.sections.iter().enumerate() {
-        let can_continue_on_same_page = sec_idx > 0
-            && sec.break_kind == SectionBreakKind::Continuous
-            && !pages.is_empty()
+        let same_page_dims = !pages.is_empty()
             && (pages.last().unwrap().width_pt - sec.page_width_pt).abs() < 0.01
             && (pages.last().unwrap().height_pt - sec.page_height_pt).abs() < 0.01;
-
-        if let Some(start) = sec.page_num_start {
-            let st = start.max(0) as usize;
-            if can_continue_on_same_page {
-                if let Some(last_bind) = bindings.last_mut() {
-                    if st > 0 || last_bind.logical_page_number == 0 {
-                        last_bind.logical_page_number = st;
-                        logical_page_counter = st + 1;
-                    }
-                }
-            } else {
-                logical_page_counter = st;
-            }
-        }
+        let can_continue_next_col = sec_idx > 0
+            && sec.break_kind == SectionBreakKind::NextColumn
+            && same_page_dims
+            && prev_sec_cols_len > 1
+            && cur_col_idx + 1 < prev_sec_cols_len;
+        let cont_restarts_new_fmt = sec_idx > 0
+            && sec.break_kind == SectionBreakKind::Continuous
+            && sec.page_num_start.is_some()
+            && sec.page_num_format != doc.sections[sec_idx - 1].page_num_format
+            && (doc.settings.even_and_odd_headers || doc.settings.mirror_margins);
+        let can_continue_on_same_page = (sec_idx > 0
+            && sec.break_kind == SectionBreakKind::Continuous
+            && same_page_dims
+            && !cont_restarts_new_fmt)
+            || can_continue_next_col;
 
         let mut is_first_page_of_sec = false;
         if !can_continue_on_same_page {
             if !pages.is_empty() {
-                fn_state.flush(&mut pages, &bindings, body_bottom_y);
-    while !fn_state.entries.is_empty() {
-        if let Some(last_sec) = doc.sections.last() {
-            let last_sec_idx = doc.sections.len() - 1;
-            let (_, bb) = start_new_page(
-                &mut pages,
-                &mut bindings,
-                last_sec,
-                last_sec_idx,
-                false,
-                &mut logical_page_counter,
-            );
-            fn_state.flush(&mut pages, &bindings, bb);
-        } else {
-            break;
-        }
-    }
+                fn_state.flush(&mut pages, &mut bindings, body_bottom_y);
+                let flush_sec_idx = sec_idx.saturating_sub(1);
+                let flush_sec = &doc.sections[flush_sec_idx];
+                while !fn_state.entries.is_empty() {
+                    let (_, bb) = start_new_page(
+                        &mut pages,
+                        &mut bindings,
+                        flush_sec,
+                        flush_sec_idx,
+                        false,
+                        &mut logical_page_counter,
+                    );
+                    fn_state.sync_page_layout(bindings.last());
+                    fn_state.flush(&mut pages, &mut bindings, bb);
+                }
             }
             if sec_idx > 0 {
-                match sec.break_kind {
-                    SectionBreakKind::OddPage if logical_page_counter % 2 == 0 => {
-                        let _ = start_new_page(
-                            &mut pages,
-                            &mut bindings,
-                            sec,
-                            sec_idx,
-                            false,
-                            &mut logical_page_counter,
-                        );
+                // Check physical page parity BEFORE applying `sec.page_num_start`:
+                // 1) `OddPage`/`EvenPage` force a blank unheaded page if the next physical page
+                //    would land on the wrong parity.
+                // 2) Under `evenAndOddHeaders` or `mirrorMargins`, a `NextPage` section with an
+                //    explicit positive `pgNumType/@start` whose parity differs from the next
+                //    physical page likewise inserts a blank unheaded page (duplex recto/verso alignment).
+                let next_phys_page = pages.len() + 1;
+                let need_blank_page = match sec.break_kind {
+                    SectionBreakKind::OddPage => next_phys_page.is_multiple_of(2),
+                    SectionBreakKind::EvenPage => !next_phys_page.is_multiple_of(2),
+                    SectionBreakKind::NextPage | SectionBreakKind::Continuous => {
+                        if let Some(st) = sec.page_num_start.filter(|&v| v > 0) {
+                            (doc.settings.even_and_odd_headers || doc.settings.mirror_margins)
+                                && ((st as usize) % 2 != next_phys_page % 2)
+                        } else {
+                            false
+                        }
                     }
-                    SectionBreakKind::EvenPage if logical_page_counter % 2 == 1 => {
-                        let _ = start_new_page(
-                            &mut pages,
-                            &mut bindings,
-                            sec,
-                            sec_idx,
-                            false,
-                            &mut logical_page_counter,
-                        );
+                    _ => false,
+                };
+                if need_blank_page {
+                    let _ = start_new_page(
+                        &mut pages,
+                        &mut bindings,
+                        sec,
+                        sec_idx,
+                        false,
+                        &mut logical_page_counter,
+                    );
+                    if let Some(b) = bindings.last_mut() {
+                        b.suppress_hf = true;
                     }
-                    _ => {}
                 }
+            }
+            if let Some(start) = sec.page_num_start {
+                logical_page_counter = start.max(0) as usize;
             }
             let (bt, bb) = start_new_page(
                 &mut pages,
@@ -888,6 +1351,7 @@ pub fn paginate_document(
                 true,
                 &mut logical_page_counter,
             );
+            fn_state.sync_page_layout(bindings.last());
             body_top_y = bt;
             body_bottom_y = bb;
             cur_y = body_top_y;
@@ -896,8 +1360,24 @@ pub fn paginate_document(
             page_started_by_auto_overflow = false;
             prev_meta = None;
         } else {
-            cur_col_idx = 0;
+            if let Some(start) = sec.page_num_start {
+                let st = start.max(0) as usize;
+                if let Some(last_bind) = bindings.last_mut() {
+                    if st > 0 || last_bind.logical_page_number == 0 {
+                        last_bind.logical_page_number = st;
+                        logical_page_counter = st + 1;
+                    }
+                }
+            }
+            is_first_page_of_sec = true;
+            if can_continue_next_col {
+                cur_col_idx += 1;
+                cur_y = prev_col_region_top_y.max(body_top_y);
+            } else {
+                cur_col_idx = 0;
+            }
             if let Some(last_bind) = bindings.last_mut() {
+                last_bind.has_continuous_continuation = true;
                 let sec_mirror_margins = doc.settings.mirror_margins
                     || (doc.settings.even_and_odd_headers
                         && sec.margins.gutter_pt > 0.0
@@ -931,9 +1411,10 @@ pub fn paginate_document(
                     last_bind.sec_idx = sec_idx;
                     last_bind.hf_margin_left_pt = sec_ml;
                     last_bind.hf_margin_right_pt = sec_mr;
-                } else if page_empty_at_top && sec.title_pg && sec.defines_own_first_hf {
+                } else if page_empty_at_top && sec.title_pg {
                     last_bind.sec_idx = sec_idx;
                     last_bind.is_first_in_sec = true;
+                    is_first_page_of_sec = false;
                     last_bind.hf_margin_left_pt = sec_ml;
                     last_bind.hf_margin_right_pt = sec_mr;
                     let (bt, bb) = compute_page_bounds(
@@ -942,6 +1423,8 @@ pub fn paginate_document(
                         true,
                         last_bind.logical_page_number,
                     );
+                    last_bind.body_top_y = bt;
+                    last_bind.body_bottom_y = bb;
                     body_top_y = bt;
                     body_bottom_y = bb;
                     if at_col_top || cur_y < bt {
@@ -959,10 +1442,17 @@ pub fn paginate_document(
         let primary_col_w = cols[0].1;
         let has_unequal_cols = cols.len() > 1
             && cols.iter().any(|&(_, w)| (w - primary_col_w).abs() > 0.5);
-        let footnote_w = (sec.page_width_pt
+        let full_footnote_w = (sec.page_width_pt
             - bindings.last().map_or(sec.margins.left_pt, |b| b.margin_left_pt)
             - bindings.last().map_or(sec.margins.right_pt, |b| b.margin_right_pt))
         .max(72.0);
+        let footnote_w = bindings
+            .last()
+            .filter(|b| b.fn_cols.len() >= 2)
+            .and_then(|b| b.fn_cols.first().map(|c| c.1))
+            .unwrap_or(full_footnote_w)
+            .max(36.0);
+        fn_state.sync_page_layout(bindings.last());
 
         // Pre-prepare blocks of this section for the opening column width.
         let prepared =
@@ -991,19 +1481,28 @@ pub fn paginate_document(
             if cols.len() >= 2 {
                 // `carried_after` belongs to the outgoing section and shifts the shared top edge
                 // of all columns in the new multi-column section; the opening paragraph's
-                // `space_before` then collapses against `carried_after` via `sec_carried_after`.
+                // `space_before` then collapses against the outgoing carrier's own `space_after`.
                 if cur_y + carried_after <= body_bottom_y {
                     cur_y += carried_after;
                 }
                 if !entering_multicol_after_empty {
-                    sec_carried_after = carried_after;
+                    sec_carried_after = if prev_sec.ended_with_empty_sect_carrier
+                        && prev_sec.cols_num != sec.cols_num
+                    {
+                        prev_sec.trailing_carrier_after_pt.min(carried_after)
+                    } else {
+                        carried_after
+                    };
                 }
             } else {
                 let first_before = if entering_multicol_after_empty {
                     0.0
                 } else {
                     match sec.blocks.first() {
-                        Some(BlockIR::Paragraph(p)) if !p.page_break_before && !p.before_auto => {
+                        Some(BlockIR::Paragraph(p))
+                            if !p.page_break_before
+                                && (!p.before_auto || cur_y > body_top_y + 1.0) =>
+                        {
                             p.space_before_pt
                         }
                         _ => 0.0,
@@ -1015,6 +1514,14 @@ pub fn paginate_document(
                 }
             }
         }
+        let cont_mid_page_carried_after = if can_continue_on_same_page
+            && cols.len() >= 2
+            && cur_y > body_top_y + 1.0
+        {
+            sec_carried_after
+        } else {
+            0.0
+        };
         let next_is_continuous = doc
             .sections
             .get(sec_idx + 1)
@@ -1046,15 +1553,43 @@ pub fn paginate_document(
             None
         };
         let (next_pg_top_y, next_pg_bot_y) = if can_continue_on_same_page {
-            compute_page_bounds(sec, sec_idx, is_first_page_of_sec, logical_page_counter + 1)
+            compute_page_bounds(sec, sec_idx, false, logical_page_counter + 1)
         } else {
             (body_top_y, body_bottom_y)
         };
+        let prev_sec_trailing_num_id = if sec_idx > 0 {
+            let ps = &doc.sections[sec_idx - 1];
+            ps.trailing_carrier_num_id.or_else(|| {
+                ps.blocks.iter().rev().find_map(|b| match b {
+                    BlockIR::Paragraph(p) if !p.is_vanished => Some(p.num_id),
+                    BlockIR::Table(_) => Some(None),
+                    _ => None,
+                }).flatten()
+            })
+        } else {
+            None
+        };
+        let opening_same_list_auto = !doc.settings.dont_use_html_autospacing
+            && prev_sec_trailing_num_id.is_some()
+            && prepared.first().is_some_and(|b| match b {
+                PreparedBlock::Paragraph { meta, .. } => {
+                    meta.before_auto && meta.num_id == prev_sec_trailing_num_id
+                }
+                _ => false,
+            });
+        let opening_is_before_auto = prepared
+            .first()
+            .is_some_and(|b| matches!(b, PreparedBlock::Paragraph { meta, .. } if meta.before_auto));
         let balance_target = if cols.len() >= 2
             && next_is_continuous
             && !doc.settings.no_column_balance
             && !has_unequal_cols
         {
+            let bal_carried_after = if can_continue_on_same_page && opening_is_before_auto {
+                sec_carried_after.max(carried_after)
+            } else {
+                sec_carried_after
+            };
             compute_balanced_tail_target(
                 &prepared,
                 prepared_own.as_deref(),
@@ -1065,6 +1600,8 @@ pub fn paginate_document(
                 body_bottom_y,
                 next_pg_top_y,
                 next_pg_bot_y,
+                can_continue_on_same_page && cur_y > body_top_y + 1.0 && !opening_same_list_auto,
+                bal_carried_after,
                 &doc.settings,
             )
         } else {
@@ -1193,17 +1730,197 @@ pub fn paginate_document(
             });
         let mut live_balanced_page: Option<usize> = None;
         let mut prev_body_frame: Option<(usize, FramePrIR, f64)> = None;
-        for (b_idx, block) in prepared.iter().enumerate() {
+        let sec_has_page_wrap_frames = prepared.iter().any(|blk| match blk {
+            PreparedBlock::Paragraph { ir, lines, .. } => {
+                let has_frame = ir.frame_pr.is_some_and(|f| {
+                    let has_visible = f.width_pt.is_some_and(|w| w > 1.0)
+                        || !lines.iter().all(line_is_visually_empty)
+                        || ir.borders != BoxBorders::default()
+                        || ir.bg_color.is_some()
+                        || !ir.anchored_images.is_empty()
+                        || !ir.anchored_textboxes.is_empty();
+                    has_visible
+                        && f.drop_cap == DropCapKind::None
+                        && !f.wrap_none
+                        && matches!(f.v_anchor, AnchorRelV::Page | AnchorRelV::Margin)
+                        && (f.x_pt.is_some()
+                            || f.x_align.is_some()
+                            || f.y_pt.is_some()
+                            || f.y_align.is_some())
+                });
+                let has_retro_anchor = ir.anchored_images.iter().any(|a| {
+                    !a.behind_doc
+                        && a.wrap_mode != WrapMode::None
+                        && (a.dist_top_pt > 0.5
+                            || a.offset_y_pt < -0.5
+                            || matches!(
+                                a.rel_v,
+                                AnchorRelV::Page | AnchorRelV::Margin | AnchorRelV::TopMargin
+                            ))
+                }) || ir.anchored_textboxes.iter().any(|t| {
+                    !t.behind_doc
+                        && t.wrap_mode != WrapMode::None
+                        && (t.dist_top_pt > 0.5
+                            || t.offset_y_pt < -0.5
+                            || matches!(
+                                t.rel_v,
+                                AnchorRelV::Page | AnchorRelV::Margin | AnchorRelV::TopMargin
+                            ))
+                });
+                has_frame || has_retro_anchor
+            }
+            PreparedBlock::Table { .. } => false,
+        });
+        let mut page_cp: Option<PageFrameCheckpoint> = None;
+        let mut page_preseeded_frames: Vec<(usize, FloatExclusion)> = Vec::new();
+        let mut page_frame_retry_done: Vec<usize> = Vec::new();
+        let mut page_retro_defer_to_next_page: Vec<usize> = Vec::new();
+        let mut page_fixed_anchor_y: HashMap<usize, (f64, f64)> = HashMap::new();
+        let mut page_float_table_boxes: Vec<(usize, f64, f64, f64, f64, bool)> = Vec::new();
+        let mut page_anchor_boxes: Vec<(usize, f64, f64, f64, f64, bool)> = Vec::new();
+        let mut pending_resume_token: usize = 0;
+
+        let mut next_b_idx = if cont_restarts_new_fmt
+            && matches!(
+                prepared.first(),
+                Some(PreparedBlock::Paragraph { ir, lines, .. })
+                    if lines.len() == 1
+                        && lines[0].ends_with_page_break
+                        && line_is_visually_empty(&lines[0])
+                        && ir.anchored_images.is_empty()
+                        && ir.anchored_textboxes.is_empty()
+                        && ir.bg_color.is_none()
+                        && ir.borders == BoxBorders::default()
+            )
+        {
+            1
+        } else {
+            0
+        };
+        while next_b_idx < prepared.len() {
+            let b_idx = next_b_idx;
+            next_b_idx += 1;
+            let block = &prepared[b_idx];
             if pages.len() != exclusions_page_count {
                 page_exclusions.clear();
                 exclusions_page_count = pages.len();
+            }
+            if sec_has_page_wrap_frames {
+                let need_new_cp = page_cp
+                    .as_ref()
+                    .is_none_or(|cp| cp.page_count != pages.len());
+                if need_new_cp {
+                    // If a preseeded frame caused the page to overflow BEFORE reaching the
+                    // trigger block itself, roll back that preseed so it moves to the next page.
+                    if let (Some(cp), Some(&(trig_b, _))) =
+                        (page_cp.clone(), page_preseeded_frames.last())
+                    {
+                        if pages.len() > cp.page_count && b_idx <= trig_b {
+                            if let Some((popped_b, _)) = page_preseeded_frames.pop() {
+                                page_fixed_anchor_y.remove(&popped_b);
+                                let is_page_anchored_wrap = matches!(
+                                    prepared.get(popped_b),
+                                    Some(PreparedBlock::Paragraph { ir, .. })
+                                        if ir.anchored_images.iter().any(|a| {
+                                            !a.behind_doc
+                                                && a.wrap_mode != WrapMode::None
+                                                && a.rel_v == AnchorRelV::Page
+                                        }) || ir.anchored_textboxes.iter().any(|t| {
+                                            !t.behind_doc
+                                                && t.wrap_mode != WrapMode::None
+                                                && t.rel_v == AnchorRelV::Page
+                                        })
+                                );
+                                if is_page_anchored_wrap
+                                    && !page_retro_defer_to_next_page.contains(&popped_b)
+                                {
+                                    page_retro_defer_to_next_page.push(popped_b);
+                                }
+                            }
+                            pages.truncate(cp.page_count);
+                            bindings.truncate(cp.page_count);
+                            if let Some(pg) = pages.last_mut() {
+                                pg.ops.truncate(cp.ops_len);
+                                pg.bg_ops.truncate(cp.bg_ops_len);
+                                pg.fg_ops.truncate(cp.fg_ops_len);
+                            }
+                            if let Some(bind) = bindings.last_mut() {
+                                bind.content_bottom_y = cp.bind_content_bottom_y;
+                            }
+                            outlines.truncate(cp.outlines_len);
+                            cur_col_idx = cp.cur_col_idx;
+                            cur_y = cp.cur_y;
+                            body_top_y = cp.body_top_y;
+                            body_bottom_y = cp.body_bottom_y;
+                            at_col_top = cp.at_col_top;
+                            is_first_page_of_sec = cp.is_first_page_of_sec;
+                            page_started_by_auto_overflow = cp.page_started_by_auto_overflow;
+                            suppress_next_para_gap = cp.suppress_next_para_gap;
+                            prev_meta = cp.prev_meta.clone();
+                            col_region = cp.col_region;
+                            fn_state = cp.fn_state.clone();
+                            live_balanced_page = cp.live_balanced_page;
+                            logical_page_counter = cp.logical_page_counter;
+                            line_num_next = cp.line_num_next;
+                            line_num_last_page_idx = cp.line_num_last_page_idx;
+                            line_num_last_sec_idx = cp.line_num_last_sec_idx;
+                            prev_body_frame = None;
+                            page_exclusions = cp.page_exclusions.clone();
+                            page_exclusions
+                                .extend(page_preseeded_frames.iter().map(|(_, e)| *e));
+                            page_float_table_boxes.truncate(cp.float_tbl_boxes_len);
+                            page_anchor_boxes.truncate(cp.anchor_boxes_len);
+                            exclusions_page_count = pages.len();
+                            pending_resume_token = cp.start_token;
+                            next_b_idx = cp.start_b_idx;
+                            continue;
+                        }
+                    }
+                    page_preseeded_frames.clear();
+                    page_frame_retry_done.clear();
+                    page_retro_defer_to_next_page.clear();
+                    page_fixed_anchor_y.clear();
+                    if let (Some(pg), Some(bind)) = (pages.last(), bindings.last()) {
+                        page_cp = Some(PageFrameCheckpoint {
+                            page_count: pages.len(),
+                            start_b_idx: b_idx,
+                            start_token: 0,
+                            cur_col_idx,
+                            cur_y,
+                            body_top_y,
+                            body_bottom_y,
+                            at_col_top,
+                            is_first_page_of_sec,
+                            page_started_by_auto_overflow,
+                            suppress_next_para_gap,
+                            prev_meta: prev_meta.clone(),
+                            col_region,
+                            fn_state: fn_state.clone(),
+                            live_balanced_page,
+                            logical_page_counter,
+                            ops_len: pg.ops.len(),
+                            bg_ops_len: pg.bg_ops.len(),
+                            fg_ops_len: pg.fg_ops.len(),
+                            outlines_len: outlines.len(),
+                            bind_content_bottom_y: bind.content_bottom_y,
+                            line_num_next,
+                            line_num_last_page_idx,
+                            line_num_last_sec_idx,
+                            page_exclusions: page_exclusions.clone(),
+                            float_tbl_boxes_len: page_float_table_boxes.len(),
+                            anchor_boxes_len: page_anchor_boxes.len(),
+                        });
+                    }
+                }
             }
             let recompute_live_balance = |col_region: &mut ColumnRegionState,
                                           live_balanced_page: &mut Option<usize>,
                                           start_b: usize,
                                           start_sub: usize,
+                                          cur_body_top_y: f64,
                                           cur_body_bottom_y: f64,
-                                          fn_reserved_h: f64| {
+                                          fn_reserved_h: f64,
+                                          cur_sec_carried_after: f64| {
                 if !can_live_balance || *live_balanced_page == Some(col_region.sec_page_idx) {
                     return;
                 }
@@ -1224,11 +1941,21 @@ pub fn paginate_document(
                 };
                 let avail_h = (cur_body_bottom_y - col_region.top_y - fn_reserved_h).max(24.0);
                 *live_balanced_page = Some(col_region.sec_page_idx);
+                let live_carried_after =
+                    if start_b == 0 && can_continue_on_same_page && opening_is_before_auto {
+                        cur_sec_carried_after.max(carried_after)
+                    } else {
+                        cur_sec_carried_after
+                    };
                 if let Some(live_h) = compute_live_balance_height(
                     &col_slices,
                     start_b,
                     start_sub,
                     avail_h,
+                    can_continue_on_same_page
+                        && col_region.top_y > cur_body_top_y + 1.0
+                        && !opening_same_list_auto,
+                    live_carried_after,
                     &doc.settings,
                 ) {
                     col_region.balance_target = Some((col_region.sec_page_idx, live_h));
@@ -1248,8 +1975,10 @@ pub fn paginate_document(
                     &mut live_balanced_page,
                     b_idx,
                     0,
+                    body_top_y,
                     body_bottom_y,
                     fn_state.reserved_h,
+                    sec_carried_after,
                 );
             }
             // Advance helper moving to the next column or opening a fresh page in `sec`.
@@ -1274,13 +2003,15 @@ pub fn paginate_document(
                     *at_top_ref = true;
                     *prev_meta_ref = None;
                 } else {
-                    if let (Some(pg), Some(bind)) = (pages.last_mut(), bindings.last()) {
+                    if let (Some(pg), Some(bind)) = (pages.last_mut(), bindings.last_mut()) {
+                        bind.content_bottom_y = bind.content_bottom_y.max(col_reg.max_y);
                         col_reg.emit_separators_if_needed(pg, sec, bind);
                     }
                     fn_st.flush(pages, bindings, *bb_ref);
                     let is_first = *first_flag;
                     *first_flag = false;
                     let (bt, bb) = start_new_page(pages, bindings, sec, sec_idx, is_first, log_cnt);
+                    fn_st.sync_page_layout(bindings.last());
                     *bt_ref = bt;
                     *bb_ref = bb;
                     *cur_col = 0;
@@ -1296,7 +2027,8 @@ pub fn paginate_document(
             };
 
             match block {
-                PreparedBlock::Paragraph { ir, lines, meta } => {
+                PreparedBlock::Paragraph { ir, lines, meta, .. } => {
+                    let resume_tok_from_cp = std::mem::take(&mut pending_resume_token);
                     let prev_para_borders: Option<&BoxBorders> = if b_idx > 0 && !at_col_top {
                         match &prepared[b_idx - 1] {
                             PreparedBlock::Paragraph { ir: prev_ir, .. } => Some(&prev_ir.borders),
@@ -1416,7 +2148,8 @@ pub fn paginate_document(
                     } else {
                         0.0
                     };
-                    if ir.page_break_before
+                    if resume_tok_from_cp == 0
+                        && ir.page_break_before
                         && !already_at_fresh_empty_page
                         && !(sec_idx == 0 && b_idx == 0 && at_col_top)
                     {
@@ -1424,26 +2157,23 @@ pub fn paginate_document(
                         if !at_col_top {
                             col_region.record_y(cur_col_idx, cur_y);
                         }
-                        if let (Some(pg), Some(bind)) = (pages.last_mut(), bindings.last()) {
+                        if let (Some(pg), Some(bind)) = (pages.last_mut(), bindings.last_mut()) {
+                            bind.content_bottom_y = bind.content_bottom_y.max(col_region.max_y);
                             col_region.emit_separators_if_needed(pg, sec, bind);
                         }
-                        fn_state.flush(&mut pages, &bindings, body_bottom_y);
-    while !fn_state.entries.is_empty() {
-        if let Some(last_sec) = doc.sections.last() {
-            let last_sec_idx = doc.sections.len() - 1;
-            let (_, bb) = start_new_page(
-                &mut pages,
-                &mut bindings,
-                last_sec,
-                last_sec_idx,
-                false,
-                &mut logical_page_counter,
-            );
-            fn_state.flush(&mut pages, &bindings, bb);
-        } else {
-            break;
-        }
-    }
+                        fn_state.flush(&mut pages, &mut bindings, body_bottom_y);
+                        while !fn_state.entries.is_empty() {
+                            let (_, bb) = start_new_page(
+                                &mut pages,
+                                &mut bindings,
+                                sec,
+                                sec_idx,
+                                false,
+                                &mut logical_page_counter,
+                            );
+                            fn_state.sync_page_layout(bindings.last());
+                            fn_state.flush(&mut pages, &mut bindings, bb);
+                        }
                         let is_first = is_first_page_of_sec;
                         is_first_page_of_sec = false;
                         let (bt, bb) = start_new_page(
@@ -1454,6 +2184,7 @@ pub fn paginate_document(
                             is_first,
                             &mut logical_page_counter,
                         );
+                        fn_state.sync_page_layout(bindings.last());
                         body_top_y = bt;
                         body_bottom_y = bb;
                         cur_col_idx = 0;
@@ -1474,10 +2205,37 @@ pub fn paginate_document(
                         pbdr_top_ext = para_border_top_extent(None, &ir.borders);
                     }
 
-                    let preserve_top_before = b_idx == 0 || ir.page_break_before;
-                    let mut gap = if suppress_next_para_gap {
+                    let preserve_top_before = b_idx == 0
+                        || (ir.page_break_before && doc.settings.compatibility_mode <= 14);
+                    let mid_page_cont_start = b_idx == 0
+                        && can_continue_on_same_page
+                        && at_col_top
+                        && cur_y > body_top_y + 1.0
+                        && !opening_same_list_auto;
+                    let mid_page_cont_col_top = at_col_top
+                        && cur_col_idx > 0
+                        && can_continue_on_same_page
+                        && !next_is_continuous
+                        && col_region.sec_page_idx == 0
+                        && cur_y > body_top_y + 1.0
+                        && !meta.before_auto
+                        && !meta.contextual_spacing
+                        && meta.space_before_pt > cont_mid_page_carried_after;
+                    let mut gap = if resume_tok_from_cp > 0 {
+                        0.0
+                    } else if suppress_next_para_gap {
                         suppress_next_para_gap = false;
                         0.0
+                    } else if mid_page_cont_start && meta.before_auto {
+                        if cols.len() >= 2 {
+                            let auto_carried = carried_after.max(sec_carried_after);
+                            sec_carried_after = 0.0;
+                            (meta.space_before_pt.max(0.0) - auto_carried).max(0.0)
+                        } else {
+                            meta.space_before_pt.max(0.0)
+                        }
+                    } else if mid_page_cont_col_top {
+                        (meta.space_before_pt.max(0.0) - cont_mid_page_carried_after).max(0.0)
                     } else {
                         compute_inter_block_gap(
                             prev_meta.as_ref(),
@@ -1565,6 +2323,7 @@ pub fn paginate_document(
                                     super::linebreak::PlacedInline::Image(im) => im.width_pt,
                                     super::linebreak::PlacedInline::Composite(c) => c.width_pt,
                                     super::linebreak::PlacedInline::Ruby(rb) => rb.width_pt,
+                                    super::linebreak::PlacedInline::CombinedText(cb) => cb.width_pt,
                                     super::linebreak::PlacedInline::Math(m) => m.width_pt,
                                     super::linebreak::PlacedInline::ReviewAnchor(_) => 0.0,
                                 };
@@ -1607,17 +2366,23 @@ pub fn paginate_document(
                             suppress_next_para_gap = true;
                             prev_meta = None;
                             at_col_top = false;
+                            is_first_page_of_sec = false;
                             page_started_by_auto_overflow = false;
                             continue;
                         }
                     }
 
-                    // ECMA-376 §17.3.1.11: absolutely positioned `<w:framePr>` paragraphs in the
-                    // document body (anchored to `page` or `margin` with explicit coordinates or
-                    // vertical alignment) render at their target frame box without advancing flow.
+                    // ECMA-376 §17.3.1.11: positioned `<w:framePr>` paragraphs in the document
+                    // body (anchored to `page`, `margin`, or `text`/`paragraph` with explicit
+                    // coordinates/alignment and wrapping) render at their target frame box
+                    // without advancing the surrounding text flow.
                     if let Some(fp) = ir.frame_pr.filter(|f| {
                         f.drop_cap == DropCapKind::None
-                            && matches!(f.v_anchor, AnchorRelV::Page | AnchorRelV::Margin)
+                            && (matches!(f.v_anchor, AnchorRelV::Page | AnchorRelV::Margin)
+                                || (!f.wrap_none
+                                    && (f.width_pt.is_some_and(|w| w > 1.0)
+                                        || f.x_pt.is_some()
+                                        || f.x_align.is_some())))
                             && (f.x_pt.is_some()
                                 || f.x_align.is_some()
                                 || f.y_pt.is_some()
@@ -1629,10 +2394,23 @@ pub fn paginate_document(
                         let (col_x, col_w) = cur_cols[cur_col_idx.min(cur_cols.len() - 1)];
                         let is_vertical_spine = fp.width_pt.is_some_and(|w| w > 0.5 && w <= 24.0)
                             && fp.height_pt.is_some_and(|h| h >= 72.0);
+                        let bdr_pad_l = ir
+                            .borders
+                            .left
+                            .map_or(0.0, |b| b.space_pt + b.width_pt);
+                        let bdr_pad_r = ir
+                            .borders
+                            .right
+                            .map_or(0.0, |b| b.space_pt + b.width_pt);
+                        let bdr_pad_t = ir
+                            .borders
+                            .top
+                            .map_or(0.0, |b| b.space_pt + b.width_pt);
+                        let box_w = fp.width_pt.filter(|&w| w > 1.0).unwrap_or(col_w);
                         let layout_w = if is_vertical_spine {
                             fp.height_pt.unwrap_or(144.0).max(24.0)
                         } else {
-                            fp.width_pt.filter(|&w| w > 1.0).unwrap_or(col_w)
+                            (box_w - bdr_pad_l - bdr_pad_r).max(12.0)
                         };
                         let frame_lines = if (layout_w - primary_col_w).abs() > 0.5 {
                             layout_paragraph_lines(
@@ -1646,7 +2424,6 @@ pub fn paginate_document(
                         } else {
                             lines.clone()
                         };
-                        let box_w = fp.width_pt.filter(|&w| w > 1.0).unwrap_or(layout_w);
                         let fx = if let Some(x_pt) = fp.x_pt {
                             match fp.h_anchor {
                                 AnchorRelH::Page => x_pt,
@@ -1666,6 +2443,18 @@ pub fn paginate_document(
                             }
                         } else {
                             col_x
+                        };
+                        let frame_anchor_y = if matches!(fp.v_anchor, AnchorRelV::Paragraph | AnchorRelV::Line) {
+                            cur_y
+                                + compute_inter_block_gap(
+                                    prev_meta.as_ref(),
+                                    meta,
+                                    &doc.settings,
+                                    at_col_top,
+                                    false,
+                                )
+                        } else {
+                            cur_y
                         };
                         let fy = if let Some(ya) = fp.y_align {
                             let (v_orig, v_span) = match fp.v_anchor {
@@ -1690,10 +2479,10 @@ pub fn paginate_document(
                             match fp.v_anchor {
                                 AnchorRelV::Page => y_pt,
                                 AnchorRelV::Margin => sec.margins.top_pt + y_pt,
-                                _ => cur_y + y_pt,
+                                _ => frame_anchor_y + y_pt,
                             }
                         } else {
-                            cur_y
+                            frame_anchor_y
                         };
                         if is_vertical_spine {
                             let mut rot_ops = Vec::new();
@@ -1721,17 +2510,169 @@ pub fn paginate_document(
                             let continuing_same_frame = prev_body_frame
                                 .as_ref()
                                 .is_some_and(|&(pg_n, prev_fp, _)| pg_n == pages.len() && prev_fp == fp);
+
+                            let frame_has_visible = fp.width_pt.is_some_and(|w| w > 1.0)
+                                || !frame_lines.iter().all(line_is_visually_empty)
+                                || ir.borders != BoxBorders::default()
+                                || ir.bg_color.is_some()
+                                || !ir.anchored_images.is_empty()
+                                || !ir.anchored_textboxes.is_empty();
+                            // Two-pass page-anchored wrapping frame resolution: when a `vAnchor="page|margin"`
+                            // wrapping frame appears mid-page and overlaps already-placed text on the current
+                            // page (such as an earlier column or lines above `fy`), re-layout the current page
+                            // from its checkpoint with this frame's full exclusion band pre-seeded.
+                            if sec_has_page_wrap_frames
+                                && frame_has_visible
+                                && !continuing_same_frame
+                                && !fp.wrap_none
+                                && matches!(fp.v_anchor, AnchorRelV::Page | AnchorRelV::Margin)
+                                && !page_frame_retry_done.contains(&b_idx)
+                                && page_preseeded_frames.len() < 3
+                            {
+                                let mut grp_ly = fy + bdr_pad_t + ir.space_before_pt;
+                                for fl in &frame_lines {
+                                    grp_ly += fl.height_pt;
+                                }
+                                grp_ly += ir.space_after_pt;
+                                let mut k = b_idx + 1;
+                                while let Some(PreparedBlock::Paragraph {
+                                    ir: kir,
+                                    lines: klines,
+                                    ..
+                                }) = prepared.get(k)
+                                {
+                                    if kir.frame_pr != Some(fp) {
+                                        break;
+                                    }
+                                    grp_ly += kir.space_before_pt;
+                                    let k_fl = if (layout_w - primary_col_w).abs() > 0.5 {
+                                        layout_paragraph_lines(
+                                            kir,
+                                            layout_w,
+                                            &doc.settings,
+                                            pool,
+                                            math_measurer,
+                                            None,
+                                        )
+                                    } else {
+                                        klines.clone()
+                                    };
+                                    for fl in &k_fl {
+                                        grp_ly += fl.height_pt;
+                                    }
+                                    grp_ly += kir.space_after_pt;
+                                    k += 1;
+                                }
+                                let ex_l = fx - fp.h_space_pt;
+                                let ex_r = fx + box_w + fp.h_space_pt;
+                                let ex_t = fy - fp.v_space_pt;
+                                let grp_h = fp
+                                    .height_pt
+                                    .filter(|&h| h > 1.0)
+                                    .unwrap_or(0.0)
+                                    .max(grp_ly - fy)
+                                    .max(12.0);
+                                let ex_b = fy + grp_h + fp.v_space_pt;
+                                let overlaps_placed = ex_t < cur_y - 1.0
+                                    || (cur_col_idx > 0 && ex_l < col_x - 2.0);
+                                if overlaps_placed {
+                                    if let Some(cp) = page_cp.clone() {
+                                        if cp.page_count == pages.len() {
+                                            let left_gap = ex_l - col_x;
+                                            let right_gap = (col_x + col_w) - ex_r;
+                                            let wrap_mode = if (cur_cols.len() > 1
+                                                && box_w >= col_w * 0.85)
+                                                || (left_gap < 36.0 && right_gap < 36.0)
+                                            {
+                                                WrapMode::TopAndBottom
+                                            } else {
+                                                WrapMode::Square(WrapSide::BothSides)
+                                            };
+                                            let frame_ex = FloatExclusion {
+                                                x_left_pt: ex_l,
+                                                x_right_pt: ex_r,
+                                                y_top_pt: ex_t,
+                                                y_bottom_pt: ex_b,
+                                                wrap_mode,
+                                            };
+                                            page_preseeded_frames.push((b_idx, frame_ex));
+                                            page_frame_retry_done.push(b_idx);
+                                            if let Some(pg) = pages.last_mut() {
+                                                pg.ops.truncate(cp.ops_len);
+                                                pg.bg_ops.truncate(cp.bg_ops_len);
+                                                pg.fg_ops.truncate(cp.fg_ops_len);
+                                            }
+                                            if let Some(bind) = bindings.last_mut() {
+                                                bind.content_bottom_y = cp.bind_content_bottom_y;
+                                            }
+                                            outlines.truncate(cp.outlines_len);
+                                            cur_col_idx = cp.cur_col_idx;
+                                            cur_y = cp.cur_y;
+                                            body_top_y = cp.body_top_y;
+                                            body_bottom_y = cp.body_bottom_y;
+                                            at_col_top = cp.at_col_top;
+                                            is_first_page_of_sec = cp.is_first_page_of_sec;
+                                            page_started_by_auto_overflow =
+                                                cp.page_started_by_auto_overflow;
+                                            suppress_next_para_gap = cp.suppress_next_para_gap;
+                                            prev_meta = cp.prev_meta.clone();
+                                            col_region = cp.col_region;
+                                            fn_state = cp.fn_state.clone();
+                                            live_balanced_page = cp.live_balanced_page;
+                                            logical_page_counter = cp.logical_page_counter;
+                                            line_num_next = cp.line_num_next;
+                                            line_num_last_page_idx = cp.line_num_last_page_idx;
+                                            line_num_last_sec_idx = cp.line_num_last_sec_idx;
+                                            prev_body_frame = None;
+                                            page_exclusions = cp.page_exclusions.clone();
+                                            page_exclusions.extend(
+                                                page_preseeded_frames.iter().map(|(_, e)| *e),
+                                            );
+                                            page_float_table_boxes.truncate(cp.float_tbl_boxes_len);
+                                            page_anchor_boxes.truncate(cp.anchor_boxes_len);
+                                            exclusions_page_count = pages.len();
+                                            pending_resume_token = cp.start_token;
+                                            next_b_idx = cp.start_b_idx;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+
                             let mut ly = if continuing_same_frame {
                                 prev_body_frame.unwrap().2 + ir.space_before_pt
                             } else {
-                                fy + ir.space_before_pt
+                                fy + bdr_pad_t + ir.space_before_pt
                             };
+                            let content_lines_h: f64 = frame_lines.iter().map(|l| l.height_pt).sum();
+                            let para_span_h = content_lines_h.max(12.0);
                             let page_ops = &mut pages.last_mut().unwrap().fg_ops;
+                            if let Some(bg) = ir.bg_color {
+                                page_ops.push(DrawCmd::FillRect {
+                                    x: fx,
+                                    y: ly - bdr_pad_t,
+                                    w: box_w,
+                                    h: para_span_h + bdr_pad_t,
+                                    color: bg,
+                                });
+                            }
+                            if ir.borders != BoxBorders::default() {
+                                emit_paragraph_box_decorations(
+                                    page_ops,
+                                    ir,
+                                    fx,
+                                    box_w,
+                                    ly - bdr_pad_t,
+                                    para_span_h + bdr_pad_t,
+                                    !continuing_same_frame,
+                                    true,
+                                );
+                            }
                             for fl in &frame_lines {
                                 emit_line_draw_cmds(
                                     page_ops,
                                     fl,
-                                    fx,
+                                    fx + bdr_pad_l,
                                     ly,
                                     &doc.settings,
                                     pool,
@@ -1743,6 +2684,10 @@ pub fn paginate_document(
                             ly += ir.space_after_pt;
                             prev_body_frame = Some((pages.len(), fp, ly));
                             if !fp.wrap_none {
+                                if pages.len() != exclusions_page_count {
+                                    page_exclusions.clear();
+                                    exclusions_page_count = pages.len();
+                                }
                                 let ex_l = fx - fp.h_space_pt;
                                 let ex_r = fx + box_w + fp.h_space_pt;
                                 let ex_t = fy - fp.v_space_pt;
@@ -1753,6 +2698,9 @@ pub fn paginate_document(
                                     .max(ly - fy)
                                     .max(12.0);
                                 let ex_b = fy + box_h + fp.v_space_pt;
+                                let already_preseeded = page_preseeded_frames
+                                    .iter()
+                                    .any(|&(tb, _)| tb == b_idx);
                                 if continuing_same_frame {
                                     if let Some(last_ex) = page_exclusions.last_mut() {
                                         if (last_ex.x_left_pt - ex_l).abs() < 0.5
@@ -1761,10 +2709,16 @@ pub fn paginate_document(
                                             last_ex.y_bottom_pt = last_ex.y_bottom_pt.max(ex_b);
                                         }
                                     }
-                                } else if ex_r > col_x + 2.0 && ex_l < col_x + col_w - 2.0 {
+                                } else if !already_preseeded
+                                    && ex_r > col_x + 2.0
+                                    && ex_l < col_x + col_w - 2.0
+                                {
                                     let left_gap = ex_l - col_x;
                                     let right_gap = (col_x + col_w) - ex_r;
-                                    let wrap_mode = if left_gap < 36.0 && right_gap < 36.0 {
+                                    let wrap_mode = if (cur_cols.len() > 1
+                                        && box_w >= col_w * 0.85)
+                                        || (left_gap < 36.0 && right_gap < 36.0)
+                                    {
                                         WrapMode::TopAndBottom
                                     } else {
                                         WrapMode::Square(WrapSide::BothSides)
@@ -1810,12 +2764,21 @@ pub fn paginate_document(
                         && prepared[b_idx..].iter().all(&is_pure_empty_para_block)
                         && !at_col_top
                         && cur_col_idx + 1 >= cols.len();
-                    let is_post_table_sec_break_empty = next_sec_is_page_break
-                        && prev_nonempty_is_table
-                        && rem_blocks <= 3
-                        && prepared[b_idx..].iter().all(&is_pure_empty_para_block)
-                        && !at_col_top
-                        && cur_col_idx + 1 >= cols.len();
+                    let next_sec_is_cont_after_table = doc
+                        .sections
+                        .get(sec_idx + 1)
+                        .is_some_and(|ns| {
+                            ns.break_kind == SectionBreakKind::Continuous
+                                && ns.cols_num <= 1
+                                && matches!(ns.blocks.first(), Some(BlockIR::Table(_)))
+                        });
+                    let is_post_table_sec_break_empty =
+                        (next_sec_is_page_break || next_sec_is_cont_after_table)
+                            && prev_nonempty_is_table
+                            && rem_blocks <= 3
+                            && prepared[b_idx..].iter().all(&is_pure_empty_para_block)
+                            && !at_col_top
+                            && cur_col_idx + 1 >= cols.len();
                     let next_is_bare_page_break = matches!(
                         prepared.get(b_idx + 1),
                         Some(PreparedBlock::Paragraph { ir: nir, lines: nlines, .. })
@@ -1858,12 +2821,14 @@ pub fn paginate_document(
                         || is_doc_end_compact_table_tail
                         || is_empty_cont_sec_before_page_break
                         || is_balanced_col_break_empty;
-                    let at_fresh_col_top_pre = at_col_top && (cur_y - body_top_y).abs() < 1.0;
+                    let at_fresh_col_top_pre =
+                        resume_tok_from_cp > 0 || (at_col_top && (cur_y - body_top_y).abs() < 1.0);
                     if !at_fresh_col_top_pre {
+                        let page_fn_bottom_y = body_bottom_y - fn_state.reserved_h;
                         let eff_bottom_y = col_region.effective_col_bottom_y(
                             cur_col_idx,
                             cols.len(),
-                            body_bottom_y - fn_state.reserved_h,
+                            page_fn_bottom_y,
                         );
                         let starts_with_bare_break = lines.first().is_some_and(|l| {
                             (l.ends_with_column_break
@@ -1877,6 +2842,7 @@ pub fn paginate_document(
                         };
                         let full_col_h = (body_bottom_y - body_top_y).max(48.0);
                         let rem_h = eff_bottom_y - (cur_y + gap);
+                        let rem_page_h = page_fn_bottom_y - (cur_y + gap);
                         // Under MS Word `widowControl` (ECMA-376 §17.3.1.44), a 2- or 3-line paragraph
                         // cannot be split without creating either an orphan (1+2) or a widow (2+1), so
                         // all 3 lines must remain together when moving across a page boundary —
@@ -1949,23 +2915,23 @@ pub fn paginate_document(
                         } else {
                             0.0
                         };
-                        let min_opening_h = if suppress_empty_break_mark || starts_with_bare_break {
+                        let min_opening_text_h = if suppress_empty_break_mark || starts_with_bare_break {
                             0.0
                         } else if lines.first().is_some_and(|l| l.ends_with_column_break || l.ends_with_page_break) {
-                            pbdr_top_ext + lines[0].visual_height_pt + opening_fn_extra
-                        } else if ir.widow_control && lines.len() == 3 {
-                            pbdr_top_ext + lines_visual_span(lines) + pbdr_bot_ext + opening_fn_extra
-                        } else if ir.widow_control && lines.len() == 2 {
-                            pbdr_top_ext + lines_visual_span(lines) + pbdr_bot_ext + opening_fn_extra
+                            pbdr_top_ext + lines[0].visual_height_pt
+                        } else if ir.widow_control && (lines.len() == 2 || lines.len() == 3) {
+                            pbdr_top_ext + lines_visual_span(lines) + pbdr_bot_ext
                         } else if ir.widow_control && lines.len() >= 4 {
-                            pbdr_top_ext + lines[0].height_pt + lines[1].visual_height_pt + opening_fn_extra
+                            pbdr_top_ext + lines[0].height_pt + lines[1].visual_height_pt
                         } else {
                             pbdr_top_ext
                                 + lines.first().map_or(0.0, |l| l.visual_height_pt)
-                                + opening_fn_extra
                                 + trailing_empty_fn_slot_extra
                         };
-                        if is_trailing_empty_para && min_opening_h > rem_h + 0.05 {
+                        let min_opening_h = min_opening_text_h + opening_fn_extra;
+                        let min_opening_overflows = min_opening_text_h > rem_h + 0.05
+                            || (opening_fn_extra > 0.0 && min_opening_h > rem_page_h + 0.05);
+                        if is_trailing_empty_para && min_opening_overflows {
                             if let Some(pg) = pages.last_mut() {
                                 let anchor_x = cols[cur_col_idx.min(cols.len() - 1)].0;
                                 let anchor_y = cur_y.min(body_bottom_y);
@@ -1986,26 +2952,27 @@ pub fn paginate_document(
                         let para_h_with_fn = para_h + para_fn_extra;
                         let need_keep_lines = !starts_with_bare_break
                             && ir.keep_lines
-                            && para_h_with_fn > rem_h + 0.05
+                            && (para_h > rem_h + 0.05
+                                || (para_fn_extra > 0.0 && para_h_with_fn > rem_page_h + 0.05))
                             && para_h_with_fn <= full_col_h;
                         let need_widow_open = !starts_with_bare_break
-                            && min_opening_h > rem_h + 0.05
+                            && min_opening_overflows
                             && min_opening_h <= full_col_h;
                         let para_has_page_break = lines.iter().any(|l| l.ends_with_page_break);
                         let need_keep_next = !starts_with_bare_break
                             && ir.keep_next
                             && !para_has_page_break
-                            && {
-                            let chain_h = required_keep_next_height(
+                            && keep_next_chain_requires_break(
                                 &prepared,
                                 b_idx,
+                                rem_h,
+                                full_col_h,
                                 &doc.settings,
                                 fn_state.reserved_h > 0.0,
                             );
-                            chain_h > rem_h + 0.05 && chain_h <= full_col_h
-                        };
 
-                        if need_keep_lines || need_widow_open || need_keep_next {
+                        let need_retro_page_defer = page_retro_defer_to_next_page.contains(&b_idx);
+                        if need_keep_lines || need_widow_open || need_keep_next || need_retro_page_defer {
                             let prev_pages_len = pages.len();
                             if at_col_top && col_region.top_y > body_top_y + 1.0 {
                                 cur_col_idx = cols.len().saturating_sub(1);
@@ -2026,14 +2993,60 @@ pub fn paginate_document(
                             );
                             if pages.len() > prev_pages_len {
                                 page_started_by_auto_overflow = true;
+                                if sec_has_page_wrap_frames {
+                                    let aborted_preseed = page_preseeded_frames
+                                        .last()
+                                        .is_some_and(|&(trig_b, _)| b_idx < trig_b);
+                                    if aborted_preseed {
+                                        next_b_idx = b_idx;
+                                        continue;
+                                    }
+                                    page_preseeded_frames.clear();
+                                    page_frame_retry_done.clear();
+                                    page_retro_defer_to_next_page.clear();
+                                    page_fixed_anchor_y.clear();
+                                    if let (Some(pg), Some(bind)) = (pages.last(), bindings.last()) {
+                                        page_cp = Some(PageFrameCheckpoint {
+                                            page_count: pages.len(),
+                                            start_b_idx: b_idx,
+                                            start_token: 0,
+                                            cur_col_idx,
+                                            cur_y,
+                                            body_top_y,
+                                            body_bottom_y,
+                                            at_col_top,
+                                            is_first_page_of_sec,
+                                            page_started_by_auto_overflow,
+                                            suppress_next_para_gap,
+                                            prev_meta: prev_meta.clone(),
+                                            col_region,
+                                            fn_state: fn_state.clone(),
+                                            live_balanced_page,
+                                            logical_page_counter,
+                                            ops_len: pg.ops.len(),
+                                            bg_ops_len: pg.bg_ops.len(),
+                                            fg_ops_len: pg.fg_ops.len(),
+                                            outlines_len: outlines.len(),
+                                            bind_content_bottom_y: bind.content_bottom_y,
+                                            line_num_next,
+                                            line_num_last_page_idx,
+                                            line_num_last_sec_idx,
+                                            page_exclusions: Vec::new(),
+                                            float_tbl_boxes_len: page_float_table_boxes.len(),
+                                            anchor_boxes_len: page_anchor_boxes.len(),
+                                        });
+                                    }
+                                }
                                 if can_live_balance && cur_col_idx == 0 && at_col_top {
                                     recompute_live_balance(
                                         &mut col_region,
                                         &mut live_balanced_page,
                                         b_idx,
                                         0,
+                                        body_top_y,
                                         body_bottom_y,
                                         fn_state.reserved_h,
+                                        sec_carried_after,
                                     );
                                 }
                             }
@@ -2041,7 +3054,27 @@ pub fn paginate_document(
                                 page_exclusions.clear();
                                 exclusions_page_count = pages.len();
                             }
-                            gap = 0.0;
+                            // If the opening paragraph of a new section (`b_idx == 0`) overflowed
+                            // onto a fresh page, MS Word preserves its `space_before` at page top.
+                            // Inside a mid-page continuous multi-column section, the opening block
+                            // of a subsequent column on the same page also collapses its explicit
+                            // `space_before` against the outgoing section's `space_after`.
+                            gap = if b_idx == 0 && pages.len() > prev_pages_len {
+                                compute_inter_block_gap(None, meta, &doc.settings, true, true)
+                            } else if pages.len() == prev_pages_len
+                                && cur_col_idx > 0
+                                && can_continue_on_same_page
+                                && !next_is_continuous
+                                && col_region.sec_page_idx == 0
+                                && cur_y > body_top_y + 1.0
+                                && !meta.before_auto
+                                && !meta.contextual_spacing
+                                && meta.space_before_pt > cont_mid_page_carried_after
+                            {
+                                (meta.space_before_pt.max(0.0) - cont_mid_page_carried_after).max(0.0)
+                            } else {
+                                0.0
+                            };
                             joins_prev_bdr = false;
                             pbdr_top_ext = para_border_top_extent(None, &ir.borders);
                         }
@@ -2080,6 +3113,7 @@ pub fn paginate_document(
                             })
                             .min(gap)
                     };
+                    let pre_gap_content_y = cur_y;
                     let mut para_box_top_y = cur_y + prev_after_used;
                     cur_y += gap;
 
@@ -2088,7 +3122,8 @@ pub fn paginate_document(
                     // before anchoring (for short/empty carriers or floats anchored at the top) or,
                     // for multi-line paragraphs whose opening lines fit before `offset_y_pt`, defer
                     // the overflowing float to the continuation page so text wraps naturally.
-                    let at_fresh_col_top_flt = at_col_top && (cur_y - body_top_y).abs() < 1.0;
+                    let at_fresh_col_top_flt =
+                        resume_tok_from_cp > 0 || (at_col_top && (cur_y - body_top_y).abs() < 1.0);
                     let mut deferred_ovf_imgs: Vec<usize> = Vec::new();
                     let mut deferred_ovf_tbs: Vec<usize> = Vec::new();
                     if !at_fresh_col_top_flt
@@ -2123,11 +3158,28 @@ pub fn paginate_document(
                             } else {
                                 cur_y
                             };
-                            let is_ovf = anc.wrap_mode != WrapMode::None
+                            let fits_clamped_below_para = anc.behind_doc
+                                && anc.offset_y_pt > 0.0
+                                && base_y + anc.height_pt <= eff_bottom_y + 1.0;
+                            let collides_existing_tb = anc.wrap_mode == WrapMode::TopAndBottom
+                                && matches!(anc.rel_v, AnchorRelV::Paragraph | AnchorRelV::Line)
+                                && anc.offset_y_pt >= 0.0
+                                && anc.height_pt <= (sec.page_height_pt - body_top_y).max(full_col_h)
+                                && page_exclusions.iter().any(|ex| {
+                                    ex.wrap_mode == WrapMode::TopAndBottom
+                                        && base_y + anc.offset_y_pt < ex.y_bottom_pt - 1.0
+                                        && base_y + anc.offset_y_pt + anc.height_pt
+                                            > ex.y_top_pt + 1.0
+                                        && ex.y_bottom_pt + anc.height_pt > eff_bottom_y + 1.0
+                                });
+                            let is_ovf = !fits_clamped_below_para
+                                && anc.wrap_mode != WrapMode::None
                                 && matches!(anc.rel_v, AnchorRelV::Paragraph | AnchorRelV::Line)
                                 && anc.offset_y_pt <= full_col_h * 0.45
-                                && anc.height_pt <= full_col_h
-                                && (base_y + anc.offset_y_pt + anc.height_pt > eff_bottom_y + 1.0);
+                                && (collides_existing_tb
+                                    || (anc.height_pt <= full_col_h
+                                        && (base_y + anc.offset_y_pt + anc.height_pt
+                                            > eff_bottom_y + 1.0)));
                             if is_ovf {
                                 ovf_img_idxs.push(idx);
                                 if anc.offset_y_pt <= 18.0 {
@@ -2192,6 +3244,92 @@ pub fn paginate_document(
                         }
                     }
 
+                    // Mid-paragraph anchor deferral: when a paragraph splits across pages and
+                    // an anchor (`<w:drawing>` / `<w:pict>`) resides in a run whose tokens fall
+                    // onto the continuation page, defer that anchor onto the continuation page
+                    // rather than drawing it onto the outgoing page.
+                    if resume_tok_from_cp == 0
+                        && !ir.inlines.is_empty()
+                        && lines.len() >= 2
+                        && (!ir.anchored_images.is_empty() || !ir.anchored_textboxes.is_empty())
+                    {
+                        let has_mid_para_anchor = ir.anchored_images.iter().enumerate().any(|(i, a)| {
+                            !a.after_page_break
+                                && a.anchor_inline_idx > 0
+                                && !deferred_ovf_imgs.contains(&i)
+                        }) || ir.anchored_textboxes.iter().enumerate().any(|(i, t)| {
+                            !t.after_page_break
+                                && t.anchor_inline_idx > 0
+                                && !deferred_ovf_tbs.contains(&i)
+                        });
+                        if has_mid_para_anchor {
+                            let eff_bot_mid = col_region.effective_col_bottom_y(
+                                cur_col_idx,
+                                cols.len(),
+                                body_bottom_y - fn_state.reserved_h,
+                            );
+                            let mut sim_col = cur_col_idx;
+                            let mut sim_y_mid = cur_y + pbdr_top_ext;
+                            let mut sim_at_top = at_col_top;
+                            let mut last_tok_on_page = 0usize;
+                            let mut splits_page = false;
+                            for ln in lines.iter() {
+                                if !sim_at_top
+                                    && sim_y_mid + ln.visual_height_pt > eff_bot_mid + 0.05
+                                {
+                                    if sim_col + 1 < cols.len() {
+                                        sim_col += 1;
+                                        sim_y_mid = col_region.top_y;
+                                    } else {
+                                        splits_page = true;
+                                        break;
+                                    }
+                                }
+                                sim_y_mid += ln.height_pt;
+                                sim_at_top = false;
+                                last_tok_on_page = ln.token_end;
+                            }
+                            if splits_page && last_tok_on_page > 0 {
+                                let tok_offsets = paragraph_inline_token_offsets(
+                                    ir,
+                                    primary_col_w,
+                                    &doc.settings,
+                                    pool,
+                                    math_measurer,
+                                    None,
+                                );
+                                for (i, a) in ir.anchored_images.iter().enumerate() {
+                                    if !a.after_page_break
+                                        && a.anchor_inline_idx > 0
+                                        && !deferred_ovf_imgs.contains(&i)
+                                    {
+                                        let atok = tok_offsets
+                                            .get(a.anchor_inline_idx)
+                                            .copied()
+                                            .unwrap_or(0);
+                                        if atok >= last_tok_on_page {
+                                            deferred_ovf_imgs.push(i);
+                                        }
+                                    }
+                                }
+                                for (i, t) in ir.anchored_textboxes.iter().enumerate() {
+                                    if !t.after_page_break
+                                        && t.anchor_inline_idx > 0
+                                        && !deferred_ovf_tbs.contains(&i)
+                                    {
+                                        let atok = tok_offsets
+                                            .get(t.anchor_inline_idx)
+                                            .copied()
+                                            .unwrap_or(0);
+                                        if atok >= last_tok_on_page {
+                                            deferred_ovf_tbs.push(i);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     cur_y += pbdr_top_ext;
                     let para_start_y = cur_y;
 
@@ -2205,8 +3343,9 @@ pub fn paginate_document(
                     let mut post_break_anchors_placed = !has_post_break_anchors;
                     let mut deferred_ovf_placed =
                         deferred_ovf_imgs.is_empty() && deferred_ovf_tbs.is_empty();
-                    if ir.anchored_images.iter().any(|a| !a.after_page_break)
-                        || ir.anchored_textboxes.iter().any(|t| !t.after_page_break)
+                    if resume_tok_from_cp == 0
+                        && (ir.anchored_images.iter().any(|a| !a.after_page_break)
+                            || ir.anchored_textboxes.iter().any(|t| !t.after_page_break))
                     {
                         let bind_ml = bindings.last().unwrap().margin_left_pt;
                         let bind_mr = bindings.last().unwrap().margin_right_pt;
@@ -2220,6 +3359,23 @@ pub fn paginate_document(
                                 tbs: &deferred_ovf_tbs,
                             }
                         };
+                        let (eff_anchor_box_top_y, eff_anchor_start_y, skip_dup_exclusions) =
+                            if let Some(&(fx_box, fx_start)) = page_fixed_anchor_y.get(&b_idx) {
+                                (fx_box, fx_start, true)
+                            } else {
+                                (para_box_top_y, para_start_y, false)
+                            };
+                        let mut dummy_exclusions = Vec::new();
+                        let ex_target: &mut Vec<FloatExclusion> = if skip_dup_exclusions {
+                            &mut dummy_exclusions
+                        } else {
+                            &mut page_exclusions
+                        };
+                        let is_even_mirrored = doc.settings.mirror_margins
+                            && bindings
+                                .last()
+                                .is_some_and(|b| b.logical_page_number.is_multiple_of(2));
+                        let cur_page_num = pages.len();
                         place_paragraph_anchors(
                             ir,
                             filter,
@@ -2228,16 +3384,129 @@ pub fn paginate_document(
                             bind_mr,
                             col_x,
                             col_w,
+                            is_even_mirrored,
                             body_top_y,
                             body_bottom_y,
-                            para_box_top_y,
-                            para_start_y,
+                            eff_anchor_box_top_y,
+                            eff_anchor_start_y,
+                            cur_page_num,
                             pages.last_mut().unwrap(),
-                            &mut page_exclusions,
+                            ex_target,
+                            &mut page_anchor_boxes,
                             &doc.settings,
                             pool,
                             math_measurer,
                         );
+                        if skip_dup_exclusions {
+                            for ex in dummy_exclusions {
+                                let already_seeded = page_preseeded_frames.iter().any(|&(tb, se)| {
+                                    tb == b_idx
+                                        && (se.x_left_pt - ex.x_left_pt).abs() < 0.5
+                                        && (se.x_right_pt - ex.x_right_pt).abs() < 0.5
+                                        && (se.y_top_pt - ex.y_top_pt).abs() < 0.5
+                                        && (se.y_bottom_pt - ex.y_bottom_pt).abs() < 0.5
+                                });
+                                if !already_seeded {
+                                    page_exclusions.push(ex);
+                                }
+                            }
+                        }
+                        // Two-pass retroactive float wrap: when a foreground wrapping anchor's
+                        // top clearance (`distT` or negative `offset_y`) intrudes upward into the
+                        // preceding paragraph on the same page (or a prior column in a multi-column
+                        // page), re-layout the page from its checkpoint with that exclusion
+                        // pre-seeded while pinning the anchor's vertical origin, matching MS Word.
+                        let has_fg_retro_anchor = ir.anchored_images.iter().any(|a| {
+                            !a.behind_doc
+                                && a.wrap_mode != WrapMode::None
+                                && (a.dist_top_pt > 0.5
+                                    || a.offset_y_pt < -0.5
+                                    || matches!(
+                                        a.rel_v,
+                                        AnchorRelV::Page | AnchorRelV::Margin | AnchorRelV::TopMargin
+                                    ))
+                        }) || ir.anchored_textboxes.iter().any(|t| {
+                            !t.behind_doc
+                                && t.wrap_mode != WrapMode::None
+                                && (t.dist_top_pt > 0.5
+                                    || t.offset_y_pt < -0.5
+                                    || matches!(
+                                        t.rel_v,
+                                        AnchorRelV::Page | AnchorRelV::Margin | AnchorRelV::TopMargin
+                                    ))
+                        });
+                        if !skip_dup_exclusions
+                            && has_fg_retro_anchor
+                            && sec_has_page_wrap_frames
+                            && !at_col_top
+                            && !page_frame_retry_done.contains(&b_idx)
+                            && page_preseeded_frames.len() < 3
+                            && page_exclusions.len() > pre_anchor_exclusions_len
+                            && prev_meta.as_ref().is_none_or(|pm| !pm.is_table)
+                        {
+                            let retro_ex: Vec<FloatExclusion> = page_exclusions
+                                [pre_anchor_exclusions_len..]
+                                .iter()
+                                .copied()
+                                .filter(|ex| {
+                                    ex.wrap_mode != WrapMode::None
+                                        && ex.x_right_pt > col_x + 2.0
+                                        && ex.x_left_pt < col_x + col_w - 2.0
+                                        && ex.y_bottom_pt > body_top_y + 1.0
+                                        && (ex.y_top_pt < pre_gap_content_y - 0.5
+                                            || (cur_col_idx > 0 && ex.x_left_pt < col_x - 2.0))
+                                })
+                                .collect();
+                            if !retro_ex.is_empty() {
+                                if let Some(cp) = page_cp.clone() {
+                                    if cp.page_count == pages.len() {
+                                        for ex in retro_ex {
+                                            page_preseeded_frames.push((b_idx, ex));
+                                        }
+                                        page_frame_retry_done.push(b_idx);
+                                        page_fixed_anchor_y
+                                            .insert(b_idx, (para_box_top_y, para_start_y));
+                                        if let Some(pg) = pages.last_mut() {
+                                            pg.ops.truncate(cp.ops_len);
+                                            pg.bg_ops.truncate(cp.bg_ops_len);
+                                            pg.fg_ops.truncate(cp.fg_ops_len);
+                                        }
+                                        if let Some(bind) = bindings.last_mut() {
+                                            bind.content_bottom_y = cp.bind_content_bottom_y;
+                                        }
+                                        outlines.truncate(cp.outlines_len);
+                                        cur_col_idx = cp.cur_col_idx;
+                                        cur_y = cp.cur_y;
+                                        body_top_y = cp.body_top_y;
+                                        body_bottom_y = cp.body_bottom_y;
+                                        at_col_top = cp.at_col_top;
+                                        is_first_page_of_sec = cp.is_first_page_of_sec;
+                                        page_started_by_auto_overflow =
+                                            cp.page_started_by_auto_overflow;
+                                        suppress_next_para_gap = cp.suppress_next_para_gap;
+                                        prev_meta = cp.prev_meta.clone();
+                                        col_region = cp.col_region;
+                                        fn_state = cp.fn_state.clone();
+                                        live_balanced_page = cp.live_balanced_page;
+                                        logical_page_counter = cp.logical_page_counter;
+                                        line_num_next = cp.line_num_next;
+                                        line_num_last_page_idx = cp.line_num_last_page_idx;
+                                        line_num_last_sec_idx = cp.line_num_last_sec_idx;
+                                        prev_body_frame = None;
+                                        page_exclusions = cp.page_exclusions.clone();
+                                        page_exclusions.extend(
+                                            page_preseeded_frames.iter().map(|(_, e)| *e),
+                                        );
+                                        page_float_table_boxes.truncate(cp.float_tbl_boxes_len);
+                                        page_anchor_boxes.truncate(cp.anchor_boxes_len);
+                                        exclusions_page_count = pages.len();
+                                        pending_resume_token = cp.start_token;
+                                        next_b_idx = cp.start_b_idx;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // Reflow paragraph lines when active page float exclusions intersect this column,
@@ -2301,12 +3570,13 @@ pub fn paginate_document(
                                 cols.len(),
                                 body_bottom_y - fn_state.reserved_h,
                             );
-                            let mut wlines = layout_paragraph_lines_with_floats(
+                            let mut wlines = layout_paragraph_lines_with_floats_from_token(
                                 eff_ir,
                                 col_x,
                                 col_w,
                                 cur_y,
                                 eff_bottom_y,
+                                resume_tok_from_cp,
                                 active_exclusions_for_para,
                                 &doc.settings,
                                 pool,
@@ -2314,7 +3584,8 @@ pub fn paginate_document(
                                 None,
                             );
                             let own_before = (gap - prev_after_used).max(0.0);
-                            if own_before > 0.05
+                            if resume_tok_from_cp == 0
+                                && own_before > 0.05
                                 && eff_ir.inlines.is_empty()
                                 && page_exclusions.len() > pre_anchor_exclusions_len
                                 && wlines.first().is_some_and(|l| l.y_skip_before_pt > 0.5)
@@ -2331,13 +3602,14 @@ pub fn paginate_document(
                                 }
                             }
                             (col_w, true, Some(wlines))
-                        } else if width_differs {
+                        } else if width_differs || resume_tok_from_cp > 0 {
                             (
                                 col_w,
                                 false,
-                                Some(layout_paragraph_lines(
+                                Some(layout_paragraph_lines_from_token(
                                     eff_ir,
                                     col_w,
+                                    resume_tok_from_cp,
                                     &doc.settings,
                                     pool,
                                     math_measurer,
@@ -2350,10 +3622,10 @@ pub fn paginate_document(
                     };
 
                     // Record PDF outline bookmark at the first line of heading paragraphs.
-                    let mut recorded_outline = false;
+                    let mut recorded_outline = resume_tok_from_cp > 0;
                     let mut lines_on_this_col = 0usize;
                     let mut seg_top_y = cur_y;
-                    let mut active_start_token = 0usize;
+                    let mut active_start_token = resume_tok_from_cp;
 
                     let mut l_idx = 0usize;
                     loop {
@@ -2384,10 +3656,11 @@ pub fn paginate_document(
                             fn_w_key,
                             &footnote_render_cache,
                         );
+                        let page_fn_bottom_y = body_bottom_y - fn_state.reserved_h;
                         let eff_bottom_y = col_region.effective_col_bottom_y(
                             cur_col_idx,
                             cols.len(),
-                            body_bottom_y - fn_state.reserved_h,
+                            page_fn_bottom_y,
                         );
                         let line_y_with_skip = cur_y + line.y_skip_before_pt;
 
@@ -2413,19 +3686,68 @@ pub fn paginate_document(
                         } else {
                             delta_fn_h
                         };
+                        let cur_fits_col_and_fn = line_y_with_skip + line.visual_height_pt <= eff_bottom_y + 0.05
+                            && (delta_fn_h <= 0.0
+                                || line_y_with_skip + line.visual_height_pt + delta_fn_h
+                                    <= page_fn_bottom_y + 0.05);
                         let widow_push = ir.widow_control
                             && total_lines >= 4
                             && lines_on_this_col >= 1
                             && l_idx + 2 == total_lines
-                            && (line_y_with_skip + line.visual_height_pt + delta_fn_h <= eff_bottom_y + 0.05)
+                            && cur_fits_col_and_fn
                             && next_line_opt.as_ref().is_some_and(|nl| {
-                                line_y_with_skip
-                                    + line.height_pt
-                                    + nl.y_skip_before_pt
-                                    + nl.visual_height_pt
-                                    + next_delta_fn_h
-                                    > eff_bottom_y + 0.05
+                                let nl_y = line_y_with_skip + line.height_pt + nl.y_skip_before_pt;
+                                nl_y + nl.visual_height_pt > eff_bottom_y + 0.05
+                                    || (next_delta_fn_h > 0.0
+                                        && nl_y + nl.visual_height_pt + next_delta_fn_h
+                                            > page_fn_bottom_y + 0.05)
                             });
+
+                        let kn_tail_n = if ir.widow_control { 2 } else { 1 };
+                        let keep_next_tail_push = doc.settings.compatibility_mode >= 15
+                            && ir.keep_next
+                            && !ir.keep_lines
+                            && b_idx + 1 < prepared.len()
+                            && total_lines >= kn_tail_n * 2
+                            && lines_on_this_col >= kn_tail_n
+                            && l_idx + kn_tail_n == total_lines
+                            && cur_fits_col_and_fn
+                            && {
+                                let active_lines: &[LaidOutLine] = wrapped_lines_storage
+                                    .as_deref()
+                                    .unwrap_or(lines.as_slice());
+                                if active_lines.iter().any(|l| l.ends_with_page_break) {
+                                    false
+                                } else {
+                                    let tail_sum_h: f64 = active_lines[l_idx..]
+                                        .iter()
+                                        .map(|tl| tl.height_pt + tl.y_skip_before_pt)
+                                        .sum();
+                                    let next_meta = match &prepared[b_idx + 1] {
+                                        PreparedBlock::Paragraph { meta: nm, .. }
+                                        | PreparedBlock::Table { meta: nm, .. } => nm,
+                                    };
+                                    let next_gap = compute_inter_block_gap(
+                                        Some(meta),
+                                        next_meta,
+                                        &doc.settings,
+                                        false,
+                                        false,
+                                    );
+                                    let tail_and_gap = tail_sum_h + pbdr_bot_ext + next_gap;
+                                    let rem_after_tail = eff_bottom_y - (cur_y + tail_and_gap);
+                                    let full_col_h = (body_bottom_y - body_top_y).max(48.0);
+                                    let next_budget = (full_col_h - tail_and_gap).max(0.0);
+                                    keep_next_chain_requires_break(
+                                        &prepared,
+                                        b_idx + 1,
+                                        rem_after_tail,
+                                        next_budget,
+                                        &doc.settings,
+                                        fn_state.reserved_h > 0.0,
+                                    )
+                                }
+                            };
 
                         let at_fresh_col_top = at_col_top && (cur_y - body_top_y).abs() < 1.0;
                         let is_empty_anchor_carrier_at_page_top = at_col_top
@@ -2444,12 +3766,27 @@ pub fn paginate_document(
                         } else if (fn_state.reserved_h > 0.0 || delta_fn_h > 0.0)
                             && matches!(ir.line_spacing, LineSpacingRule::Auto(m) if m >= 1.45)
                         {
-                            // Above a footnote separator on the same page, MS Word reserves the
-                            // full proportional line advance rather than clipping trailing leading
-                            // into the separator clearance.
-                            line.height_pt
+                            // Above a footnote separator on the same page, Word 2013+ (`compat >= 15`)
+                            // reserves the full proportional line advance, whereas Word <= 2010
+                            // (`compat <= 14`) reserves up to ~1.55x proportional advance into the
+                            // separator clearance.
+                            if doc.settings.compatibility_mode <= 14 {
+                                let extra = (line.height_pt - line.visual_height_pt).max(0.0);
+                                line.visual_height_pt + extra.min(line.visual_height_pt * 0.55)
+                            } else {
+                                line.height_pt
+                            }
                         } else {
                             line.visual_height_pt
+                        };
+                        let eff_line_vis_h = if doc.settings.suppress_bottom_spacing
+                            && ir.endnote_separator.is_none()
+                            && line.bot_extra_lead_pt > 0.05
+                            && eff_line_vis_h > 1.0
+                        {
+                            (eff_line_vis_h - line.bot_extra_lead_pt).max(1.0)
+                        } else {
+                            eff_line_vis_h
                         };
                         let min_splittable_fn_h = if delta_fn_h > 0.0 {
                             fn_state.measure_splittable_min_delta(
@@ -2461,15 +3798,19 @@ pub fn paginate_document(
                             None
                         };
                         let fn_split_fits = min_splittable_fn_h.is_some_and(|min_h| {
-                            line_y_with_skip + line.height_pt + min_h <= eff_bottom_y + 0.05
+                            line_y_with_skip + line.height_pt + min_h <= page_fn_bottom_y + 0.05
                         });
+                        let col_overflow = line_y_with_skip + eff_line_vis_h > eff_bottom_y + 0.05;
+                        let page_fn_overflow = delta_fn_h > 0.0
+                            && (line_y_with_skip + eff_line_vis_h + delta_fn_h
+                                > page_fn_bottom_y + 0.05)
+                            && !fn_split_fits;
                         let overflows = !is_bare_col_brk
                             && !is_empty_anchor_carrier_at_page_top
                             && (!at_fresh_col_top || line.y_skip_before_pt > 0.5)
-                            && (line_y_with_skip + eff_line_vis_h + delta_fn_h > eff_bottom_y + 0.05)
-                            && !fn_split_fits;
+                            && (col_overflow || page_fn_overflow);
 
-                        if overflows || widow_push {
+                        if overflows || widow_push || keep_next_tail_push {
                             if overflows && is_trailing_empty_para && lines_on_this_col == 0 {
                                 break;
                             }
@@ -2529,6 +3870,49 @@ pub fn paginate_document(
                             );
                             if pages.len() > prev_pages_len {
                                 page_started_by_auto_overflow = true;
+                                if sec_has_page_wrap_frames {
+                                    let aborted_preseed = page_preseeded_frames
+                                        .last()
+                                        .is_some_and(|&(trig_b, _)| b_idx < trig_b);
+                                    if aborted_preseed {
+                                        break;
+                                    }
+                                    page_preseeded_frames.clear();
+                                    page_frame_retry_done.clear();
+                                    page_retro_defer_to_next_page.clear();
+                                    page_fixed_anchor_y.clear();
+                                    if let (Some(pg), Some(bind)) = (pages.last(), bindings.last()) {
+                                        page_cp = Some(PageFrameCheckpoint {
+                                            page_count: pages.len(),
+                                            start_b_idx: b_idx,
+                                            start_token: prev_token_end,
+                                            cur_col_idx,
+                                            cur_y,
+                                            body_top_y,
+                                            body_bottom_y,
+                                            at_col_top,
+                                            is_first_page_of_sec,
+                                            page_started_by_auto_overflow,
+                                            suppress_next_para_gap,
+                                            prev_meta: prev_meta.clone(),
+                                            col_region,
+                                            fn_state: fn_state.clone(),
+                                            live_balanced_page,
+                                            logical_page_counter,
+                                            ops_len: pg.ops.len(),
+                                            bg_ops_len: pg.bg_ops.len(),
+                                            fg_ops_len: pg.fg_ops.len(),
+                                            outlines_len: outlines.len(),
+                                            bind_content_bottom_y: bind.content_bottom_y,
+                                            line_num_next,
+                                            line_num_last_page_idx,
+                                            line_num_last_sec_idx,
+                                            page_exclusions: Vec::new(),
+                                            float_tbl_boxes_len: page_float_table_boxes.len(),
+                                            anchor_boxes_len: page_anchor_boxes.len(),
+                                        });
+                                    }
+                                }
                                 if can_live_balance && cur_col_idx == 0 && at_col_top {
                                     let sub_for_live = if prev_token_end == 0 {
                                         0
@@ -2551,8 +3935,10 @@ pub fn paginate_document(
                                         &mut live_balanced_page,
                                         b_idx,
                                         sub_for_live,
+                                        body_top_y,
                                         body_bottom_y,
                                         fn_state.reserved_h,
+                                        sec_carried_after,
                                     );
                                 }
                             }
@@ -2570,6 +3956,11 @@ pub fn paginate_document(
                             let new_cols = compute_section_columns(sec, bind_ml, bind_mr);
                             let (new_col_x, new_col_w) = new_cols[cur_col_idx.min(new_cols.len() - 1)];
                             if !deferred_ovf_placed && pages.len() > prev_pages_len {
+                                let is_even_mirrored = doc.settings.mirror_margins
+                                    && bindings
+                                        .last()
+                                        .is_some_and(|b| b.logical_page_number.is_multiple_of(2));
+                                let cur_page_num = pages.len();
                                 place_paragraph_anchors(
                                     ir,
                                     AnchorFilter::OnlyOverflow {
@@ -2581,12 +3972,15 @@ pub fn paginate_document(
                                     bind_mr,
                                     new_col_x,
                                     new_col_w,
+                                    is_even_mirrored,
                                     body_top_y,
                                     body_bottom_y,
                                     cur_y,
                                     cur_y,
+                                    cur_page_num,
                                     pages.last_mut().unwrap(),
                                     &mut page_exclusions,
+                                    &mut page_anchor_boxes,
                                     &doc.settings,
                                     pool,
                                     math_measurer,
@@ -2652,7 +4046,7 @@ pub fn paginate_document(
                                 continue;
                             }
                         } else if line.y_skip_before_pt > 0.0 {
-                            let extra_lead = if line.items.is_empty() {
+                            let extra_lead = if line.items.is_empty() || line.y_skip_from_clear_break {
                                 0.0
                             } else {
                                 (line.height_pt - line.visual_height_pt).max(0.0)
@@ -2663,8 +4057,41 @@ pub fn paginate_document(
                             }
                         }
 
-                        let commit_avail_fn =
-                            (body_bottom_y - fn_state.reserved_h - (cur_y + line.height_pt)).max(0.0);
+                        let mut para_tail_reserve = 0.0f64;
+                        if !line.referenced_footnotes.is_empty() {
+                            let active_lines: &[LaidOutLine] = wrapped_lines_storage
+                                .as_deref()
+                                .unwrap_or(lines.as_slice());
+                            let rem_lines = active_lines.len().saturating_sub(l_idx + 1);
+                            if (1..=2).contains(&rem_lines) {
+                                let rem_h: f64 = active_lines[l_idx + 1..]
+                                    .iter()
+                                    .map(|rl| rl.height_pt + rl.y_skip_before_pt)
+                                    .sum();
+                                let full_need = fn_state.measure_new_delta(
+                                    &line.referenced_footnotes,
+                                    fn_w_key,
+                                    &footnote_render_cache,
+                                );
+                                let min_need = fn_state
+                                    .measure_splittable_min_delta(
+                                        &line.referenced_footnotes,
+                                        fn_w_key,
+                                        &footnote_render_cache,
+                                    )
+                                    .unwrap_or(full_need);
+                                let avail_after_tail = body_bottom_y
+                                    - fn_state.reserved_h
+                                    - (cur_y + line.height_pt + rem_h);
+                                if avail_after_tail >= min_need - 0.05 {
+                                    para_tail_reserve = rem_h;
+                                }
+                            }
+                        }
+                        let commit_avail_fn = (body_bottom_y
+                            - fn_state.reserved_h
+                            - (cur_y + line.height_pt + para_tail_reserve))
+                            .max(0.0);
                         let should_split_fn = !line.referenced_footnotes.is_empty()
                             && fn_state
                                 .measure_splittable_min_delta(
@@ -2758,6 +4185,18 @@ pub fn paginate_document(
                             }
                         }
 
+                        let suppress_top_trim = if doc.settings.suppress_top_spacing
+                            && at_col_top
+                            && (cur_y - body_top_y).abs() < 1.0
+                            && !is_bare_col_brk
+                            && ir.endnote_separator.is_none()
+                            && line.top_extra_lead_pt > 0.05
+                        {
+                            line.top_extra_lead_pt
+                        } else {
+                            0.0
+                        };
+
                         if let Some((half_slot, sep_bidi)) = ir.endnote_separator {
                             let rule_w = 144.0_f64.min(col_w);
                             let rx1 = if sep_bidi {
@@ -2817,7 +4256,7 @@ pub fn paginate_document(
                                 &mut pages.last_mut().unwrap().ops,
                                 &line,
                                 col_x,
-                                cur_y,
+                                cur_y - suppress_top_trim,
                                 &doc.settings,
                                 pool,
                                 math_measurer,
@@ -2910,10 +4349,14 @@ pub fn paginate_document(
                         let is_bare_column_break =
                             line.ends_with_column_break && line_is_visually_empty(&line);
                         if !is_bare_column_break {
-                            cur_y += line.height_pt;
+                            cur_y += (line.height_pt - suppress_top_trim).max(1.0);
                             at_col_top = false;
+                            is_first_page_of_sec = false;
                             lines_on_this_col += 1;
                             col_region.record_y(cur_col_idx, cur_y);
+                            if let Some(bind) = bindings.last_mut() {
+                                bind.content_bottom_y = bind.content_bottom_y.max(cur_y);
+                            }
                         }
 
                         if line.ends_with_page_break {
@@ -2948,26 +4391,23 @@ pub fn paginate_document(
                             if absorbed_by_next_section || absorbed_by_doc_end {
                                 break;
                             }
-                            if let (Some(pg), Some(bind)) = (pages.last_mut(), bindings.last()) {
+                            if let (Some(pg), Some(bind)) = (pages.last_mut(), bindings.last_mut()) {
+                                bind.content_bottom_y = bind.content_bottom_y.max(col_region.max_y);
                                 col_region.emit_separators_if_needed(pg, sec, bind);
                             }
-                            fn_state.flush(&mut pages, &bindings, body_bottom_y);
-    while !fn_state.entries.is_empty() {
-        if let Some(last_sec) = doc.sections.last() {
-            let last_sec_idx = doc.sections.len() - 1;
-            let (_, bb) = start_new_page(
-                &mut pages,
-                &mut bindings,
-                last_sec,
-                last_sec_idx,
-                false,
-                &mut logical_page_counter,
-            );
-            fn_state.flush(&mut pages, &bindings, bb);
-        } else {
-            break;
-        }
-    }
+                            fn_state.flush(&mut pages, &mut bindings, body_bottom_y);
+                            while !fn_state.entries.is_empty() {
+                                let (_, bb) = start_new_page(
+                                    &mut pages,
+                                    &mut bindings,
+                                    sec,
+                                    sec_idx,
+                                    false,
+                                    &mut logical_page_counter,
+                                );
+                                fn_state.sync_page_layout(bindings.last());
+                                fn_state.flush(&mut pages, &mut bindings, bb);
+                            }
                             let is_first = is_first_page_of_sec;
                             is_first_page_of_sec = false;
                             let (bt, bb) = start_new_page(
@@ -2978,6 +4418,7 @@ pub fn paginate_document(
                                 is_first,
                                 &mut logical_page_counter,
                             );
+                            fn_state.sync_page_layout(bindings.last());
                             body_top_y = bt;
                             body_bottom_y = bb;
                             cur_col_idx = 0;
@@ -3013,6 +4454,11 @@ pub fn paginate_document(
                                 let bind_mr = bindings.last().unwrap().margin_right_pt;
                                 let new_cols = compute_section_columns(sec, bind_ml, bind_mr);
                                 let (new_col_x, new_col_w) = new_cols[cur_col_idx.min(new_cols.len() - 1)];
+                                let is_even_mirrored = doc.settings.mirror_margins
+                                    && bindings
+                                        .last()
+                                        .is_some_and(|b| b.logical_page_number.is_multiple_of(2));
+                                let cur_page_num = pages.len();
                                 place_paragraph_anchors(
                                     ir,
                                     AnchorFilter::ByBreak(true),
@@ -3021,12 +4467,15 @@ pub fn paginate_document(
                                     bind_mr,
                                     new_col_x,
                                     new_col_w,
+                                    is_even_mirrored,
                                     body_top_y,
                                     body_bottom_y,
                                     cur_y,
                                     cur_y,
+                                    cur_page_num,
                                     pages.last_mut().unwrap(),
                                     &mut page_exclusions,
+                                    &mut page_anchor_boxes,
                                     &doc.settings,
                                     pool,
                                     math_measurer,
@@ -3111,6 +4560,19 @@ pub fn paginate_document(
                                 exclusions_page_count = pages.len();
                             }
                             lines_on_this_col = 0;
+                            // When a paragraph opens with a bare `<w:br w:type="column"/>` followed
+                            // by content in the same paragraph, MS Word applies the paragraph's
+                            // `space_before` at the top of the newly opened column on the same page
+                            // (while suppressing it when the break advances onto a fresh page).
+                            if l_idx == 0
+                                && line_is_visually_empty(&line)
+                                && l_idx + 1 < total_lines
+                                && cur_col_idx > 0
+                                && ir.space_before_pt > 0.0
+                                && !ir.before_auto
+                            {
+                                cur_y += ir.space_before_pt;
+                            }
                             seg_top_y = cur_y;
                             if l_idx + 1 < total_lines {
                                 let remaining_has_content = wrapped_lines_storage
@@ -3182,6 +4644,11 @@ pub fn paginate_document(
                         let bind_mr = bindings.last().unwrap().margin_right_pt;
                         let cur_cols = compute_section_columns(sec, bind_ml, bind_mr);
                         let (col_x, col_w) = cur_cols[cur_col_idx.min(cur_cols.len() - 1)];
+                        let is_even_mirrored = doc.settings.mirror_margins
+                            && bindings
+                                .last()
+                                .is_some_and(|b| b.logical_page_number.is_multiple_of(2));
+                        let cur_page_num = pages.len();
                         place_paragraph_anchors(
                             ir,
                             AnchorFilter::OnlyOverflow {
@@ -3193,12 +4660,15 @@ pub fn paginate_document(
                             bind_mr,
                             col_x,
                             col_w,
+                            is_even_mirrored,
                             body_top_y,
                             body_bottom_y,
                             para_box_top_y,
                             para_start_y,
+                            cur_page_num,
                             pages.last_mut().unwrap(),
                             &mut page_exclusions,
+                            &mut page_anchor_boxes,
                             &doc.settings,
                             pool,
                             math_measurer,
@@ -3238,7 +4708,26 @@ pub fn paginate_document(
                     }
 
                     if lines_on_this_col > 0 {
-                        col_region.record_y_with_after(cur_col_idx, cur_y, meta.space_after_pt);
+                        let suppressed_after = prepared.get(b_idx + 1).is_some_and(|nb| match nb {
+                            PreparedBlock::Paragraph { meta: nm, .. } => {
+                                let same_ctx_style = meta.contextual_spacing
+                                    && meta.style_id.is_some()
+                                    && nm.style_id == meta.style_id;
+                                let same_list_auto = !doc.settings.dont_use_html_autospacing
+                                    && meta.after_auto
+                                    && nm.before_auto
+                                    && meta.num_id.is_some()
+                                    && nm.num_id == meta.num_id;
+                                same_ctx_style || same_list_auto
+                            }
+                            _ => false,
+                        });
+                        let eff_after = if suppressed_after {
+                            0.0
+                        } else {
+                            meta.space_after_pt
+                        };
+                        col_region.record_y_with_after(cur_col_idx, cur_y, eff_after);
                     }
                     prev_meta = Some(meta.clone());
                 }
@@ -3293,6 +4782,10 @@ pub fn paginate_document(
                         } else {
                             active_table.table_x_offset
                         });
+                        let is_even_mirrored = doc.settings.mirror_margins
+                            && bindings
+                                .last()
+                                .is_some_and(|b| b.logical_page_number.is_multiple_of(2));
                         let tx_pre = resolve_anchor_x(
                             fp.horz_anchor,
                             fp_offset_x,
@@ -3303,6 +4796,7 @@ pub fn paginate_document(
                             bind_mr,
                             col_x,
                             col_w,
+                            is_even_mirrored,
                         );
                         let left_space_pre = (tx_pre - fp.left_from_text_pt) - col_x;
                         let right_space_pre =
@@ -3327,7 +4821,7 @@ pub fn paginate_document(
                         } else {
                             0.0
                         };
-                        let tbl_anchor_y = cur_y + prev_gap;
+                        let mut tbl_anchor_y = cur_y + prev_gap;
                         let ty_pre = resolve_anchor_y(
                             fp.vert_anchor,
                             fp.tblp_y_pt.unwrap_or(0.0),
@@ -3390,6 +4884,7 @@ pub fn paginate_document(
                                     exclusions_page_count = pages.len();
                                 }
                                 if !defer_page_float_past_text {
+                                    tbl_anchor_y = cur_y;
                                     ty = cur_y + fp.tblp_y_pt.unwrap_or(0.0);
                                 }
                             }
@@ -3398,6 +4893,10 @@ pub fn paginate_document(
                             let bind_mr = bindings.last().unwrap().margin_right_pt;
                             let cur_cols = compute_section_columns(sec, bind_ml, bind_mr);
                             let (col_x, col_w) = cur_cols[cur_col_idx.min(cur_cols.len() - 1)];
+                            let is_even_mirrored = doc.settings.mirror_margins
+                                && bindings
+                                    .last()
+                                    .is_some_and(|b| b.logical_page_number.is_multiple_of(2));
                             let tx = resolve_anchor_x(
                                 fp.horz_anchor,
                                 fp_offset_x,
@@ -3408,7 +4907,37 @@ pub fn paginate_document(
                                 bind_mr,
                                 col_x,
                                 col_w,
+                                is_even_mirrored,
                             );
+                            // ECMA-376 §17.4.55: `<w:tblOverlap w:val="never"/>` pushes an
+                            // overlapping floating table downward below any colliding floating
+                            // table already placed on the same page.
+                            let cur_pg_for_tbl = pages.len();
+                            for _ in 0..8 {
+                                let mut pushed = false;
+                                let tbl_x1 = tx + active_table.total_width_pt;
+                                let tbl_y1 = ty + active_table.total_height_pt;
+                                for &(bp, bx0, by0, bx1, by1, b_ov) in &page_float_table_boxes {
+                                    if bp != cur_pg_for_tbl {
+                                        continue;
+                                    }
+                                    if fp.allow_overlap && b_ov {
+                                        continue;
+                                    }
+                                    if tx < bx1 - 0.5
+                                        && tbl_x1 > bx0 + 0.5
+                                        && ty < by1 - 0.5
+                                        && tbl_y1 > by0 + 0.5
+                                    {
+                                        ty = by1 + fp.top_from_text_pt;
+                                        pushed = true;
+                                        break;
+                                    }
+                                }
+                                if !pushed {
+                                    break;
+                                }
+                            }
 
                             let (top_ext, bot_ext) = if active_table.cell_spacing_pt == 0.0 {
                                 let te = active_table
@@ -3474,6 +5003,18 @@ pub fn paginate_document(
                                 y_bottom_pt: ex_b,
                                 wrap_mode,
                             });
+                            page_float_table_boxes.push((
+                                pages.len(),
+                                tx,
+                                draw_ty,
+                                tx + active_table.total_width_pt,
+                                draw_ty + active_table.total_height_pt + bot_ext + fp.bottom_from_text_pt,
+                                fp.allow_overlap,
+                            ));
+                            let keep_prev_para_gap = wrap_mode != WrapMode::TopAndBottom
+                                && fp.y_spec.is_none()
+                                && matches!(fp.vert_anchor, AnchorRelV::Paragraph | AnchorRelV::Line)
+                                && ty <= tbl_anchor_y + 1.0;
                             if wrap_mode == WrapMode::TopAndBottom
                                 && matches!(fp.vert_anchor, AnchorRelV::Paragraph | AnchorRelV::Line)
                                 && ty <= tbl_anchor_y + 12.0
@@ -3484,6 +5025,9 @@ pub fn paginate_document(
                                 prev_meta = Some(meta.clone());
                             } else if fp.y_spec == Some(CellVAlign::Bottom) {
                                 col_region.record_y(cur_col_idx, ex_b.min(body_bottom_y));
+                                prev_meta = Some(meta.clone());
+                            } else if !keep_prev_para_gap {
+                                prev_meta = Some(meta.clone());
                             }
                             continue;
                         } else {
@@ -3511,6 +5055,10 @@ pub fn paginate_document(
                                 let bind_mr = bindings.last().unwrap().margin_right_pt;
                                 let cur_cols = compute_section_columns(sec, bind_ml, bind_mr);
                                 let (col_x, col_w) = cur_cols[cur_col_idx.min(cur_cols.len() - 1)];
+                                let is_even_mirrored = doc.settings.mirror_margins
+                                    && bindings
+                                        .last()
+                                        .is_some_and(|b| b.logical_page_number.is_multiple_of(2));
                                 let tx = resolve_anchor_x(
                                     fp.horz_anchor,
                                     fp_offset_x,
@@ -3521,6 +5069,7 @@ pub fn paginate_document(
                                     bind_mr,
                                     col_x,
                                     col_w,
+                                    is_even_mirrored,
                                 );
                                 let frag_row_bar_x =
                                     Some(bind_ml - (bind_ml * 0.5).clamp(8.0, 42.0));
@@ -3629,6 +5178,10 @@ pub fn paginate_document(
                             let bind_mr = bindings.last().unwrap().margin_right_pt;
                             let cur_cols = compute_section_columns(sec, bind_ml, bind_mr);
                             let (col_x, col_w) = cur_cols[cur_col_idx.min(cur_cols.len() - 1)];
+                            let is_even_mirrored = doc.settings.mirror_margins
+                                && bindings
+                                    .last()
+                                    .is_some_and(|b| b.logical_page_number.is_multiple_of(2));
                             let tx = resolve_anchor_x(
                                 fp.horz_anchor,
                                 fp_offset_x,
@@ -3639,6 +5192,7 @@ pub fn paginate_document(
                                 bind_mr,
                                 col_x,
                                 col_w,
+                                is_even_mirrored,
                             );
                             let mut shifted = active_table.clone();
                             shifted.table_x_offset = tx - col_x;
@@ -3712,7 +5266,8 @@ pub fn paginate_document(
                                         && next_ir.list_marker.is_none()
                                         && next_ir.inlines.iter().all(|inl| matches!(
                                             inl,
-                                            InlineIR::Text(tr) if tr.text.trim().is_empty()
+                                            InlineIR::Text(tr) | InlineIR::BorderedText { run: tr, .. }
+                                                if tr.text.trim().is_empty()
                                         ))
                             );
                             if !is_full_width_flow_tbl
@@ -3797,6 +5352,7 @@ pub fn paginate_document(
                                 ir: next_ir,
                                 lines: next_lines,
                                 meta: next_meta,
+                                ..
                             }) if !next_ir.page_break_before
                                 && next_ir.frame_pr.is_none()
                                 && !next_lines.is_empty() =>
@@ -3884,6 +5440,10 @@ pub fn paginate_document(
                         &start_new_page,
                     );
                     col_region.record_y(cur_col_idx, cur_y);
+                    is_first_page_of_sec = false;
+                    if let Some(bind) = bindings.last_mut() {
+                        bind.content_bottom_y = bind.content_bottom_y.max(cur_y);
+                    }
 
                     prev_meta = Some(meta.clone());
                 }
@@ -3896,21 +5456,61 @@ pub fn paginate_document(
             let after_pt = prev_meta.as_ref().map_or(0.0, |pm| pm.space_after_pt);
             col_region.record_y_with_after(cur_col_idx, cur_y, after_pt);
         }
-        if let (Some(pg), Some(bind)) = (pages.last_mut(), bindings.last()) {
+        if let (Some(pg), Some(bind)) = (pages.last_mut(), bindings.last_mut()) {
+            bind.content_bottom_y = bind.content_bottom_y.max(col_region.max_y);
             col_region.emit_separators_if_needed(pg, sec, bind);
         }
         cur_y = col_region.max_y.max(cur_y);
+        // ECMA-376 §17.4.38: MS Word always terminates `w:body` with a mandatory trailing
+        // paragraph after a body-final `<w:tbl>`. When the table fills the final page down to
+        // within one default line slot of the bottom margin, that trailing paragraph wraps onto
+        // an additional empty final page.
+        if sec_idx + 1 == doc.sections.len()
+            && !at_col_top
+            && cur_col_idx + 1 >= cols.len()
+            && matches!(
+                prepared.last(),
+                Some(PreparedBlock::Table { table, .. }) if table.floating.is_none()
+            )
+        {
+            let fm = crate::metrics::get_font_metrics(
+                Some(doc.default_body_font.as_str()),
+                false,
+                false,
+            );
+            let tail_para_h = (fm.word_single_ratio * 11.0).max(11.0);
+            let page_limit_y = body_bottom_y - fn_state.reserved_h;
+            if cur_y + tail_para_h > page_limit_y + 0.05 {
+                fn_state.flush(&mut pages, &mut bindings, body_bottom_y);
+                let (nt, nb) = start_new_page(
+                    &mut pages,
+                    &mut bindings,
+                    sec,
+                    sec_idx,
+                    false,
+                    &mut logical_page_counter,
+                );
+                fn_state.sync_page_layout(bindings.last());
+                body_top_y = nt;
+                body_bottom_y = nb;
+                cur_y = nt;
+                at_col_top = true;
+            }
+        }
+        prev_sec_cols_len = cols.len();
+        prev_col_region_top_y = col_region.top_y;
         carried_sec_after_pt = if next_is_continuous {
             (col_region.max_y_with_after - cur_y).max(0.0)
+        } else if sec.ended_with_empty_sect_carrier {
+            sec.trailing_carrier_after_pt
         } else {
             prev_meta
                 .as_ref()
                 .filter(|pm| !pm.is_table)
                 .map_or(0.0, |pm| pm.space_after_pt.max(0.0))
-                .max(sec.trailing_carrier_after_pt)
         };
     }
-    fn_state.flush(&mut pages, &bindings, body_bottom_y);
+    fn_state.flush(&mut pages, &mut bindings, body_bottom_y);
     while !fn_state.entries.is_empty() {
         if let Some(last_sec) = doc.sections.last() {
             let last_sec_idx = doc.sections.len() - 1;
@@ -3922,7 +5522,8 @@ pub fn paginate_document(
                 false,
                 &mut logical_page_counter,
             );
-            fn_state.flush(&mut pages, &bindings, bb);
+            fn_state.sync_page_layout(bindings.last());
+            fn_state.flush(&mut pages, &mut bindings, bb);
         } else {
             break;
         }
@@ -3976,104 +5577,213 @@ pub fn paginate_document(
         }
     }
 
-    // Finalize headers and footers on every physical page with exact `(page_number, total_pages)`.
+    // Apply section vertical alignment (`<w:vAlign w:val="center|bottom|both"/>`) to body flow
+    // operations BEFORE running headers and footers are prepended onto each physical page.
+    for (page_idx, page) in pages.iter_mut().enumerate() {
+        let bind = &bindings[page_idx];
+        if bind.v_align == SectionVAlign::Top
+            || bind.suppress_hf
+            || bind.has_continuous_continuation
+            || page.ops.is_empty()
+        {
+            continue;
+        }
+        let body_ops_end = bind.ops_before_fn_len.unwrap_or(page.ops.len()).min(page.ops.len());
+        if body_ops_end == 0 {
+            continue;
+        }
+        let avail_bottom = (bind.body_bottom_y - bind.fn_reserved_on_page).max(bind.body_top_y);
+        let content_end = bind.content_bottom_y;
+        let slack = (avail_bottom - content_end).max(0.0);
+        if slack <= 0.5 || content_end <= bind.body_top_y + 0.5 {
+            continue;
+        }
+        match bind.v_align {
+            SectionVAlign::Top => {}
+            SectionVAlign::Bottom => {
+                let shifted = translate_cmds(&page.ops[..body_ops_end], 0.0, slack);
+                page.ops[..body_ops_end].clone_from_slice(&shifted);
+            }
+            SectionVAlign::Center => {
+                let shifted = translate_cmds(&page.ops[..body_ops_end], 0.0, slack * 0.5);
+                page.ops[..body_ops_end].clone_from_slice(&shifted);
+            }
+            SectionVAlign::Both => {
+                // Distribute vertical slack smoothly across distinct Y bands of body commands.
+                let mut band_ys: Vec<f64> = Vec::new();
+                for cmd in &page.ops[..body_ops_end] {
+                    let cy = draw_cmd_anchor_y(cmd);
+                    if band_ys.last().is_none_or(|&prev| (cy - prev).abs() > 4.0) {
+                        band_ys.push(cy);
+                    }
+                }
+                if band_ys.len() >= 2 {
+                    let denom = (band_ys.len() - 1) as f64;
+                    let mut band_idx = 0usize;
+                    let mut shifted = Vec::with_capacity(body_ops_end);
+                    for cmd in &page.ops[..body_ops_end] {
+                        let cy = draw_cmd_anchor_y(cmd);
+                        while band_idx + 1 < band_ys.len() && cy >= band_ys[band_idx + 1] - 2.0 {
+                            band_idx += 1;
+                        }
+                        let dy = slack * (band_idx as f64 / denom);
+                        shifted.extend(translate_cmds(std::slice::from_ref(cmd), 0.0, dy));
+                    }
+                    page.ops[..body_ops_end].clone_from_slice(&shifted);
+                }
+            }
+        }
+    }
+
+    // Count physical pages per section (excluding automatically inserted blank parity pages)
+    // for live `SECTIONPAGES` evaluation.
+    let mut section_page_counts = vec![0usize; doc.sections.len()];
+    for bind in &bindings {
+        if !bind.suppress_hf {
+            if let Some(cnt) = section_page_counts.get_mut(bind.sec_idx) {
+                *cnt += 1;
+            }
+        }
+    }
+
+    // Finalize headers and footers on every physical page with exact `(page_number, total_pages, section_pages)`.
     let total_pages = pages.len();
     for (page_idx, page) in pages.iter_mut().enumerate() {
         let bind = &bindings[page_idx];
         let sec = &doc.sections[bind.sec_idx];
-        let slot = select_hf_slot(
-            sec.title_pg,
-            bind.is_first_in_sec,
-            doc.settings.even_and_odd_headers,
-            bind.logical_page_number,
-        );
-        let field_ctx = FieldEvalContext {
-            page_number: bind.logical_page_number,
-            total_pages,
-        };
-        let hf_w = (sec.page_width_pt - bind.hf_margin_left_pt - bind.hf_margin_right_pt).max(72.0);
-        let (page_bt, _) = compute_page_bounds(
-            sec,
-            bind.sec_idx,
-            bind.is_first_in_sec,
-            bind.logical_page_number,
-        );
-
-        let hdr_story = match slot {
-            1 => sec.headers_footers.first_header.as_ref(),
-            2 => sec.headers_footers.even_header.as_ref(),
-            _ => sec.headers_footers.default_header.as_ref(),
-        };
-        let mut hdr_ops = Vec::new();
-        if let Some(story) = hdr_story {
-            let hdr_origin = AnchorPageOrigin {
-                origin_x_pt: bind.hf_margin_left_pt,
-                origin_y_pt: bind.header_dist_pt,
-                body_top_y_pt: page_bt,
-                page_width_pt: sec.page_width_pt,
-                page_height_pt: sec.page_height_pt,
-                margin_bottom_pt: sec.margins.bottom_pt,
-            };
-            let (ops, _, bg_ops, _) = render_static_flow_blocks_with_bar(
-                &story.blocks,
-                hf_w,
-                &doc.settings,
-                pool,
-                math_measurer,
-                Some(field_ctx),
-                Some(hdr_origin),
-                Some(-(bind.hf_margin_left_pt * 0.5).clamp(8.0, 42.0)),
+        if !bind.suppress_hf {
+            let slot = select_hf_slot(
+                sec.title_pg,
+                bind.is_first_in_sec,
+                doc.settings.even_and_odd_headers,
+                bind.logical_page_number,
             );
-            if !bg_ops.is_empty() {
-                let mut tr_bg = translate_cmds(&bg_ops, bind.hf_margin_left_pt, bind.header_dist_pt);
-                tr_bg.append(&mut page.bg_ops);
-                page.bg_ops = tr_bg;
-            }
-            hdr_ops = translate_cmds(&ops, bind.hf_margin_left_pt, bind.header_dist_pt);
-        }
-
-        let ftr_story = match slot {
-            1 => sec.headers_footers.first_footer.as_ref(),
-            2 => sec.headers_footers.even_footer.as_ref(),
-            _ => sec.headers_footers.default_footer.as_ref(),
-        };
-        let mut ftr_ops = Vec::new();
-        if let Some(story) = ftr_story {
-            let est_ftr_h = sec_hf_heights[bind.sec_idx].1[slot];
-            let est_ftr_y = (sec.page_height_pt - bind.footer_dist_pt - est_ftr_h).max(0.0);
-            let ftr_origin = AnchorPageOrigin {
-                origin_x_pt: bind.hf_margin_left_pt,
-                origin_y_pt: est_ftr_y,
-                body_top_y_pt: page_bt,
-                page_width_pt: sec.page_width_pt,
-                page_height_pt: sec.page_height_pt,
-                margin_bottom_pt: sec.margins.bottom_pt,
+            let field_ctx = FieldEvalContext {
+                page_number: bind.logical_page_number,
+                total_pages,
+                section_pages: section_page_counts
+                    .get(bind.sec_idx)
+                    .copied()
+                    .unwrap_or(1)
+                    .max(1),
+                page_num_format: PageNumFormat::from_ooxml(&sec.page_num_format),
             };
-            let (ops, ftr_h, bg_ops, _) = render_static_flow_blocks_with_bar(
-                &story.blocks,
-                hf_w,
-                &doc.settings,
-                pool,
-                math_measurer,
-                Some(field_ctx),
-                Some(ftr_origin),
-                Some(-(bind.hf_margin_left_pt * 0.5).clamp(8.0, 42.0)),
+            let hf_w = (sec.page_width_pt - bind.hf_margin_left_pt - bind.hf_margin_right_pt).max(72.0);
+            let (page_bt, _) = compute_page_bounds(
+                sec,
+                bind.sec_idx,
+                bind.is_first_in_sec,
+                bind.logical_page_number,
             );
-            let ftr_y = (sec.page_height_pt - bind.footer_dist_pt - ftr_h).max(0.0);
-            if !bg_ops.is_empty() {
-                let mut tr_bg = translate_cmds(&bg_ops, bind.hf_margin_left_pt, ftr_y);
-                tr_bg.append(&mut page.bg_ops);
-                page.bg_ops = tr_bg;
+
+            let hdr_story = match slot {
+                1 => sec.headers_footers.first_header.as_ref(),
+                2 => sec.headers_footers.even_header.as_ref(),
+                _ => sec.headers_footers.default_header.as_ref(),
+            };
+            let mut hdr_ops = Vec::new();
+            let mut actual_hdr_h = 0.0f64;
+            if let Some(story) = hdr_story {
+                let hdr_origin = AnchorPageOrigin {
+                    origin_x_pt: bind.hf_margin_left_pt,
+                    origin_y_pt: bind.header_dist_pt,
+                    body_top_y_pt: page_bt,
+                    page_width_pt: sec.page_width_pt,
+                    page_height_pt: sec.page_height_pt,
+                    margin_bottom_pt: sec.margins.bottom_pt,
+                };
+                let (ops, hdr_h, bg_ops, _) = render_static_flow_blocks_with_bar(
+                    &story.blocks,
+                    hf_w,
+                    &doc.settings,
+                    pool,
+                    math_measurer,
+                    Some(field_ctx),
+                    Some(hdr_origin),
+                    Some(-(bind.hf_margin_left_pt * 0.5).clamp(8.0, 42.0)),
+                );
+                actual_hdr_h = hdr_h;
+                if !bg_ops.is_empty() {
+                    let mut tr_bg = translate_cmds(&bg_ops, bind.hf_margin_left_pt, bind.header_dist_pt);
+                    tr_bg.append(&mut page.bg_ops);
+                    page.bg_ops = tr_bg;
+                }
+                hdr_ops = translate_cmds(&ops, bind.hf_margin_left_pt, bind.header_dist_pt);
             }
-            ftr_ops = translate_cmds(&ops, bind.hf_margin_left_pt, ftr_y);
+
+            let ftr_story = match slot {
+                1 => sec.headers_footers.first_footer.as_ref(),
+                2 => sec.headers_footers.even_footer.as_ref(),
+                _ => sec.headers_footers.default_footer.as_ref(),
+            };
+            let mut ftr_ops = Vec::new();
+            let mut actual_ftr_h = 0.0f64;
+            if let Some(story) = ftr_story {
+                let est_ftr_h = sec_hf_heights[bind.sec_idx].1[slot];
+                let est_ftr_y = (sec.page_height_pt - bind.footer_dist_pt - est_ftr_h).max(0.0);
+                let ftr_origin = AnchorPageOrigin {
+                    origin_x_pt: bind.hf_margin_left_pt,
+                    origin_y_pt: est_ftr_y,
+                    body_top_y_pt: page_bt,
+                    page_width_pt: sec.page_width_pt,
+                    page_height_pt: sec.page_height_pt,
+                    margin_bottom_pt: sec.margins.bottom_pt,
+                };
+                let (ops, ftr_h, bg_ops, _) = render_static_flow_blocks_with_bar(
+                    &story.blocks,
+                    hf_w,
+                    &doc.settings,
+                    pool,
+                    math_measurer,
+                    Some(field_ctx),
+                    Some(ftr_origin),
+                    Some(-(bind.hf_margin_left_pt * 0.5).clamp(8.0, 42.0)),
+                );
+                actual_ftr_h = ftr_h;
+                let ftr_y = (sec.page_height_pt - bind.footer_dist_pt - ftr_h).max(0.0);
+                if !bg_ops.is_empty() {
+                    let mut tr_bg = translate_cmds(&bg_ops, bind.hf_margin_left_pt, ftr_y);
+                    tr_bg.append(&mut page.bg_ops);
+                    page.bg_ops = tr_bg;
+                }
+                ftr_ops = translate_cmds(&ops, bind.hf_margin_left_pt, ftr_y);
+            }
+            // In MS Word, footer and header layers (in footer-then-header stream order) render behind
+            // the document body layer so body tables/shading sit on top of header/footer backdrops.
+            let mut hf_ops = ftr_ops;
+            hf_ops.append(&mut hdr_ops);
+            if !hf_ops.is_empty() {
+                hf_ops.append(&mut page.ops);
+                page.ops = hf_ops;
+            }
+            if let Some(ref pb) = sec.page_borders {
+                emit_page_borders(page, sec, bind, pb, &doc.settings, actual_hdr_h, actual_ftr_h);
+            }
         }
-        // In MS Word, footer and header layers (in footer-then-header stream order) render behind
-        // the document body layer so body tables/shading sit on top of header/footer backdrops.
-        let mut hf_ops = ftr_ops;
-        hf_ops.append(&mut hdr_ops);
-        if !hf_ops.is_empty() {
-            hf_ops.append(&mut page.ops);
-            page.ops = hf_ops;
+        if let Some(&(orig_w, orig_h, dir)) = orig_section_dirs.get(bind.sec_idx) {
+            if dir.is_vertical() {
+                let (pivot_x, pivot_y, angle_deg) = match dir {
+                    CellTextDirection::TbRl => (orig_w, 0.0, 90.0),
+                    CellTextDirection::BtLr => (0.0, orig_h, -90.0),
+                    _ => (0.0, 0.0, 0.0),
+                };
+                let wrap = |layer: &mut Vec<DrawCmd>| {
+                    if !layer.is_empty() {
+                        let inner = std::mem::take(layer);
+                        layer.push(DrawCmd::RotatedGroup {
+                            pivot_x,
+                            pivot_y,
+                            angle_deg,
+                            ops: inner,
+                        });
+                    }
+                };
+                wrap(&mut page.bg_ops);
+                wrap(&mut page.ops);
+                wrap(&mut page.fg_ops);
+                page.width_pt = orig_w;
+                page.height_pt = orig_h;
+            }
         }
     }
 
@@ -4136,7 +5846,12 @@ fn effective_lr_margins(sec: &SectionIR, mirror_margins: bool, logical_page_num:
 fn compute_section_columns(sec: &SectionIR, ml: f64, mr: f64) -> Vec<(f64, f64)> {
     let content_w = (sec.page_width_pt - ml - mr).max(72.0);
     if sec.cols_num <= 1 {
-        return vec![(ml, content_w)];
+        let w = sec
+            .col_widths_pt
+            .first()
+            .map(|&(cw, _)| cw.max(36.0))
+            .unwrap_or(content_w);
+        return vec![(ml, w)];
     }
     if !sec.col_widths_pt.is_empty() {
         let mut out = Vec::with_capacity(sec.col_widths_pt.len());
@@ -4178,6 +5893,59 @@ fn prepare_blocks<'a>(
             }
             BlockIR::Paragraph(p) => {
                 let lines = layout_paragraph_lines(p, avail_w, settings, pool, math_measurer, field_ctx);
+                let drop_cap_balance = if !is_nested {
+                    out.last().and_then(|prev_blk| match prev_blk {
+                        PreparedBlock::Paragraph {
+                            ir: prev_ir,
+                            lines: prev_lines,
+                            ..
+                        } => {
+                            let fp = prev_ir.frame_pr.filter(|f| f.drop_cap == DropCapKind::Drop)?;
+                            let cap_line = prev_lines.first()?;
+                            let body_lh = lines.first().map_or(14.0, |l| l.height_pt);
+                            let n_lines = f64::from(fp.drop_cap_lines.max(1));
+                            let mut cap_w = fp.width_pt.unwrap_or(0.0);
+                            for (ix, it) in &cap_line.items {
+                                let iw = match it {
+                                    PlacedInline::Text(s) => s.width_pt,
+                                    PlacedInline::KashidaBar(k) => k.width_pt,
+                                    PlacedInline::Image(im) => im.width_pt,
+                                    PlacedInline::Composite(c) => c.width_pt,
+                                    PlacedInline::Ruby(rb) => rb.width_pt,
+                                    PlacedInline::CombinedText(cb) => cb.width_pt,
+                                    PlacedInline::Math(m) => m.width_pt,
+                                    PlacedInline::ReviewAnchor(_) => 0.0,
+                                };
+                                cap_w = cap_w.max(*ix + iw);
+                            }
+                            let cap_w = cap_w.max(8.0);
+                            let pad_r = if fp.h_space_pt > 0.0 { fp.h_space_pt } else { 2.0 };
+                            let dc_ex = FloatExclusion {
+                                x_left_pt: 0.0,
+                                x_right_pt: cap_w + pad_r,
+                                y_top_pt: -0.5,
+                                y_bottom_pt: (n_lines - 0.15).max(0.5) * body_lh,
+                                wrap_mode: WrapMode::Square(WrapSide::Right),
+                            };
+                            let wlines = layout_paragraph_lines_with_floats(
+                                p,
+                                0.0,
+                                avail_w,
+                                0.0,
+                                1.0e6,
+                                &[dc_ex],
+                                settings,
+                                pool,
+                                math_measurer,
+                                field_ctx,
+                            );
+                            Some((wlines, n_lines * body_lh))
+                        }
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
                 let meta = BlockSpacingMeta {
                     is_table: false,
                     style_id: p.style_id.clone(),
@@ -4189,7 +5957,12 @@ fn prepare_blocks<'a>(
                     contextual_spacing: p.contextual_spacing,
                     direct_contextual_spacing: p.direct_contextual_spacing,
                 };
-                out.push(PreparedBlock::Paragraph { ir: p, lines, meta });
+                out.push(PreparedBlock::Paragraph {
+                    ir: p,
+                    lines,
+                    meta,
+                    drop_cap_balance,
+                });
             }
             BlockIR::Table(t) => {
                 let next_body_para_style = if !is_nested && t.floating.is_none() {
@@ -4280,6 +6053,7 @@ fn prepare_table(
         let mut row_natural_max_h = 0.0f64;
         let mut row_atleast_floor_h = 0.0f64;
         let mut row_exact_extra_v_mar = 0.0f64;
+        let mut row_exact_floor_v_mar = 0.0f64;
         let mut row_max_top_bdr = 0.0f64;
         let mut row_max_bot_bdr = 0.0f64;
         // ECMA-376 §17.4.43: with collapsed borders (`tblCellSpacing == 0`), an explicit
@@ -4313,8 +6087,10 @@ fn prepare_table(
             let c0 = cell_ir.grid_col;
             let c1 = (c0 + cell_ir.col_span.max(1)).min(n_cols);
             let (x_off, cell_w) = grid.cell_bounds(c0, c1, tbl.bidi_visual);
+            let eff_left_pad = cell_eff_h_pad(cell_ir.margins.left_pt, cell_ir.borders.left, row_cs);
+            let eff_right_pad = cell_eff_h_pad(cell_ir.margins.right_pt, cell_ir.borders.right, row_cs);
             let inner_w =
-                (cell_w - 2.0 * row_cs - cell_ir.margins.left_pt - cell_ir.margins.right_pt).max(6.0);
+                (cell_w - 2.0 * row_cs - eff_left_pad - eff_right_pad).max(6.0);
 
             let (mut items, content_h, cell_fns) = if cell_ir.v_merge == VMergeKind::Continue
                 || cell_ir.text_direction != CellTextDirection::LrTb
@@ -4475,11 +6251,27 @@ fn prepare_table(
                 }
             }
             if matches!(row_ir.height_rule, RowHeightRule::Exact(_))
-                && settings.compatibility_mode >= 14
-                && cell_ir.has_direct_tc_v_mar
-                && v_mar >= 0.5
+                && ((settings.compatibility_mode >= 14 && cell_ir.has_direct_tc_v_mar)
+                    || (settings.compatibility_mode <= 12 && cell_ir.has_explicit_v_mar))
             {
-                row_exact_extra_v_mar = row_exact_extra_v_mar.max(v_mar);
+                // Word 2010 (`compat == 14`) adds both direct top and bottom `<w:tcMar>` on top of
+                // `<w:trHeight w:hRule="exact"/>` for top-aligned cells, whereas vertically centered
+                // or bottom-aligned cells absorb top `<w:tcMar>` inside the exact slot just like
+                // Word 2013+ (`compat >= 15`); legacy Word 2007 (`compat <= 12`) likewise extends
+                // exact rows by explicit table/cell bottom `<w:tblCellMar>` / `<w:tcMar>`.
+                let exact_v_mar = if settings.compatibility_mode == 14
+                    && cell_ir.v_align == CellVAlign::Top
+                {
+                    v_mar
+                } else {
+                    eff_margins.bottom_pt
+                };
+                if exact_v_mar >= 0.5 {
+                    row_exact_extra_v_mar = row_exact_extra_v_mar.max(exact_v_mar);
+                }
+                if v_mar >= 0.5 {
+                    row_exact_floor_v_mar = row_exact_floor_v_mar.max(v_mar);
+                }
             }
 
             prep_cells.push(PreparedTableCell {
@@ -4503,39 +6295,42 @@ fn prepare_table(
             });
         }
 
-        // When a `vMerge` cell in this row carries horizontal cell borders while sibling
+        // When any cell in this row carries horizontal cell borders while sibling
         // non-merged cells omit direct top or bottom borders, MS Word still reserves the
         // collapsed row border stroke thickness across the row's natural and split height.
-        let mut vmerge_cont_top_bdr = 0.0_f64;
-        let mut vmerge_cont_bot_bdr = 0.0_f64;
+        let mut row_shared_top_bdr = 0.0_f64;
+        let mut row_shared_bot_bdr = 0.0_f64;
         for pc in &prep_cells {
-            if pc.v_merge == VMergeKind::Continue {
-                if let Some(b) = pc.borders.top {
-                    vmerge_cont_top_bdr = vmerge_cont_top_bdr.max(b.width_pt);
+            match pc.v_merge {
+                VMergeKind::Continue | VMergeKind::None => {
+                    if let Some(b) = pc.borders.top {
+                        row_shared_top_bdr = row_shared_top_bdr.max(b.width_pt);
+                    }
+                    if let Some(b) = pc.borders.bottom {
+                        row_shared_bot_bdr = row_shared_bot_bdr.max(b.width_pt);
+                    }
                 }
-                if let Some(b) = pc.borders.bottom {
-                    vmerge_cont_bot_bdr = vmerge_cont_bot_bdr.max(b.width_pt);
-                }
-            } else if pc.v_merge == VMergeKind::Restart {
-                if let Some(b) = pc.borders.top {
-                    vmerge_cont_top_bdr = vmerge_cont_top_bdr.max(b.width_pt);
-                }
-                if pc.own_bottom_border_pt > 0.0 {
-                    vmerge_cont_bot_bdr = vmerge_cont_bot_bdr.max(pc.own_bottom_border_pt);
+                VMergeKind::Restart => {
+                    if let Some(b) = pc.borders.top {
+                        row_shared_top_bdr = row_shared_top_bdr.max(b.width_pt);
+                    }
+                    if pc.own_bottom_border_pt > 0.0 {
+                        row_shared_bot_bdr = row_shared_bot_bdr.max(pc.own_bottom_border_pt);
+                    }
                 }
             }
         }
-        if row_cs == 0.0 && (vmerge_cont_top_bdr > 0.0 || vmerge_cont_bot_bdr > 0.0) {
+        if row_cs == 0.0 && (row_shared_top_bdr > 0.0 || row_shared_bot_bdr > 0.0) {
             for pc in &mut prep_cells {
                 if pc.v_merge == VMergeKind::None && pc.text_direction == CellTextDirection::LrTb {
                     let eff_top = pc
                         .borders
                         .top
-                        .map_or(vmerge_cont_top_bdr, |b| b.width_pt.max(vmerge_cont_top_bdr));
+                        .map_or(row_shared_top_bdr, |b| b.width_pt.max(row_shared_top_bdr));
                     let eff_bot = pc
                         .borders
                         .bottom
-                        .map_or(vmerge_cont_bot_bdr, |b| b.width_pt.max(vmerge_cont_bot_bdr));
+                        .map_or(row_shared_bot_bdr, |b| b.width_pt.max(row_shared_bot_bdr));
                     let eff_bdr_h = 0.5 * eff_top + 0.5 * eff_bot;
                     if eff_bdr_h > pc.collapsed_bdr_h_pt {
                         pc.collapsed_bdr_h_pt = eff_bdr_h;
@@ -4559,7 +6354,15 @@ fn prepare_table(
             RowHeightRule::AtLeast(min_h) => row_natural_max_h
                 .max(row_atleast_floor_h.max(min_h))
                 .max(4.0),
-            RowHeightRule::Exact(ex_h) => (ex_h + row_exact_extra_v_mar).max(2.0),
+            RowHeightRule::Exact(ex_h) => {
+                if row_exact_floor_v_mar > 0.0 && ex_h <= row_exact_floor_v_mar {
+                    row_exact_floor_v_mar.max(2.0)
+                } else if row_exact_extra_v_mar > 0.0 && ex_h <= row_exact_extra_v_mar {
+                    row_exact_extra_v_mar.max(2.0)
+                } else {
+                    (ex_h + row_exact_extra_v_mar).max(row_exact_floor_v_mar).max(2.0)
+                }
+            }
         };
         // Separate-border rows (`tblCellSpacing > 0`) do not collapse adjacent horizontal strokes,
         // so both cell borders occupy their full stroke thickness outside the cell box.
@@ -4750,6 +6553,8 @@ fn prepare_table(
         cell_frame_pr: tbl.cell_frame_pr,
         cell_spacing_pt: grid.cell_spacing_pt,
         tbl_borders: tbl.tbl_borders,
+        outer_top_compound_bdr_pt: tbl.outer_top_compound_bdr_pt,
+        outer_bottom_compound_bdr_pt: tbl.outer_bottom_compound_bdr_pt,
         inside_h: tbl.inside_h,
         rows,
     }
@@ -4792,7 +6597,7 @@ fn build_cell_flow_items(
 
     for (idx, block) in prepared.iter().enumerate() {
         match block {
-            PreparedBlock::Paragraph { ir, lines, meta } => {
+            PreparedBlock::Paragraph { ir, lines, meta, .. } => {
                 // ECMA-376 §17.4.66 / §17.4.23 (`<w:hideMark/>`): a mandatory empty trailing
                 // `<w:p>` inside a `<w:tc>` after a nested `<w:tbl>` or inside a cell with
                 // `<w:hideMark/>` contributes zero height to the row.
@@ -4851,6 +6656,13 @@ fn build_cell_flow_items(
                         _ => Some((base_para_y + off_y).max(0.0)),
                     }
                 };
+                let cell_anc_x = |h_align: Option<ParaAlign>, off_x: f64, obj_w: f64| -> f64 {
+                    match h_align {
+                        Some(ParaAlign::Center) => ((avail_w - obj_w) * 0.5).max(0.0) + off_x,
+                        Some(ParaAlign::Right) => (avail_w - obj_w).max(0.0) + off_x,
+                        _ => off_x,
+                    }
+                };
                 if has_cell_wrapping_floats {
                     for anc in &ir.anchored_images {
                         if anc.wrap_mode == WrapMode::None {
@@ -4860,7 +6672,7 @@ fn build_cell_flow_items(
                             max_float_bottom_y = max_float_bottom_y.max(ay + anc.height_pt);
                             push_polygon_float_exclusions(
                                 &mut cell_exclusions,
-                                anc.offset_x_pt,
+                                cell_anc_x(anc.h_align, anc.offset_x_pt, anc.width_pt),
                                 ay,
                                 anc.width_pt,
                                 anc.height_pt,
@@ -4883,7 +6695,7 @@ fn build_cell_flow_items(
                             max_float_bottom_y = max_float_bottom_y.max(ty + tb.height_pt);
                             push_polygon_float_exclusions(
                                 &mut cell_exclusions,
-                                tb.offset_x_pt,
+                                cell_anc_x(tb.h_align, tb.offset_x_pt, tb.width_pt),
                                 ty,
                                 tb.width_pt,
                                 tb.height_pt,
@@ -4903,7 +6715,9 @@ fn build_cell_flow_items(
                     !ir.inlines.is_empty() || ir.list_marker.is_some();
                 let has_visible_cell_para_content = ir.list_marker.is_some()
                     || ir.inlines.iter().any(|inl| match inl {
-                        InlineIR::Text(r) => r.text.chars().any(|c| !c.is_whitespace()),
+                        InlineIR::Text(r) | InlineIR::BorderedText { run: r, .. } => {
+                            r.text.chars().any(|c| !c.is_whitespace())
+                        }
                         InlineIR::Tab(_) | InlineIR::PositionalTab { .. } => false,
                         _ => true,
                     });
@@ -4957,6 +6771,9 @@ fn build_cell_flow_items(
                     let mut ops = Vec::new();
                     let mut unaligned_bg_ops = Vec::new();
                     let mut fg_cell_ops = Vec::new();
+                    let mut page_rel_bg_ops = Vec::new();
+                    let mut page_rel_fg_ops = Vec::new();
+                    let mut page_rel_min_bottom_pt = 0.0f64;
                     if l_idx == 0 && (!ir.anchored_images.is_empty() || !ir.anchored_textboxes.is_empty()) {
                         enum CellAnc<'a> {
                             Img(&'a AnchoredImageIR),
@@ -4976,7 +6793,9 @@ fn build_cell_flow_items(
                         for (_, _, ch) in cell_ancs {
                             match ch {
                                 CellAnc::Img(anc) => {
-                                    let anc_draw_y = if anc.rel_v == AnchorRelV::Page && anc.offset_y_pt < 760.0 {
+                                    let is_page_rel =
+                                        anc.rel_v == AnchorRelV::Page && anc.offset_y_pt < 760.0;
+                                    let anc_draw_y = if is_page_rel {
                                         anc.offset_y_pt.max(0.0)
                                     } else {
                                         let anc_origin_y = if anc.rel_v == AnchorRelV::Paragraph {
@@ -4988,17 +6807,29 @@ fn build_cell_flow_items(
                                     };
                                     let cmd = build_anchored_image_draw_cmd(
                                         anc,
-                                        anc.offset_x_pt,
+                                        cell_anc_x(anc.h_align, anc.offset_x_pt, anc.width_pt),
                                         anc_draw_y,
                                     );
-                                    if anc.behind_doc {
+                                    if is_page_rel {
+                                        if anc.wrap_mode != WrapMode::None {
+                                            page_rel_min_bottom_pt = page_rel_min_bottom_pt
+                                                .max(anc_draw_y + anc.height_pt + anc.dist_bottom_pt);
+                                        }
+                                        if anc.behind_doc {
+                                            page_rel_bg_ops.push(cmd);
+                                        } else {
+                                            page_rel_fg_ops.push(cmd);
+                                        }
+                                    } else if anc.behind_doc {
                                         unaligned_bg_ops.push(cmd);
                                     } else {
                                         fg_cell_ops.push(cmd);
                                     }
                                 }
                                 CellAnc::Tb(tb) => {
-                                    let tb_draw_y = if tb.rel_v == AnchorRelV::Page && tb.offset_y_pt < 760.0 {
+                                    let is_page_rel =
+                                        tb.rel_v == AnchorRelV::Page && tb.offset_y_pt < 760.0;
+                                    let tb_draw_y = if is_page_rel {
                                         tb.offset_y_pt.max(0.0)
                                     } else {
                                         let tb_origin_y = if tb.rel_v == AnchorRelV::Paragraph {
@@ -5008,16 +6839,31 @@ fn build_cell_flow_items(
                                         };
                                         tb_origin_y + tb.offset_y_pt
                                     };
-                                    let (mut tb_cmds, _) = render_anchored_textbox_cmds(
+                                    let (mut tb_cmds, box_h) = render_anchored_textbox_cmds(
                                         tb,
-                                        tb.offset_x_pt,
+                                        cell_anc_x(tb.h_align, tb.offset_x_pt, tb.width_pt),
                                         tb_draw_y,
                                         settings,
                                         pool,
                                         math_measurer,
                                         field_ctx,
                                     );
-                                    if tb.behind_doc {
+                                    if is_page_rel {
+                                        if tb.wrap_mode != WrapMode::None {
+                                            let eff_h = if tb.height_pt >= 0.45 {
+                                                tb.height_pt
+                                            } else {
+                                                box_h
+                                            };
+                                            page_rel_min_bottom_pt = page_rel_min_bottom_pt
+                                                .max(tb_draw_y + eff_h + tb.dist_bottom_pt);
+                                        }
+                                        if tb.behind_doc {
+                                            page_rel_bg_ops.append(&mut tb_cmds);
+                                        } else {
+                                            page_rel_fg_ops.append(&mut tb_cmds);
+                                        }
+                                    } else if tb.behind_doc {
                                         unaligned_bg_ops.append(&mut tb_cmds);
                                     } else {
                                         fg_cell_ops.append(&mut tb_cmds);
@@ -5072,12 +6918,13 @@ fn build_cell_flow_items(
                         }
                     }
 
-                    let item_h = line.height_pt.max(if l_idx == 0 { cell_vert_rule_min_h } else { 0.0 })
-                        + if l_idx + 1 == total_lines {
-                            pbdr_bot_ext
-                        } else {
-                            0.0
-                        };
+                    let pbdr_extra = if l_idx + 1 == total_lines {
+                        pbdr_bot_ext
+                    } else {
+                        0.0
+                    };
+                    let vert_rule_min = if l_idx == 0 { cell_vert_rule_min_h } else { 0.0 };
+                    let item_h = line.height_pt.max(vert_rule_min) + pbdr_extra;
                     let trailing_after_pt = if l_idx + 1 == total_lines
                         && idx + 1 < prepared.len()
                         && !ir.after_auto
@@ -5107,6 +6954,9 @@ fn build_cell_flow_items(
                         trailing_after_pt,
                         ops,
                         unaligned_bg_ops,
+                        page_rel_bg_ops,
+                        page_rel_fg_ops,
+                        page_rel_min_bottom_pt,
                         referenced_footnotes: line.referenced_footnotes.clone(),
                         widow_group: (settings.compatibility_mode >= 15
                             && ir.widow_control
@@ -5124,7 +6974,97 @@ fn build_cell_flow_items(
             }
             PreparedBlock::Table { table, meta, .. } => {
                 let gap = compute_inter_block_gap(prev_meta.as_ref(), meta, settings, prev_meta.is_none(), false);
-                y += gap;
+                let mut nested_tbl_x_off = table.table_x_offset;
+                let mut nested_float_bot_pad = 0.0f64;
+                if let Some(fp) = table.floating {
+                    let fp_x_off = fp.tblp_x_pt.unwrap_or(if fp.x_spec.is_some() {
+                        0.0
+                    } else {
+                        table.table_x_offset
+                    });
+                    let tx = match fp.x_spec {
+                        Some(ParaAlign::Center) => {
+                            ((avail_w - table.total_width_pt) * 0.5).max(0.0) + fp_x_off
+                        }
+                        Some(ParaAlign::Right) => {
+                            (avail_w - table.total_width_pt).max(0.0) + fp_x_off
+                        }
+                        _ => fp_x_off,
+                    };
+                    let ty = match fp.vert_anchor {
+                        AnchorRelV::Page | AnchorRelV::Margin | AnchorRelV::TopMargin => {
+                            fp.tblp_y_pt.unwrap_or(0.0).max(0.0)
+                        }
+                        _ => (y + gap + fp.tblp_y_pt.unwrap_or(0.0)).max(0.0),
+                    };
+                    let ex_l = tx - fp.left_from_text_pt;
+                    let ex_r = tx + table.total_width_pt + fp.right_from_text_pt;
+                    let left_space = ex_l;
+                    let right_space = avail_w - ex_r;
+                    let is_side_wrap = left_space >= 18.0 || right_space >= 18.0;
+                    let is_offset_float = matches!(
+                        fp.vert_anchor,
+                        AnchorRelV::Paragraph | AnchorRelV::Line
+                    ) && fp.tblp_y_pt.unwrap_or(0.0) > 12.0;
+                    if is_side_wrap || is_offset_float {
+                        cell_exclusions.push(FloatExclusion {
+                            x_left_pt: ex_l.max(0.0),
+                            x_right_pt: ex_r.min(avail_w),
+                            y_top_pt: (ty - fp.top_from_text_pt).max(0.0),
+                            y_bottom_pt: ty + table.total_height_pt + fp.bottom_from_text_pt,
+                            wrap_mode: if is_side_wrap {
+                                WrapMode::Square(WrapSide::BothSides)
+                            } else {
+                                WrapMode::TopAndBottom
+                            },
+                        });
+                        let mut flt_ops = Vec::new();
+                        let flt_h = emit_static_rows_slice(&mut flt_ops, &table.rows, tx, ty, None);
+                        let mut flt_fns = Vec::new();
+                        for r in &table.rows {
+                            for &fid in &r.referenced_footnotes {
+                                if !flt_fns.contains(&fid) {
+                                    flt_fns.push(fid);
+                                }
+                                if !all_fns.contains(&fid) {
+                                    all_fns.push(fid);
+                                }
+                            }
+                        }
+                        max_float_bottom_y =
+                            max_float_bottom_y.max(ty + flt_h + fp.bottom_from_text_pt);
+                        items.push(CellFlowItem {
+                            y_pt: y,
+                            height_pt: 0.0,
+                            trailing_after_pt: 0.0,
+                            ops: flt_ops,
+                            unaligned_bg_ops: Vec::new(),
+                            page_rel_bg_ops: Vec::new(),
+                            page_rel_fg_ops: Vec::new(),
+                            page_rel_min_bottom_pt: 0.0,
+                            referenced_footnotes: flt_fns,
+                            widow_group: None,
+                            keep_lines_group: None,
+                            has_revision: table.rows.iter().any(|r| r.has_change_bar),
+                        });
+                        continue;
+                    }
+                    nested_tbl_x_off = tx;
+                    nested_float_bot_pad = fp.bottom_from_text_pt;
+                    if matches!(fp.vert_anchor, AnchorRelV::Paragraph | AnchorRelV::Line) {
+                        y = ty.max(y + gap);
+                    } else if matches!(
+                        fp.vert_anchor,
+                        AnchorRelV::Page | AnchorRelV::Margin | AnchorRelV::TopMargin
+                    ) && fp.tblp_y_pt.is_some_and(|py| py > 0.0)
+                    {
+                        y = ty;
+                    } else {
+                        y += gap;
+                    }
+                } else {
+                    y += gap;
+                }
                 // Emit nested table rows as splittable `CellFlowItem`s (grouping only active
                 // `vMerge` spans together) so outer cells containing multi-row nested tables can
                 // break across page boundaries cleanly instead of leaving half-empty pages.
@@ -5149,44 +7089,61 @@ fn build_cell_flow_items(
                     let can_split_single_nested_row = slice.len() == 1
                         && !slice[0].is_header
                         && !slice[0].cant_split
-                        && slice[0].cell_spacing_pt == 0.0
+                        && (slice[0].cell_spacing_pt == 0.0 || slice[0].cells.len() == 1)
                         && !slice[0].cells.is_empty()
                         && slice[0].cells.iter().all(|c| {
                             c.v_merge == VMergeKind::None
                                 && c.text_direction == CellTextDirection::LrTb
-                                && c.v_align == CellVAlign::Top
+                                && (c.v_align == CellVAlign::Top
+                                    || (slice[0].cells.len() == 1
+                                        && c.content_height_pt
+                                            + c.margins.top_pt
+                                            + c.margins.bottom_pt
+                                            + c.collapsed_bdr_h_pt
+                                            + 2.0 * slice[0].cell_spacing_pt
+                                            >= slice[0].height_pt - 1.0))
                         })
                         && slice[0].cells.iter().any(|c| c.items.len() > 1);
                     if can_split_single_nested_row && slice[0].cells.len() == 1 {
                         let nrow = &slice[0];
                         let ncell = &nrow.cells[0];
+                        let ncs = nrow.cell_spacing_pt;
                         let row_start_y = y;
                         let row_end_y = row_start_y + nrow.height_pt;
-                        let cx = table.table_x_offset + ncell.x_offset_pt;
-                        let cw = ncell.width_pt.max(1.0);
-                        let top_bdr_half = ncell.borders.top.map_or(0.0, |b| 0.5 * b.width_pt);
+                        let cx = nested_tbl_x_off + ncell.x_offset_pt + ncs;
+                        let cw = (ncell.width_pt - 2.0 * ncs).max(1.0);
+                        let top_bdr_half = if ncs == 0.0 {
+                            ncell.borders.top.map_or(0.0, |b| 0.5 * b.width_pt)
+                        } else {
+                            0.0
+                        };
                         let top_pad = ncell.margins.top_pt + top_bdr_half;
-                        let inner_x = cx + ncell.margins.left_pt;
+                        let inner_x = cx + cell_eff_h_pad(ncell.margins.left_pt, ncell.borders.left, ncs);
                         let n_it = ncell.items.len();
                         let mut slice_y = row_start_y;
                         for (it_i, nit) in ncell.items.iter().enumerate() {
                             let is_first = it_i == 0;
                             let is_last = it_i + 1 == n_it;
-                            let content_y = if is_first { slice_y + top_pad } else { slice_y };
+                            let content_y = if is_first { slice_y + ncs + top_pad } else { slice_y };
                             let next_slice_y = if is_last {
-                                row_end_y.max(content_y + nit.height_pt)
+                                row_end_y.max(content_y + nit.height_pt + ncs)
                             } else {
                                 let delta = (ncell.items[it_i + 1].y_pt - nit.y_pt).max(nit.height_pt);
                                 (content_y + delta).min(row_end_y)
                             };
                             let slice_h = (next_slice_y - slice_y).max(0.5);
+                            let box_y = if is_first { slice_y + ncs } else { slice_y };
+                            let box_h = (slice_h
+                                - if is_first { ncs } else { 0.0 }
+                                - if is_last { ncs } else { 0.0 })
+                                .max(0.5);
                             let mut s_ops = Vec::new();
                             if let Some(bg) = ncell.bg_color {
                                 s_ops.push(DrawCmd::FillRect {
                                     x: cx,
-                                    y: slice_y,
+                                    y: box_y,
                                     w: cw,
-                                    h: slice_h,
+                                    h: box_h,
                                     color: bg,
                                 });
                             }
@@ -5200,9 +7157,9 @@ fn build_cell_flow_items(
                             stroke_cell_box(
                                 &mut s_ops,
                                 cx,
-                                slice_y,
+                                box_y,
                                 cw,
-                                slice_h,
+                                box_h,
                                 if is_first { ncell.borders.top } else { None },
                                 if is_last { ncell.borders.bottom } else { None },
                                 ncell.borders.left,
@@ -5219,6 +7176,9 @@ fn build_cell_flow_items(
                                 trailing_after_pt: 0.0,
                                 ops: s_ops,
                                 unaligned_bg_ops: Vec::new(),
+                                page_rel_bg_ops: translate_cmds(&nit.page_rel_bg_ops, inner_x, top_pad),
+                                page_rel_fg_ops: translate_cmds(&nit.page_rel_fg_ops, inner_x, top_pad),
+                                page_rel_min_bottom_pt: nit.page_rel_min_bottom_pt,
                                 referenced_footnotes: nit.referenced_footnotes.clone(),
                                 widow_group: nit.widow_group.map(|(p, l, t)| {
                                     (((idx as u32) << 16) ^ ((r_i as u32) << 8) ^ p.wrapping_add(1), l, t)
@@ -5305,7 +7265,7 @@ fn build_cell_flow_items(
                                         });
                                     }
                                     let tp = top_pads[ci];
-                                    let inner_x = cx + ncell.margins.left_pt;
+                                    let inner_x = cx + cell_eff_h_pad(ncell.margins.left_pt, ncell.borders.left, 0.0);
                                     for (it_i, nit) in ncell.items.iter().enumerate() {
                                         if emitted_flags[ci][it_i] {
                                             continue;
@@ -5352,6 +7312,9 @@ fn build_cell_flow_items(
                                     trailing_after_pt: 0.0,
                                     ops: s_ops,
                                     unaligned_bg_ops: Vec::new(),
+                                    page_rel_bg_ops: Vec::new(),
+                                    page_rel_fg_ops: Vec::new(),
+                                    page_rel_min_bottom_pt: 0.0,
                                     referenced_footnotes: s_fns,
                                     widow_group: None,
                                     keep_lines_group: None,
@@ -5367,7 +7330,7 @@ fn build_cell_flow_items(
                     let group_h = emit_static_rows_slice(
                         &mut group_ops,
                         slice,
-                        table.table_x_offset,
+                        nested_tbl_x_off,
                         y,
                         None,
                     );
@@ -5388,6 +7351,9 @@ fn build_cell_flow_items(
                         trailing_after_pt: 0.0,
                         ops: group_ops,
                         unaligned_bg_ops: Vec::new(),
+                        page_rel_bg_ops: Vec::new(),
+                        page_rel_fg_ops: Vec::new(),
+                        page_rel_min_bottom_pt: 0.0,
                         referenced_footnotes: group_fns,
                         widow_group: None,
                         keep_lines_group: None,
@@ -5396,6 +7362,7 @@ fn build_cell_flow_items(
                     y += group_h;
                     r_i = group_end;
                 }
+                y += nested_float_bot_pad;
                 prev_meta = Some(meta.clone());
             }
         }
@@ -5509,13 +7476,15 @@ fn paginate_table_block<F>(
             *top_ref = true;
             *pm_ref = None;
         } else {
-            if let (Some(pg), Some(bind)) = (pages.last_mut(), bindings.last()) {
+            if let (Some(pg), Some(bind)) = (pages.last_mut(), bindings.last_mut()) {
+                bind.content_bottom_y = bind.content_bottom_y.max(col_reg.max_y);
                 col_reg.emit_separators_if_needed(pg, sec, bind);
             }
             fn_st.flush(pages, bindings, *bb_ref);
             let is_first = *first_flag;
             *first_flag = false;
             let (bt, bb) = start_new_page(pages, bindings, sec, sec_idx, is_first, log_cnt);
+            fn_st.sync_page_layout(bindings.last());
             *bt_ref = bt;
             *bb_ref = bb;
             *col_idx = 0;
@@ -5582,7 +7551,10 @@ fn paginate_table_block<F>(
                 min_row_opening_height(r0)
             }
         };
-        if min_open_h > avail_h + 0.25 && min_open_h <= full_col_h {
+        let all_rows_header_overflow = raw_header_prefix_count >= rows.len()
+            && rows.len() >= 2
+            && table.total_height_pt > avail_h + 0.25;
+        if (min_open_h > avail_h + 0.25 && min_open_h <= full_col_h) || all_rows_header_overflow {
             advance_col_or_page(
                 pages,
                 bindings,
@@ -5701,9 +7673,16 @@ fn paginate_table_block<F>(
                     chain_h += next_block_min_h;
                 }
                 let fresh_avail = (full_col_h - if r_idx >= header_prefix_count { header_total_h } else { 0.0 }).max(24.0);
+                // If the previous row on this same page already had `keep_with_next` (meaning the
+                // chain started earlier on this page and exceeded a full page height), do not
+                // artificially break the active `keep_with_next` bond by pushing the remaining
+                // suffix to the next page while the current row itself still fits.
+                let prev_row_kept_into_here = r_idx > header_prefix_count
+                    && rows[r_idx - 1].keep_with_next;
                 // Even if the full `keepNext` chain exceeds a single page, keep the current
                 // row intact on a fresh page when it overflows here and fits whole on a new page.
-                let move_chain_or_row = (chain_h + rem_fn_delta > avail_h + 0.25
+                let move_chain_or_row = (!prev_row_kept_into_here
+                    && chain_h + rem_fn_delta > avail_h + 0.25
                     && chain_h <= fresh_avail + 0.25)
                     || (row.height_pt + rem_fn_delta > avail_h + 0.25
                         && row.height_pt <= fresh_avail + 0.25);
@@ -5800,6 +7779,10 @@ fn paginate_table_block<F>(
 
                 *cur_y += rem_row_h;
                 *at_col_top = false;
+                *is_first_page_of_sec = false;
+                if let Some(bind) = bindings.last_mut() {
+                    bind.content_bottom_y = bind.content_bottom_y.max(*cur_y);
+                }
 
                 // Advance all active `vMerge` segments across this row and flush those ending here.
                 for avm in &mut active_vmerges {
@@ -6122,6 +8105,10 @@ fn paginate_table_block<F>(
 
             *cur_y += slice_h;
             *at_col_top = false;
+            *is_first_page_of_sec = false;
+            if let Some(bind) = bindings.last_mut() {
+                bind.content_bottom_y = bind.content_bottom_y.max(*cur_y);
+            }
             cell_item_cursor = end_cursors;
             is_continuation = true;
 
@@ -6331,7 +8318,13 @@ fn compute_remaining_row_height_and_fns(
         let cur = cursors[ci];
         if cur < cell.items.len() {
             let base_y = cell.items[cur].y_pt;
-            let rem_content = (cell.content_height_pt - base_y).max(0.0);
+            let rem_page_rel_min = cell.items[cur..]
+                .iter()
+                .map(|it| it.page_rel_min_bottom_pt)
+                .fold(0.0f64, f64::max);
+            let rem_content = (cell.content_height_pt - base_y)
+                .max(rem_page_rel_min)
+                .max(0.0);
             let h = cell.margins.top_pt
                 + rem_content
                 + cell.margins.bottom_pt
@@ -6379,14 +8372,22 @@ fn compute_row_split_slice(
         let base_y = if is_continuation { cell.items[cur].y_pt } else { 0.0 };
         let mut end = cur;
         let mut cell_used_h = 0.0f64;
+        let mut slice_page_rel_min_h = 0.0f64;
 
         while end < cell.items.len() {
             let it = &cell.items[end];
-            let is_last_item = end + 1 == cell.items.len() && !it.ops.is_empty();
-            let cand_content_h = if is_last_item {
+            let next_page_rel_min_h = slice_page_rel_min_h.max(it.page_rel_min_bottom_pt);
+            let is_final_item = end + 1 == cell.items.len();
+            let is_last_visible_item = is_final_item && !it.ops.is_empty();
+            let cand_content_h = if is_last_visible_item {
                 (cell.content_height_pt - base_y)
                     .max(it.y_pt + it.height_pt + it.trailing_after_pt - base_y)
                     .max(it.height_pt + it.trailing_after_pt)
+                    .max(next_page_rel_min_h)
+            } else if is_final_item {
+                (it.y_pt + it.height_pt + it.trailing_after_pt - base_y)
+                    .max(it.height_pt + it.trailing_after_pt)
+                    .max(next_page_rel_min_h)
             } else {
                 (it.y_pt + it.height_pt + it.trailing_after_pt - base_y)
                     .max(it.height_pt + it.trailing_after_pt)
@@ -6402,6 +8403,7 @@ fn compute_row_split_slice(
             let cand_total_h = top_pad + cand_content_h + bot_pad + cell.collapsed_bdr_h_pt + 2.0 * cs;
             if cand_total_h + fn_d <= avail_h + 0.05 {
                 cell_used_h = cand_total_h;
+                slice_page_rel_min_h = next_page_rel_min_h;
                 slice_fns = trial_fns;
                 end += 1;
             } else {
@@ -6637,15 +8639,22 @@ fn flush_vmerge_segment(
             } else {
                 0.0
             };
-            let inner_x = cx + cell.margins.left_pt;
+            let inner_x = cx + cell_eff_h_pad(cell.margins.left_pt, cell.borders.left, cs);
+            let page_rel_y = cy + top_pad;
             let unaligned_y = cy + top_pad - base_y;
             let inner_y = cy + top_pad + extra_v - base_y;
             for it in &cell.items[next_cursor..end] {
                 fn_state.commit_new(&it.referenced_footnotes, fn_w_key, fn_cache);
+                for cmd in translate_cmds(&it.page_rel_bg_ops, inner_x, page_rel_y) {
+                    ops.push(cmd);
+                }
                 for cmd in translate_cmds(&it.unaligned_bg_ops, inner_x, unaligned_y) {
                     ops.push(cmd);
                 }
                 for cmd in translate_cmds(&it.ops, inner_x, inner_y) {
+                    ops.push(cmd);
+                }
+                for cmd in translate_cmds(&it.page_rel_fg_ops, inner_x, page_rel_y) {
                     ops.push(cmd);
                 }
             }
@@ -6769,7 +8778,8 @@ fn emit_regular_row_cells(
             } else {
                 0.0
             };
-            let inner_x = cx + cell.margins.left_pt;
+            let inner_x = cx + cell_eff_h_pad(cell.margins.left_pt, cell.borders.left, cs);
+            let page_rel_y = cy + top_pad;
             let unaligned_y = cy + top_pad - base_y;
             let inner_y = cy + top_pad + extra_v - base_y;
             for it in &cell.items[start..end] {
@@ -6780,10 +8790,16 @@ fn emit_regular_row_cells(
                         row_rev_bands.push((iy0, iy1));
                     }
                 }
+                for cmd in translate_cmds(&it.page_rel_bg_ops, inner_x, page_rel_y) {
+                    ops.push(cmd);
+                }
                 for cmd in translate_cmds(&it.unaligned_bg_ops, inner_x, unaligned_y) {
                     ops.push(cmd);
                 }
                 for cmd in translate_cmds(&it.ops, inner_x, inner_y) {
+                    ops.push(cmd);
+                }
+                for cmd in translate_cmds(&it.page_rel_fg_ops, inner_x, page_rel_y) {
                     ops.push(cmd);
                 }
             }
@@ -6885,7 +8901,19 @@ fn emit_rotated_cell_ops(
                 ops: cell.rotated_ops.clone(),
             });
         }
-        CellTextDirection::LrTb => {}
+        CellTextDirection::LrTb | CellTextDirection::LrTbV => {}
+    }
+}
+
+/// Effective horizontal cell padding when borders collapse (`cell_spacing_pt == 0`):
+/// MS Word measures `<w:tcMar>` from the border centerline, but clamps inner text to clear
+/// the inward half of a thick cell border (`0.5 * width_pt`).
+#[inline]
+fn cell_eff_h_pad(margin_pt: f64, border: Option<BorderStroke>, cell_spacing_pt: f64) -> f64 {
+    if cell_spacing_pt == 0.0 {
+        margin_pt.max(border.map_or(0.0, |b| 0.5 * b.width_pt))
+    } else {
+        margin_pt
     }
 }
 
@@ -7010,7 +9038,7 @@ fn emit_static_rows_slice(
                 CellVAlign::Center => ((avail_inner_h - cell.content_height_pt) * 0.5).max(0.0),
                 CellVAlign::Bottom => (avail_inner_h - cell.content_height_pt).max(0.0),
             };
-            let inner_x = cx + cell.margins.left_pt;
+            let inner_x = cx + cell_eff_h_pad(cell.margins.left_pt, cell.borders.left, cs);
             let unaligned_y = cy + cell.margins.top_pt + top_bdr_half;
             let inner_y = unaligned_y + extra_v;
             for it in &cell.items {
@@ -7021,10 +9049,16 @@ fn emit_static_rows_slice(
                         row_rev_bands.push((iy0, iy1));
                     }
                 }
+                for cmd in translate_cmds(&it.page_rel_bg_ops, inner_x, unaligned_y) {
+                    ops.push(cmd);
+                }
                 for cmd in translate_cmds(&it.unaligned_bg_ops, inner_x, unaligned_y) {
                     ops.push(cmd);
                 }
                 for cmd in translate_cmds(&it.ops, inner_x, inner_y) {
+                    ops.push(cmd);
+                }
+                for cmd in translate_cmds(&it.page_rel_fg_ops, inner_x, unaligned_y) {
                     ops.push(cmd);
                 }
             }
@@ -7108,11 +9142,15 @@ fn prepare_footnote_items(
     let mut items: Vec<CellFlowItem> = Vec::new();
     let mut y = 0.0f64;
     let mut prev_meta: Option<BlockSpacingMeta> = None;
+    let mut first_space_before_pt = 0.0f64;
 
     for (idx, block) in prepared.iter().enumerate() {
         match block {
-            PreparedBlock::Paragraph { ir, lines, meta } => {
-                let gap = compute_inter_block_gap(prev_meta.as_ref(), meta, settings, prev_meta.is_none(), true);
+            PreparedBlock::Paragraph { ir, lines, meta, .. } => {
+                if prev_meta.is_none() && !meta.before_auto {
+                    first_space_before_pt = meta.space_before_pt.max(0.0);
+                }
+                let gap = compute_inter_block_gap(prev_meta.as_ref(), meta, settings, prev_meta.is_none(), false);
                 y += gap;
                 let top_bdr_ext = ir.borders.top.map_or(0.0, |b| b.space_pt + b.width_pt);
                 y += top_bdr_ext;
@@ -7155,6 +9193,9 @@ fn prepare_footnote_items(
                         trailing_after_pt: 0.0,
                         ops,
                         unaligned_bg_ops: Vec::new(),
+                        page_rel_bg_ops: Vec::new(),
+                        page_rel_fg_ops: Vec::new(),
+                        page_rel_min_bottom_pt: 0.0,
                         referenced_footnotes: Vec::new(),
                         widow_group: (ir.widow_control && total_lines >= 2)
                             .then_some((idx as u32, l_idx, total_lines)),
@@ -7176,6 +9217,9 @@ fn prepare_footnote_items(
                     trailing_after_pt: 0.0,
                     ops,
                     unaligned_bg_ops: Vec::new(),
+                    page_rel_bg_ops: Vec::new(),
+                    page_rel_fg_ops: Vec::new(),
+                    page_rel_min_bottom_pt: 0.0,
                     referenced_footnotes: Vec::new(),
                     widow_group: None,
                     keep_lines_group: None,
@@ -7186,12 +9230,19 @@ fn prepare_footnote_items(
             }
         }
     }
+    let mut last_space_after_pt = 0.0f64;
     if let Some(pm) = prev_meta {
         if !pm.after_auto && !pm.contextual_spacing && pm.space_after_pt > 0.0 {
+            last_space_after_pt = pm.space_after_pt;
             y += pm.space_after_pt;
         }
     }
-    PreparedFootnote { items, total_h: y }
+    PreparedFootnote {
+        items,
+        total_h: y,
+        first_space_before_pt,
+        last_space_after_pt,
+    }
 }
 
 fn render_static_flow_blocks(
@@ -7213,6 +9264,7 @@ fn render_static_flow_blocks(
         anchor_origin,
         anchor_origin.is_some(),
         None,
+        anchor_origin.map_or(0.0, |o| o.origin_y_pt),
     )
 }
 
@@ -7237,6 +9289,7 @@ fn render_static_flow_blocks_with_bar(
         anchor_origin,
         anchor_origin.is_some(),
         change_bar_x_rel,
+        anchor_origin.map_or(0.0, |o| o.origin_y_pt),
     )
 }
 
@@ -7251,6 +9304,7 @@ fn render_static_flow_blocks_inner(
     anchor_origin: Option<AnchorPageOrigin>,
     skip_floating_frames_in_flow: bool,
     change_bar_x_rel: Option<f64>,
+    hf_origin_y_pt: f64,
 ) -> (Vec<DrawCmd>, f64, Vec<DrawCmd>, Vec<i64>) {
     let prepared = prepare_blocks(blocks, avail_w, false, settings, pool, math_measurer, field_ctx);
     let mut ops = Vec::new();
@@ -7263,7 +9317,7 @@ fn render_static_flow_blocks_inner(
 
     for (b_idx, block) in prepared.iter().enumerate() {
         match block {
-            PreparedBlock::Paragraph { ir, lines, meta } => {
+            PreparedBlock::Paragraph { ir, lines, meta, .. } => {
                 // Positioned `<w:framePr>` paragraphs inside headers/footers float outside the
                 // vertical flow (`wrap="around"` / `notBeside` / `auto`); `wrap="none"` frames
                 // anchored to paragraph/text do not advance `y` when overlaid on sibling flow
@@ -7311,6 +9365,7 @@ fn render_static_flow_blocks_inner(
                                                     PlacedInline::Image(im) => im.width_pt,
                                                     PlacedInline::Composite(c) => c.width_pt,
                                                     PlacedInline::Ruby(rb) => rb.width_pt,
+                                                    PlacedInline::CombinedText(cb) => cb.width_pt,
                                                     PlacedInline::Math(m) => m.width_pt,
                                                     PlacedInline::ReviewAnchor(_) => 0.0,
                                                 };
@@ -7460,22 +9515,51 @@ fn render_static_flow_blocks_inner(
                         }
                     }
                     for tb in &ir.anchored_textboxes {
-                        let tx = match (tb.rel_h, anchor_origin) {
-                            (AnchorRelH::Page, Some(orig)) => tb.offset_x_pt - orig.origin_x_pt,
-                            _ => tb.offset_x_pt,
+                        let tx = if let Some(ha) = tb.h_align {
+                            let (ref_l, ref_w) = match (tb.rel_h, anchor_origin) {
+                                (AnchorRelH::Page, Some(orig)) => (-orig.origin_x_pt, orig.page_width_pt),
+                                _ => (0.0, avail_w),
+                            };
+                            match ha {
+                                ParaAlign::Center => ref_l + (ref_w - tb.width_pt) * 0.5 + tb.offset_x_pt,
+                                ParaAlign::Right => ref_l + ref_w - tb.width_pt + tb.offset_x_pt,
+                                _ => ref_l + tb.offset_x_pt,
+                            }
+                        } else {
+                            match (tb.rel_h, anchor_origin) {
+                                (AnchorRelH::Page, Some(orig)) => tb.offset_x_pt - orig.origin_x_pt,
+                                _ => tb.offset_x_pt,
+                            }
                         };
-                        let ty = match (tb.rel_v, anchor_origin) {
-                            (AnchorRelV::Page | AnchorRelV::TopMargin, Some(orig)) => {
-                                tb.offset_y_pt - orig.origin_y_pt
+                        let ty = if let (Some(va), Some(orig)) = (tb.v_anchor_align, anchor_origin) {
+                            let (ref_t, ref_h) = match tb.rel_v {
+                                AnchorRelV::Page => (-orig.origin_y_pt, orig.page_height_pt),
+                                AnchorRelV::Margin => (
+                                    orig.body_top_y_pt - orig.origin_y_pt,
+                                    (orig.page_height_pt - orig.margin_bottom_pt - orig.body_top_y_pt)
+                                        .max(72.0),
+                                ),
+                                _ => (p_start, (orig.page_height_pt - orig.origin_y_pt).max(72.0)),
+                            };
+                            match va {
+                                CellVAlign::Center => ref_t + (ref_h - tb.height_pt) * 0.5 + tb.offset_y_pt,
+                                CellVAlign::Bottom => ref_t + ref_h - tb.height_pt + tb.offset_y_pt,
+                                CellVAlign::Top => ref_t + tb.offset_y_pt,
                             }
-                            (AnchorRelV::BottomMargin, Some(orig)) => {
-                                (orig.page_height_pt - orig.margin_bottom_pt) - orig.origin_y_pt
-                                    + tb.offset_y_pt
+                        } else {
+                            match (tb.rel_v, anchor_origin) {
+                                (AnchorRelV::Page | AnchorRelV::TopMargin, Some(orig)) => {
+                                    tb.offset_y_pt - orig.origin_y_pt
+                                }
+                                (AnchorRelV::BottomMargin, Some(orig)) => {
+                                    (orig.page_height_pt - orig.margin_bottom_pt) - orig.origin_y_pt
+                                        + tb.offset_y_pt
+                                }
+                                (AnchorRelV::Margin, Some(orig)) => {
+                                    orig.body_top_y_pt - orig.origin_y_pt + tb.offset_y_pt
+                                }
+                                _ => p_start + tb.offset_y_pt,
                             }
-                            (AnchorRelV::Margin, Some(orig)) => {
-                                orig.body_top_y_pt - orig.origin_y_pt + tb.offset_y_pt
-                            }
-                            _ => p_start + tb.offset_y_pt,
                         };
                         let (mut tb_cmds, _) = render_anchored_textbox_cmds(
                             tb,
@@ -7589,6 +9673,7 @@ fn render_static_flow_blocks_inner(
                                 (orig.page_width_pt - orig.origin_x_pt - avail_w).max(0.0),
                                 orig.origin_x_pt,
                                 avail_w,
+                                false,
                             );
                             let abs_y = resolve_anchor_y(
                                 fp.v_anchor,
@@ -7632,6 +9717,7 @@ fn render_static_flow_blocks_inner(
                                     (orig.page_width_pt - orig.origin_x_pt - avail_w).max(0.0),
                                     orig.origin_x_pt,
                                     avail_w,
+                                    false,
                                 );
                                 let abs_y = resolve_anchor_y(
                                     fp.vert_anchor,
@@ -7654,6 +9740,54 @@ fn render_static_flow_blocks_inner(
                                 );
                             }
                             continue;
+                        } else if let Some(tblp_y) = fp.tblp_y_pt.filter(|&v| v < -0.5) {
+                            let gap = compute_inter_block_gap(
+                                prev_meta.as_ref(),
+                                meta,
+                                settings,
+                                prev_meta.is_none(),
+                                false,
+                            );
+                            y += gap;
+                            let min_rel_y = if hf_origin_y_pt > 0.0 {
+                                -hf_origin_y_pt
+                            } else {
+                                tblp_y
+                            };
+                            let draw_y = (y + tblp_y).max(min_rel_y);
+                            let rel_x = if let Some(orig) = anchor_origin {
+                                let abs_x = resolve_anchor_x(
+                                    fp.horz_anchor,
+                                    fp.tblp_x_pt.unwrap_or(if fp.x_spec.is_some() {
+                                        0.0
+                                    } else {
+                                        table.table_x_offset
+                                    }),
+                                    fp.x_spec,
+                                    table.total_width_pt,
+                                    orig.page_width_pt,
+                                    orig.origin_x_pt,
+                                    (orig.page_width_pt - orig.origin_x_pt - avail_w).max(0.0),
+                                    orig.origin_x_pt,
+                                    avail_w,
+                                    false,
+                                );
+                                abs_x - orig.origin_x_pt
+                            } else {
+                                0.0
+                            };
+                            for row in &table.rows {
+                                for &fid in &row.referenced_footnotes {
+                                    if !referenced_fns.contains(&fid) {
+                                        referenced_fns.push(fid);
+                                    }
+                                }
+                            }
+                            let h = emit_static_rows_slice(&mut ops, &table.rows, rel_x, draw_y, None);
+                            y = (draw_y + h).max(y);
+                            prev_meta = Some(meta.clone());
+                            prev_para_borders = None;
+                            continue;
                         }
                     }
                 }
@@ -7666,8 +9800,37 @@ fn render_static_flow_blocks_inner(
                         }
                     }
                 }
+                // In MS Word, a header/footer flow table's compound outer top and bottom border
+                // strokes (`double`/`triple`/`thickThin*`/`thinThick*`) stay inside the header
+                // extent rather than bleeding above `header_y` or overlapping the body below.
+                let (hf_outer_top_pad, hf_outer_bot_pad) =
+                    if skip_floating_frames_in_flow && anchor_origin.is_none() {
+                        let first_auto = table.rows.first().is_some_and(|r| {
+                            !matches!(r.height_rule, RowHeightRule::Exact(_))
+                                && r.cell_spacing_pt <= 0.0
+                        });
+                        let last_auto = table.rows.last().is_some_and(|r| {
+                            !matches!(r.height_rule, RowHeightRule::Exact(_))
+                                && r.cell_spacing_pt <= 0.0
+                        });
+                        (
+                            if first_auto && table.outer_top_compound_bdr_pt > 1.0 {
+                                0.5 * table.outer_top_compound_bdr_pt
+                            } else {
+                                0.0
+                            },
+                            if last_auto && table.outer_bottom_compound_bdr_pt > 1.0 {
+                                0.5 * table.outer_bottom_compound_bdr_pt
+                            } else {
+                                0.0
+                            },
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    };
+                y += hf_outer_top_pad;
                 let h = emit_static_table_cmds(&mut ops, table, 0.0, y);
-                y += h;
+                y += h + hf_outer_bot_pad;
                 if skip_floating_frames_in_flow && anchor_origin.is_none() {
                     // In MS Word, a header/footer table with `trHeight hRule="exact"` rows
                     // adds its horizontal border stroke thicknesses to the header's vertical
@@ -7710,6 +9873,7 @@ fn render_static_flow_blocks_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn resolve_anchor_x(
     rel_h: AnchorRelH,
     offset_x_pt: f64,
@@ -7720,14 +9884,35 @@ fn resolve_anchor_x(
     bind_mr: f64,
     col_x: f64,
     col_w: f64,
+    is_even_mirrored: bool,
 ) -> f64 {
-    let (origin, ref_w) = match rel_h {
+    let eff_rel = match rel_h {
+        AnchorRelH::InsideMargin => {
+            if is_even_mirrored {
+                AnchorRelH::RightMargin
+            } else {
+                AnchorRelH::LeftMargin
+            }
+        }
+        AnchorRelH::OutsideMargin => {
+            if is_even_mirrored {
+                AnchorRelH::LeftMargin
+            } else {
+                AnchorRelH::RightMargin
+            }
+        }
+        other => other,
+    };
+    let (origin, ref_w) = match eff_rel {
         AnchorRelH::Page => (0.0, page_w),
         AnchorRelH::Margin => (bind_ml, (page_w - bind_ml - bind_mr).max(36.0)),
-        AnchorRelH::LeftMargin => (0.0, bind_ml.max(12.0)),
-        AnchorRelH::RightMargin => (page_w - bind_mr, bind_mr.max(12.0)),
+        AnchorRelH::LeftMargin | AnchorRelH::InsideMargin => (0.0, bind_ml.max(12.0)),
+        AnchorRelH::RightMargin | AnchorRelH::OutsideMargin => (page_w - bind_mr, bind_mr.max(12.0)),
         AnchorRelH::Column => {
-            if col_x > bind_ml + 1.0 && col_x + offset_x_pt + obj_w > page_w + 1.0 {
+            if h_align.is_none()
+                && col_x > bind_ml + 1.0
+                && col_x + offset_x_pt + obj_w > page_w + 1.0
+            {
                 (bind_ml, (page_w - bind_ml - bind_mr).max(36.0))
             } else {
                 (col_x, col_w)
@@ -7793,12 +9978,15 @@ fn place_paragraph_anchors(
     bind_mr: f64,
     col_x: f64,
     col_w: f64,
+    is_even_mirrored: bool,
     body_top_y: f64,
     body_bottom_y: f64,
     para_box_top_y: f64,
     para_start_y: f64,
+    cur_page_num: usize,
     page: &mut LaidOutPage,
     page_exclusions: &mut Vec<FloatExclusion>,
+    page_anchor_boxes: &mut Vec<(usize, f64, f64, f64, f64, bool)>,
     settings: &WordLayoutSettings,
     pool: &mut FontPool,
     math_measurer: &mut dyn MathMeasurer,
@@ -7840,7 +10028,7 @@ fn place_paragraph_anchors(
     for (_, _, item) in anchor_items {
         match item {
             AnchorItem::Img(anc) => {
-                let ax = resolve_anchor_x(
+                let mut ax = resolve_anchor_x(
                     anc.rel_h,
                     anc.offset_x_pt,
                     anc.h_align,
@@ -7850,6 +10038,7 @@ fn place_paragraph_anchors(
                     bind_mr,
                     col_x,
                     col_w,
+                    is_even_mirrored,
                 );
                 let v_origin = if anc.rel_v == AnchorRelV::Paragraph {
                     para_box_top_y
@@ -7868,13 +10057,88 @@ fn place_paragraph_anchors(
                     body_bottom_y,
                     v_origin,
                 );
+                if anc.behind_doc
+                    && anc.wrap_mode != WrapMode::None
+                    && matches!(anc.rel_v, AnchorRelV::Paragraph | AnchorRelV::Line)
+                    && anc.offset_y_pt > 0.0
+                    && v_origin + anc.height_pt <= body_bottom_y + 1.0
+                    && ay + anc.height_pt > body_bottom_y + 1.0
+                {
+                    ay = (body_bottom_y - anc.height_pt).max(v_origin);
+                }
                 if anc.wrap_mode == WrapMode::TopAndBottom
                     && !anc.behind_doc
                     && anc.rel_v == AnchorRelV::Paragraph
                     && anc.offset_y_pt < 0.0
-                    && anc.height_pt >= (body_bottom_y - body_top_y) * 0.95
+                    && anc.height_pt >= (body_bottom_y - body_top_y) * 0.85
                 {
                     ay = ay.max(body_top_y);
+                }
+                if !anc.behind_doc
+                    && anc.wrap_mode != WrapMode::None
+                    && matches!(anc.rel_v, AnchorRelV::Paragraph | AnchorRelV::Line)
+                {
+                    let margin_right_edge = sec.page_width_pt - bind_mr;
+                    let can_shift_horiz = anc.wrap_mode != WrapMode::TopAndBottom;
+                    for _ in 0..8 {
+                        let mut pushed = false;
+                        let (x0, y0, x1, y1) = anchored_image_visual_aabb(
+                            ax,
+                            ay,
+                            anc.width_pt,
+                            anc.height_pt,
+                            anc.rotation_deg,
+                        );
+                        for &(bp, bx0, by0, bx1, by1, b_ov) in page_anchor_boxes.iter() {
+                            if bp != cur_page_num || (anc.allow_overlap && b_ov) {
+                                continue;
+                            }
+                            if x0 < bx1 - 0.5
+                                && x1 > bx0 + 0.5
+                                && y0 < by1 - 0.5
+                                && y1 > by0 + 0.5
+                            {
+                                // ECMA-376 §20.4.2.3: MS Word resolves `allowOverlap="0"`
+                                // collisions horizontally to the right of the earlier float when
+                                // the object still fits within the margin box, falling back to
+                                // downward displacement otherwise.
+                                let next_ax = ax + (bx1 - x0);
+                                let box_w = x1 - x0;
+                                if can_shift_horiz
+                                    && next_ax > ax + 0.5
+                                    && next_ax + box_w <= margin_right_edge + 0.5
+                                {
+                                    ax = next_ax;
+                                    pushed = true;
+                                } else {
+                                    let next_ay = ay + (by1 - y0) + anc.dist_top_pt.max(0.5);
+                                    if next_ay + anc.height_pt <= sec.page_height_pt {
+                                        ay = next_ay;
+                                        pushed = true;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        if !pushed {
+                            break;
+                        }
+                    }
+                    let (x0, y0, x1, y1) = anchored_image_visual_aabb(
+                        ax,
+                        ay,
+                        anc.width_pt,
+                        anc.height_pt,
+                        anc.rotation_deg,
+                    );
+                    page_anchor_boxes.push((
+                        cur_page_num,
+                        x0,
+                        y0,
+                        x1,
+                        y1 + anc.dist_bottom_pt,
+                        anc.allow_overlap,
+                    ));
                 }
                 let cmd = build_anchored_image_draw_cmd(anc, ax, ay);
                 if anc.behind_doc {
@@ -7915,7 +10179,7 @@ fn place_paragraph_anchors(
                 }
             }
             AnchorItem::Tb(tb) => {
-                let tx = resolve_anchor_x(
+                let mut tx = resolve_anchor_x(
                     tb.rel_h,
                     tb.offset_x_pt,
                     tb.h_align,
@@ -7925,13 +10189,14 @@ fn place_paragraph_anchors(
                     bind_mr,
                     col_x,
                     col_w,
+                    is_even_mirrored,
                 );
                 let v_origin = if tb.rel_v == AnchorRelV::Paragraph {
                     para_box_top_y
                 } else {
                     para_start_y
                 };
-                let ty = resolve_anchor_y(
+                let mut ty = resolve_anchor_y(
                     tb.rel_v,
                     tb.offset_y_pt,
                     tb.v_anchor_align,
@@ -7943,6 +10208,45 @@ fn place_paragraph_anchors(
                     body_bottom_y,
                     v_origin,
                 );
+                if !tb.behind_doc
+                    && tb.wrap_mode != WrapMode::None
+                    && matches!(tb.rel_v, AnchorRelV::Paragraph | AnchorRelV::Line)
+                {
+                    let est_tb_h = tb.height_pt.max(12.0);
+                    let margin_right_edge = sec.page_width_pt - bind_mr;
+                    let can_shift_horiz = tb.wrap_mode != WrapMode::TopAndBottom;
+                    for _ in 0..8 {
+                        let mut pushed = false;
+                        for &(bp, bx0, by0, bx1, by1, b_ov) in page_anchor_boxes.iter() {
+                            if bp != cur_page_num || (tb.allow_overlap && b_ov) {
+                                continue;
+                            }
+                            if tx < bx1 - 0.5
+                                && tx + tb.width_pt > bx0 + 0.5
+                                && ty < by1 - 0.5
+                                && ty + est_tb_h > by0 + 0.5
+                            {
+                                if can_shift_horiz
+                                    && bx1 > tx + 0.5
+                                    && bx1 + tb.width_pt <= margin_right_edge + 0.5
+                                {
+                                    tx = bx1;
+                                    pushed = true;
+                                } else {
+                                    let next_ty = by1 + tb.dist_top_pt.max(0.5);
+                                    if next_ty + est_tb_h <= sec.page_height_pt {
+                                        ty = next_ty;
+                                        pushed = true;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        if !pushed {
+                            break;
+                        }
+                    }
+                }
                 let (mut tb_cmds, box_h) = render_anchored_textbox_cmds(
                     tb,
                     tx,
@@ -7952,6 +10256,20 @@ fn place_paragraph_anchors(
                     math_measurer,
                     None,
                 );
+                if !tb.behind_doc
+                    && tb.wrap_mode != WrapMode::None
+                    && matches!(tb.rel_v, AnchorRelV::Paragraph | AnchorRelV::Line)
+                {
+                    let wrap_h = if tb.height_pt >= 0.45 { tb.height_pt } else { box_h };
+                    page_anchor_boxes.push((
+                        cur_page_num,
+                        tx,
+                        ty,
+                        tx + tb.width_pt,
+                        ty + wrap_h + tb.dist_bottom_pt,
+                        tb.allow_overlap,
+                    ));
+                }
                 if tb.behind_doc {
                     let is_full_page_backdrop = tb.blocks.is_empty()
                         && tb.width_pt >= sec.page_width_pt * 0.9
@@ -7966,7 +10284,7 @@ fn place_paragraph_anchors(
                     page.fg_ops.append(&mut tb_cmds);
                 }
                 if tb.wrap_mode != WrapMode::None {
-                    let wrap_h = if tb.height_pt > 0.5 {
+                    let wrap_h = if tb.height_pt >= 0.45 {
                         tb.height_pt
                     } else {
                         box_h
@@ -8018,7 +10336,7 @@ fn push_polygon_float_exclusions(
         if let Some(min_y) = clamp_y_min {
             yt = yt.max(min_y);
         }
-        if xr > xl + 0.5 && yb > yt + 0.5 {
+        if xr > xl + 0.45 && yb > yt + 0.45 {
             out.push(FloatExclusion {
                 x_left_pt: xl,
                 x_right_pt: xr,
@@ -8140,30 +10458,40 @@ fn push_polygon_float_exclusions(
 }
 
 fn build_anchored_image_draw_cmd(anc: &AnchoredImageIR, ax: f64, ay: f64) -> DrawCmd {
+    let draw_x = ax - anc.svg_pad_x_pt;
+    let draw_y = ay - anc.svg_pad_y_pt;
+    let draw_w = anc.width_pt + 2.0 * anc.svg_pad_x_pt;
+    let draw_h = anc.height_pt + 2.0 * anc.svg_pad_y_pt;
     if anc.rotation_deg.abs() > 0.05 && (anc.rotation_deg - 360.0).abs() > 0.05 {
-        let cx = ax + anc.width_pt * 0.5;
-        let cy = ay + anc.height_pt * 0.5;
+        let cx = draw_x + draw_w * 0.5;
+        let cy = draw_y + draw_h * 0.5;
         DrawCmd::RotatedGroup {
             pivot_x: cx,
             pivot_y: cy,
             angle_deg: anc.rotation_deg,
             ops: vec![DrawCmd::Image {
-                x: -anc.width_pt * 0.5,
-                y: -anc.height_pt * 0.5,
-                w: anc.width_pt,
-                h: anc.height_pt,
+                x: -draw_w * 0.5,
+                y: -draw_h * 0.5,
+                w: draw_w,
+                h: draw_h,
                 image_id: anc.image_id,
                 crop: anc.crop,
+                flip_h: anc.flip_h,
+                flip_v: anc.flip_v,
+                opacity: anc.opacity,
             }],
         }
     } else {
         DrawCmd::Image {
-            x: ax,
-            y: ay,
-            w: anc.width_pt,
-            h: anc.height_pt,
+            x: draw_x,
+            y: draw_y,
+            w: draw_w,
+            h: draw_h,
             image_id: anc.image_id,
             crop: anc.crop,
+            flip_h: anc.flip_h,
+            flip_v: anc.flip_v,
+            opacity: anc.opacity,
         }
     }
 }
@@ -8217,10 +10545,15 @@ fn render_anchored_textbox_cmds(
         field_ctx,
         None,
     );
-    let box_h = if tb.height_pt > 0.5 {
-        tb.height_pt
+    let content_h = inner_h + pad_t + pad_b;
+    let box_h = if tb.height_pt > 0.05 {
+        if tb.auto_fit_height {
+            tb.height_pt.max(content_h)
+        } else {
+            tb.height_pt
+        }
     } else {
-        inner_h + pad_t + pad_b
+        content_h
     };
     let avail_inner_h = (box_h - pad_t - pad_b).max(0.0);
     let extra_v = match tb.v_align {
@@ -8276,6 +10609,17 @@ fn render_anchored_textbox_cmds(
             stroke: border,
         });
     }
+    if tb.rotation_deg.abs() > 0.05 && (tb.rotation_deg - 360.0).abs() > 0.05 && !out.is_empty() {
+        let cx = tx + tb.width_pt * 0.5;
+        let cy = ty + box_h * 0.5;
+        let local_ops = translate_cmds(&out, -cx, -cy);
+        out = vec![DrawCmd::RotatedGroup {
+            pivot_x: cx,
+            pivot_y: cy,
+            angle_deg: tb.rotation_deg,
+            ops: local_ops,
+        }];
+    }
     (out, box_h)
 }
 
@@ -8286,6 +10630,7 @@ fn measure_story_height(
     pool: &mut FontPool,
     math_measurer: &mut dyn MathMeasurer,
     field_ctx: FieldEvalContext,
+    hf_origin_y_pt: f64,
 ) -> f64 {
     let (_, h, _, _) = render_static_flow_blocks_inner(
         blocks,
@@ -8297,6 +10642,7 @@ fn measure_story_height(
         None,
         true,
         None,
+        hf_origin_y_pt,
     );
     h
 }
@@ -8397,6 +10743,72 @@ fn para_border_bottom_extent(cur: &BoxBorders, next_borders: Option<&BoxBorders>
     cur.bottom.map_or(0.0, |b| b.width_pt + b.space_pt)
 }
 
+fn keep_next_chain_requires_break(
+    prepared: &[PreparedBlock<'_>],
+    start_idx: usize,
+    rem_h: f64,
+    full_col_h: f64,
+    settings: &WordLayoutSettings,
+    include_terminal_after: bool,
+) -> bool {
+    let mut total = 0.0f64;
+    let mut idx = start_idx;
+    let mut prev: Option<&BlockSpacingMeta> = None;
+
+    while idx < prepared.len() {
+        match &prepared[idx] {
+            PreparedBlock::Paragraph { ir, lines, meta, .. } => {
+                if let Some(pm) = prev {
+                    total += compute_inter_block_gap(Some(pm), meta, settings, false, false);
+                }
+                let prev_bdr = if idx > start_idx {
+                    match &prepared[idx - 1] {
+                        PreparedBlock::Paragraph { ir: pi, .. } => Some(&pi.borders),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let next_bdr = prepared.get(idx + 1).and_then(|nb| match nb {
+                    PreparedBlock::Paragraph { ir: ni, .. } => Some(&ni.borders),
+                    _ => None,
+                });
+                let top_ext = para_border_top_extent(prev_bdr, &ir.borders);
+                let bot_ext = para_border_bottom_extent(&ir.borders, next_bdr);
+                let para_has_page_break = lines.iter().any(|l| l.ends_with_page_break);
+                if ir.keep_next && !para_has_page_break && idx + 1 < prepared.len() {
+                    let splittable = !ir.keep_lines
+                        && ((ir.widow_control && lines.len() >= 4)
+                            || (!ir.widow_control && lines.len() >= 2));
+                    // If a splittable `keepNext` paragraph without `keepLines` fits its opening
+                    // lines on the current column but overflows before its end, MS Word allows
+                    // the natural line break inside it (keeping its tail together with `idx + 1`)
+                    // instead of pushing the entire preceding `keepNext` chain to the next page.
+                    if splittable {
+                        let open_n = if ir.widow_control { 2 } else { 1 };
+                        let open_end = total + top_ext + lines_visual_span(&lines[..open_n]);
+                        let full_end = total + top_ext + lines_visual_span(lines);
+                        if open_end <= rem_h + 0.05
+                            && (settings.compatibility_mode >= 15 || full_end > rem_h + 0.05)
+                        {
+                            return false;
+                        }
+                    }
+                    total += top_ext + lines.iter().map(|l| l.height_pt).sum::<f64>() + bot_ext;
+                    prev = Some(meta);
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            PreparedBlock::Table { .. } => break,
+        }
+    }
+
+    let chain_h = required_keep_next_height(prepared, start_idx, settings, include_terminal_after);
+    chain_h > rem_h + 0.05 && chain_h <= full_col_h
+}
+
 fn required_keep_next_height(
     prepared: &[PreparedBlock<'_>],
     start_idx: usize,
@@ -8409,7 +10821,7 @@ fn required_keep_next_height(
 
     while idx < prepared.len() {
         match &prepared[idx] {
-            PreparedBlock::Paragraph { ir, lines, meta } => {
+            PreparedBlock::Paragraph { ir, lines, meta, .. } => {
                 if let Some(pm) = prev {
                     total += compute_inter_block_gap(Some(pm), meta, settings, false, false);
                 }
@@ -8532,24 +10944,102 @@ fn emit_line_draw_cmds(
 ) {
     let baseline_y = line_top_y + line.baseline_offset_pt;
 
-    // Pass 1: emit inline highlight / comment-range shading behind all glyphs on the line.
-    for (rel_x, item) in &line.items {
-        if let PlacedInline::Text(seg) = item {
-            let st = &seg.style;
-            if let Some(bg) = st.highlight.or(st.bg_color) {
-                let abs_x = origin_x + *rel_x;
-                let seg_base_y = baseline_y - seg.baseline_shift_pt;
-                let asc_h = st.win_ascent_ratio.max(st.typo_ascent_ratio) * seg.render_size_pt;
-                let desc_h = st.win_descent_ratio.max(st.typo_descent_ratio) * seg.render_size_pt;
-                ops.push(DrawCmd::FillRect {
-                    x: abs_x,
-                    y: seg_base_y - asc_h,
-                    w: seg.width_pt,
-                    h: (asc_h + desc_h).max(seg.render_size_pt),
-                    color: bg,
-                });
+    // Pass 1: emit inline highlight / comment-range shading behind all glyphs on the line,
+    // merging contiguous same-color runs so justified spaces and subpixel edges stay seamless.
+    {
+        let mut active_bg: Option<(RgbColor, f64, f64, f64, f64)> = None;
+        let flush_bg = |ops: &mut Vec<DrawCmd>, active: &mut Option<(RgbColor, f64, f64, f64, f64)>| {
+            if let Some((color, x0, x1, y0, y1)) = active.take() {
+                if x1 > x0 + 0.05 && y1 > y0 + 0.05 {
+                    ops.push(DrawCmd::FillRect {
+                        x: x0,
+                        y: y0,
+                        w: x1 - x0,
+                        h: y1 - y0,
+                        color,
+                    });
+                }
+            }
+        };
+        for (rel_x, item) in &line.items {
+            if let PlacedInline::Text(seg) = item {
+                let st = &seg.style;
+                if let Some(bg) = st.highlight.or(st.bg_color) {
+                    let abs_x = origin_x + *rel_x;
+                    let seg_base_y = baseline_y - seg.baseline_shift_pt;
+                    let asc_h = (st.win_ascent_ratio.max(st.typo_ascent_ratio) + st.ext_leading_ratio)
+                        * seg.render_size_pt;
+                    let desc_h = st.win_descent_ratio.max(st.typo_descent_ratio) * seg.render_size_pt;
+                    let sy0 = seg_base_y - asc_h;
+                    let sy1 = (seg_base_y + desc_h).max(sy0 + seg.render_size_pt);
+                    let sx1 = abs_x + seg.width_pt;
+                    if let Some((abg, _, ref mut ax1, ref mut ay0, ref mut ay1)) = active_bg {
+                        if abg == bg && abs_x <= *ax1 + 1.0 && (sy0 - *ay0).abs() <= 2.0 {
+                            *ax1 = (*ax1).max(sx1);
+                            *ay0 = (*ay0).min(sy0);
+                            *ay1 = (*ay1).max(sy1);
+                            continue;
+                        }
+                    }
+                    flush_bg(ops, &mut active_bg);
+                    active_bg = Some((bg, abs_x, sx1, sy0, sy1));
+                } else {
+                    flush_bg(ops, &mut active_bg);
+                }
+            } else {
+                flush_bg(ops, &mut active_bg);
             }
         }
+        flush_bg(ops, &mut active_bg);
+    }
+
+    // Pass 1b: emit run-level borders (`<w:rPr><w:bdr/>`) merging contiguous segments with equal stroke.
+    {
+        let mut active: Option<(BorderStroke, f64, f64, f64, f64)> = None;
+        let flush_run_bdr = |ops: &mut Vec<DrawCmd>, active: &mut Option<(BorderStroke, f64, f64, f64, f64)>| {
+            if let Some((b, x0, x1, y0, y1)) = active.take() {
+                if x1 > x0 + 0.1 && y1 > y0 + 0.1 {
+                    let pad = b.space_pt.max(0.0);
+                    let half = b.width_pt * 0.5;
+                    let lx = x0 - pad - half;
+                    let rx = x1 + pad + half;
+                    let ty = y0 - pad - half;
+                    let by = y1 + pad + half;
+                    ops.push(DrawCmd::StrokeLine { x1: lx - half, y1: ty, x2: rx + half, y2: ty, stroke: b });
+                    ops.push(DrawCmd::StrokeLine { x1: lx - half, y1: by, x2: rx + half, y2: by, stroke: b });
+                    ops.push(DrawCmd::StrokeLine { x1: lx, y1: ty, x2: lx, y2: by, stroke: b });
+                    ops.push(DrawCmd::StrokeLine { x1: rx, y1: ty, x2: rx, y2: by, stroke: b });
+                }
+            }
+        };
+        for (rel_x, item) in &line.items {
+            if let PlacedInline::Text(seg) = item {
+                if let Some(b) = seg.border {
+                    let abs_x = origin_x + *rel_x;
+                    let seg_base_y = baseline_y - seg.baseline_shift_pt;
+                    let st = &seg.style;
+                    let asc_h = (st.win_ascent_ratio.max(st.typo_ascent_ratio) + st.ext_leading_ratio)
+                        * seg.render_size_pt;
+                    let desc_h = st.win_descent_ratio.max(st.typo_descent_ratio) * seg.render_size_pt;
+                    let sy0 = seg_base_y - asc_h;
+                    let sy1 = (seg_base_y + desc_h).max(sy0 + seg.render_size_pt);
+                    let sx1 = abs_x + seg.width_pt;
+                    if let Some((ab, _, ref mut ax1, ref mut ay0, ref mut ay1)) = active {
+                        if ab == b && abs_x <= *ax1 + 0.75 {
+                            *ax1 = (*ax1).max(sx1);
+                            *ay0 = (*ay0).min(sy0);
+                            *ay1 = (*ay1).max(sy1);
+                            continue;
+                        }
+                    }
+                    flush_run_bdr(ops, &mut active);
+                    active = Some((b, abs_x, sx1, sy0, sy1));
+                    continue;
+                }
+            }
+            flush_run_bdr(ops, &mut active);
+        }
+        flush_run_bdr(ops, &mut active);
     }
 
     // Pass 2: glyphs, decorations, inline images, math, and review anchors.
@@ -8682,6 +11172,9 @@ fn emit_line_draw_cmds(
                             h: img.orig_height_pt,
                             image_id: img.image_id,
                             crop: img.crop,
+                            flip_h: img.flip_h,
+                            flip_v: img.flip_v,
+                            opacity: img.opacity,
                         }],
                     });
                 } else {
@@ -8692,6 +11185,9 @@ fn emit_line_draw_cmds(
                         h: img.height_pt,
                         image_id: img.image_id,
                         crop: img.crop,
+                        flip_h: img.flip_h,
+                        flip_v: img.flip_v,
+                        opacity: img.opacity,
                     });
                 }
             }
@@ -8785,6 +11281,43 @@ fn emit_line_draw_cmds(
                     gx += seg.width_pt;
                 }
             }
+            PlacedInline::CombinedText(cb) => {
+                if let Some(ref open) = cb.open_bracket {
+                    ops.push(DrawCmd::TextSegment {
+                        x: abs_x,
+                        baseline_y: baseline_y - open.baseline_shift_pt,
+                        seg: open.clone(),
+                    });
+                }
+                let inner_x = abs_x + cb.inner_x_offset_pt;
+                let mut tx = inner_x + cb.top_x_offset_pt;
+                let top_y = baseline_y - cb.top_raise_pt;
+                for seg in &cb.top_segments {
+                    ops.push(DrawCmd::TextSegment {
+                        x: tx,
+                        baseline_y: top_y - seg.baseline_shift_pt,
+                        seg: seg.clone(),
+                    });
+                    tx += seg.width_pt;
+                }
+                let mut bx = inner_x + cb.bottom_x_offset_pt;
+                let bot_y = baseline_y + cb.bottom_drop_pt;
+                for seg in &cb.bottom_segments {
+                    ops.push(DrawCmd::TextSegment {
+                        x: bx,
+                        baseline_y: bot_y - seg.baseline_shift_pt,
+                        seg: seg.clone(),
+                    });
+                    bx += seg.width_pt;
+                }
+                if let Some(ref close) = cb.close_bracket {
+                    ops.push(DrawCmd::TextSegment {
+                        x: abs_x + cb.width_pt - close.width_pt,
+                        baseline_y: baseline_y - close.baseline_shift_pt,
+                        seg: close.clone(),
+                    });
+                }
+            }
             PlacedInline::Math(m) => {
                 ops.push(DrawCmd::MathBox {
                     x: abs_x,
@@ -8812,13 +11345,26 @@ fn emit_paragraph_box_decorations(
     let y0 = top_y;
     let y1 = top_y + height;
 
+    let top_ext = if is_start {
+        para.borders.top.map_or(0.0, |b| b.space_pt + b.width_pt * 0.5)
+    } else {
+        0.0
+    };
+    let bot_ext = if is_end {
+        para.borders.bottom.map_or(0.0, |b| b.space_pt + b.width_pt * 0.5)
+    } else {
+        0.0
+    };
+    let left_ext = para.borders.left.map_or(0.0, |b| b.space_pt + b.width_pt * 0.5);
+    let right_ext = para.borders.right.map_or(0.0, |b| b.space_pt + b.width_pt * 0.5);
+
     if is_start {
         if let Some(b) = para.borders.top {
             let yy = y0 - b.space_pt - b.width_pt * 0.5;
             ops.push(DrawCmd::StrokeLine {
-                x1: x0,
+                x1: x0 - left_ext,
                 y1: yy,
-                x2: x1,
+                x2: x1 + right_ext,
                 y2: yy,
                 stroke: b,
             });
@@ -8828,31 +11374,45 @@ fn emit_paragraph_box_decorations(
         if let Some(b) = para.borders.bottom {
             let yy = y1 + b.space_pt + b.width_pt * 0.5;
             ops.push(DrawCmd::StrokeLine {
-                x1: x0,
+                x1: x0 - left_ext,
                 y1: yy,
-                x2: x1,
+                x2: x1 + right_ext,
                 y2: yy,
                 stroke: b,
             });
         }
     }
     if let Some(b) = para.borders.left {
-        let xx = x0 - b.space_pt;
+        let xx = x0 - b.space_pt - b.width_pt * 0.5;
         ops.push(DrawCmd::StrokeLine {
             x1: xx,
-            y1: y0,
+            y1: y0 - top_ext,
             x2: xx,
-            y2: y1,
+            y2: y1 + bot_ext,
             stroke: b,
         });
     }
     if let Some(b) = para.borders.right {
-        let xx = x1 + b.space_pt;
+        let xx = x1 + b.space_pt + b.width_pt * 0.5;
         ops.push(DrawCmd::StrokeLine {
             x1: xx,
-            y1: y0,
+            y1: y0 - top_ext,
             x2: xx,
-            y2: y1,
+            y2: y1 + bot_ext,
+            stroke: b,
+        });
+    }
+    if let Some(b) = para.borders.bar {
+        let xx = if para.bidi {
+            x1 + b.space_pt + b.width_pt * 0.5
+        } else {
+            x0 - b.space_pt - b.width_pt * 0.5
+        };
+        ops.push(DrawCmd::StrokeLine {
+            x1: xx,
+            y1: y0 - top_ext,
+            x2: xx,
+            y2: y1 + bot_ext,
             stroke: b,
         });
     }
@@ -8866,16 +11426,170 @@ fn emit_paragraph_between_border(
     top_y: f64,
 ) {
     if let Some(b) = para.borders.between {
-        let x0 = col_x + para.ind_left_pt;
+        let x0 = col_x + (para.ind_left_pt + para.ind_first_line_pt.min(0.0)).max(0.0);
         let x1 = (col_x + col_w - para.ind_right_pt).max(x0 + 1.0);
+        let left_ext = para.borders.left.map_or(0.0, |lb| lb.space_pt + lb.width_pt * 0.5);
+        let right_ext = para.borders.right.map_or(0.0, |rb| rb.space_pt + rb.width_pt * 0.5);
         let yy = top_y - b.space_pt - b.width_pt * 0.5;
         ops.push(DrawCmd::StrokeLine {
-            x1: x0,
+            x1: x0 - left_ext,
             y1: yy,
-            x2: x1,
+            x2: x1 + right_ext,
             y2: yy,
             stroke: b,
         });
+    }
+}
+
+fn emit_page_borders(
+    page: &mut LaidOutPage,
+    sec: &SectionIR,
+    bind: &PageFurnitureBinding,
+    pb: &PageBordersIR,
+    settings: &WordLayoutSettings,
+    actual_hdr_h: f64,
+    actual_ftr_h: f64,
+) {
+    match pb.display {
+        PageBorderDisplay::FirstPage if !bind.is_first_in_sec => return,
+        PageBorderDisplay::NotFirstPage if bind.is_first_in_sec => return,
+        _ => {}
+    }
+    let [ref top_e, ref left_e, ref bot_e, ref right_e] = pb.edges;
+    if top_e.is_none() && left_e.is_none() && bot_e.is_none() && right_e.is_none() {
+        return;
+    }
+
+    let (bx0, by0, bx1, by1, inward) = if pb.offset_from_page {
+        let l = left_e.as_ref().map_or(0.0, |e| e.space_pt).clamp(0.0, sec.page_width_pt * 0.45);
+        let r = right_e.as_ref().map_or(0.0, |e| e.space_pt).clamp(0.0, sec.page_width_pt * 0.45);
+        let t = top_e.as_ref().map_or(0.0, |e| e.space_pt).clamp(0.0, sec.page_height_pt * 0.45);
+        let b = bot_e.as_ref().map_or(0.0, |e| e.space_pt).clamp(0.0, sec.page_height_pt * 0.45);
+        (l, t, (sec.page_width_pt - r).max(l + 2.0), (sec.page_height_pt - b).max(t + 2.0), true)
+    } else {
+        let text_top = if !settings.borders_do_not_surround_header && actual_hdr_h > 0.5 {
+            bind.header_dist_pt.min(bind.body_top_y)
+        } else {
+            bind.body_top_y
+        };
+        let text_bot = if !settings.borders_do_not_surround_footer && actual_ftr_h > 0.5 {
+            (sec.page_height_pt - bind.footer_dist_pt).max(bind.body_bottom_y)
+        } else {
+            bind.body_bottom_y
+        };
+        let l = (bind.margin_left_pt - left_e.as_ref().map_or(0.0, |e| e.space_pt)).max(2.0);
+        let r = (sec.page_width_pt - bind.margin_right_pt + right_e.as_ref().map_or(0.0, |e| e.space_pt))
+            .min(sec.page_width_pt - 2.0);
+        let t = (text_top - top_e.as_ref().map_or(0.0, |e| e.space_pt)).max(2.0);
+        let b = (text_bot + bot_e.as_ref().map_or(0.0, |e| e.space_pt))
+            .min(sec.page_height_pt - 2.0);
+        (l, t, r.max(l + 2.0), b.max(t + 2.0), false)
+    };
+
+    let mut cmds = Vec::new();
+    let dir = if inward { 1.0 } else { -1.0 };
+    let l_thick = left_e.as_ref().map_or(0.0, PageBorderEdgeIR::total_thickness_pt);
+    let r_thick = right_e.as_ref().map_or(0.0, PageBorderEdgeIR::total_thickness_pt);
+    let t_thick = top_e.as_ref().map_or(0.0, PageBorderEdgeIR::total_thickness_pt);
+    let b_thick = bot_e.as_ref().map_or(0.0, PageBorderEdgeIR::total_thickness_pt);
+
+    if let Some(edge) = top_e {
+        let hx0 = if inward { bx0 } else { bx0 - l_thick };
+        let hx1 = if inward { bx1 } else { bx1 + r_thick };
+        for &(off, bw) in &edge.bands {
+            let y = by0 + dir * (off + bw * 0.5);
+            cmds.push(DrawCmd::StrokeLine {
+                x1: hx0,
+                y1: y,
+                x2: hx1,
+                y2: y,
+                stroke: BorderStroke {
+                    width_pt: bw,
+                    color: edge.color,
+                    dash: edge.dash,
+                    space_pt: 0.0,
+                },
+            });
+        }
+    }
+    if let Some(edge) = bot_e {
+        let hx0 = if inward { bx0 } else { bx0 - l_thick };
+        let hx1 = if inward { bx1 } else { bx1 + r_thick };
+        for &(off, bw) in &edge.bands {
+            let y = by1 - dir * (off + bw * 0.5);
+            cmds.push(DrawCmd::StrokeLine {
+                x1: hx0,
+                y1: y,
+                x2: hx1,
+                y2: y,
+                stroke: BorderStroke {
+                    width_pt: bw,
+                    color: edge.color,
+                    dash: edge.dash,
+                    space_pt: 0.0,
+                },
+            });
+        }
+    }
+    if let Some(edge) = left_e {
+        let vy0 = if inward { by0 } else { by0 - t_thick };
+        let vy1 = if inward { by1 } else { by1 + b_thick };
+        for &(off, bw) in &edge.bands {
+            let x = bx0 + dir * (off + bw * 0.5);
+            cmds.push(DrawCmd::StrokeLine {
+                x1: x,
+                y1: vy0,
+                x2: x,
+                y2: vy1,
+                stroke: BorderStroke {
+                    width_pt: bw,
+                    color: edge.color,
+                    dash: edge.dash,
+                    space_pt: 0.0,
+                },
+            });
+        }
+    }
+    if let Some(edge) = right_e {
+        let vy0 = if inward { by0 } else { by0 - t_thick };
+        let vy1 = if inward { by1 } else { by1 + b_thick };
+        for &(off, bw) in &edge.bands {
+            let x = bx1 - dir * (off + bw * 0.5);
+            cmds.push(DrawCmd::StrokeLine {
+                x1: x,
+                y1: vy0,
+                x2: x,
+                y2: vy1,
+                stroke: BorderStroke {
+                    width_pt: bw,
+                    color: edge.color,
+                    dash: edge.dash,
+                    space_pt: 0.0,
+                },
+            });
+        }
+    }
+
+    if pb.behind_doc {
+        cmds.append(&mut page.bg_ops);
+        page.bg_ops = cmds;
+    } else {
+        page.fg_ops.extend(cmds);
+    }
+}
+
+fn draw_cmd_anchor_y(cmd: &DrawCmd) -> f64 {
+    match cmd {
+        DrawCmd::FillRect { y, .. }
+        | DrawCmd::Image { y, .. }
+        | DrawCmd::MathBox { y, .. }
+        | DrawCmd::RoundedRect { y, .. }
+        | DrawCmd::ClipRect { y, .. }
+        | DrawCmd::ReviewAnchor { y, .. } => *y,
+        DrawCmd::StrokeLine { y1, y2, .. } => y1.min(*y2),
+        DrawCmd::TextSegment { baseline_y, .. }
+        | DrawCmd::StretchedGlyph { baseline_y, .. } => *baseline_y,
+        DrawCmd::RotatedGroup { pivot_y, .. } => *pivot_y,
     }
 }
 
@@ -8933,6 +11647,9 @@ fn translate_cmds(cmds: &[DrawCmd], dx: f64, dy: f64) -> Vec<DrawCmd> {
                 h,
                 image_id,
                 crop,
+                flip_h,
+                flip_v,
+                opacity,
             } => DrawCmd::Image {
                 x: *x + dx,
                 y: *y + dy,
@@ -8940,6 +11657,9 @@ fn translate_cmds(cmds: &[DrawCmd], dx: f64, dy: f64) -> Vec<DrawCmd> {
                 h: *h,
                 image_id: *image_id,
                 crop: *crop,
+                flip_h: *flip_h,
+                flip_v: *flip_v,
+                opacity: *opacity,
             },
             DrawCmd::MathBox { x, y, math_id } => DrawCmd::MathBox {
                 x: *x + dx,
@@ -9008,13 +11728,17 @@ fn extract_paragraph_plain_text(para: &ParagraphIR) -> String {
     }
     for inl in &para.inlines {
         match inl {
-            InlineIR::Text(t) => out.push_str(&t.text),
+            InlineIR::Text(t) | InlineIR::BorderedText { run: t, .. } => out.push_str(&t.text),
             InlineIR::Ruby(rb) => {
                 for r in &rb.base {
                     out.push_str(&r.text);
                 }
             }
-            InlineIR::Tab(_) | InlineIR::PositionalTab { .. } | InlineIR::LineBreak => {
+            InlineIR::Tab(_)
+            | InlineIR::PositionalTab { .. }
+            | InlineIR::LineBreak
+            | InlineIR::StyledLineBreak(_)
+            | InlineIR::ClearBreak(_) => {
                 out.push(' ')
             }
             _ => {}
@@ -9062,6 +11786,8 @@ fn compute_balanced_tail_target(
     first_page_bottom_y: f64,
     next_page_top_y: f64,
     next_page_bottom_y: f64,
+    mid_page_cont_start: bool,
+    sec_carried_after: f64,
     settings: &WordLayoutSettings,
 ) -> Option<(usize, f64)> {
     if num_cols < 2 || prepared.is_empty() {
@@ -9077,6 +11803,7 @@ fn compute_balanced_tail_target(
     let mut cur_bot_y = first_page_bottom_y;
     let mut at_top = true;
     let mut prev_meta: Option<BlockSpacingMeta> = None;
+    let mut suppress_next_gap = false;
 
     let mut tail_block_idx = 0usize;
     let mut tail_sub_idx = 0usize;
@@ -9122,7 +11849,77 @@ fn compute_balanced_tail_target(
             prepared
         };
         match &active_blocks[b_idx] {
-            PreparedBlock::Paragraph { ir, lines, meta } => {
+            PreparedBlock::Paragraph {
+                ir,
+                lines,
+                meta,
+                drop_cap_balance,
+            } => {
+                if let Some(fp) = ir.frame_pr.filter(|f| f.drop_cap != DropCapKind::None) {
+                    let mut dc_gap = if suppress_next_gap {
+                        0.0
+                    } else if b_idx == 0 && mid_page_cont_start && at_top && meta.before_auto {
+                        (meta.space_before_pt.max(0.0) - sec_carried_after).max(0.0)
+                    } else {
+                        let g = compute_inter_block_gap(
+                            prev_meta.as_ref(),
+                            meta,
+                            settings,
+                            at_top,
+                            b_idx == 0 || (ir.page_break_before && settings.compatibility_mode <= 14),
+                        );
+                        if b_idx == 0 && at_top && sec_carried_after > 0.0 {
+                            (g - sec_carried_after).max(0.0)
+                        } else {
+                            g
+                        }
+                    };
+                    let body_lh = active_blocks
+                        .get(b_idx + 1)
+                        .and_then(|nb| match nb {
+                            PreparedBlock::Paragraph { lines: nl, .. } => {
+                                nl.first().map(|l| l.height_pt)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(14.0);
+                    let drop_span_h = f64::from(fp.drop_cap_lines.max(1)) * body_lh;
+                    let full_col_h = (cur_bot_y - cur_top_y).max(48.0);
+                    if !at_top
+                        && cur_y + dc_gap + drop_span_h > cur_bot_y + 0.5
+                        && drop_span_h <= full_col_h
+                    {
+                        advance_dry(
+                            &mut sec_page_idx,
+                            &mut cur_col,
+                            &mut cur_y,
+                            &mut reg_top,
+                            &mut cur_top_y,
+                            &mut cur_bot_y,
+                            &mut at_top,
+                            &mut prev_meta,
+                            b_idx,
+                            0,
+                            &mut tail_block_idx,
+                            &mut tail_sub_idx,
+                            &mut tail_reg_top,
+                        );
+                        dc_gap = 0.0;
+                    }
+                    cur_y += dc_gap;
+                    suppress_next_gap = true;
+                    prev_meta = None;
+                    at_top = false;
+                    continue;
+                }
+                if is_non_advancing_frame(ir.frame_pr) {
+                    prev_meta = None;
+                    continue;
+                }
+                let eff_lines = drop_cap_balance
+                    .as_ref()
+                    .map_or(lines.as_slice(), |(dl, _)| dl.as_slice());
+                let dc_min_h = drop_cap_balance.as_ref().map_or(0.0, |&(_, mh)| mh);
                 if ir.page_break_before && !(b_idx == 0 && at_top) {
                     sec_page_idx += 1;
                     cur_col = 0;
@@ -9132,33 +11929,59 @@ fn compute_balanced_tail_target(
                     cur_y = next_page_top_y;
                     at_top = true;
                     prev_meta = None;
+                    suppress_next_gap = false;
                     tail_block_idx = b_idx;
                     tail_sub_idx = 0;
                     tail_reg_top = next_page_top_y;
                 }
-                let preserve_top = b_idx == 0 || ir.page_break_before;
-                let mut gap = compute_inter_block_gap(
-                    prev_meta.as_ref(),
-                    meta,
-                    settings,
-                    at_top,
-                    preserve_top,
-                );
+                let preserve_top = b_idx == 0
+                    || (ir.page_break_before && settings.compatibility_mode <= 14);
+                let starts_with_bare_col = !ir.page_break_before
+                    && eff_lines
+                        .first()
+                        .is_some_and(|l| l.ends_with_column_break && line_is_visually_empty(l));
+                let mut gap = if suppress_next_gap {
+                    suppress_next_gap = false;
+                    0.0
+                } else if drop_cap_balance.is_some() || starts_with_bare_col {
+                    0.0
+                } else if b_idx == 0 && mid_page_cont_start && at_top && meta.before_auto {
+                    (meta.space_before_pt.max(0.0) - sec_carried_after).max(0.0)
+                } else {
+                    let g = compute_inter_block_gap(
+                        prev_meta.as_ref(),
+                        meta,
+                        settings,
+                        at_top,
+                        preserve_top,
+                    );
+                    if b_idx == 0 && at_top && sec_carried_after > 0.0 {
+                        (g - sec_carried_after).max(0.0)
+                    } else {
+                        g
+                    }
+                };
                 if !at_top {
                     let full_h = (cur_bot_y - reg_top).max(48.0);
                     let rem_h = cur_bot_y - (cur_y + gap);
-                    let para_h = lines_visual_span(lines);
+                    let para_h = lines_visual_span(eff_lines);
                     let need_kl = ir.keep_lines && para_h > rem_h + 0.25 && para_h <= full_h;
-                    let min_open = if ir.widow_control && lines.len() >= 2 {
-                        lines[0].height_pt + lines[1].visual_height_pt
+                    let min_open = if ir.widow_control && eff_lines.len() >= 2 {
+                        eff_lines[0].height_pt + eff_lines[1].visual_height_pt
                     } else {
-                        lines.first().map_or(0.0, |l| l.visual_height_pt)
+                        eff_lines.first().map_or(0.0, |l| l.visual_height_pt)
                     };
                     let need_wo = min_open > rem_h + 0.25 && min_open <= full_h;
-                    let need_kn = ir.keep_next && !lines.iter().any(|l| l.ends_with_page_break) && {
-                        let ch = required_keep_next_height(active_blocks, b_idx, settings, false);
-                        ch > rem_h + 0.25 && ch <= full_h
-                    };
+                    let need_kn = ir.keep_next
+                        && !eff_lines.iter().any(|l| l.ends_with_page_break)
+                        && keep_next_chain_requires_break(
+                            active_blocks,
+                            b_idx,
+                            rem_h + 0.20,
+                            full_h,
+                            settings,
+                            false,
+                        );
                     if need_kl || need_wo || need_kn {
                         advance_dry(
                             &mut sec_page_idx,
@@ -9179,7 +12002,8 @@ fn compute_balanced_tail_target(
                     }
                 }
                 cur_y += gap;
-                let mut cur_lines = lines;
+                let dc_start_y = cur_y;
+                let mut cur_lines = eff_lines;
                 let mut l_idx = 0usize;
                 let mut lines_on_col = 0usize;
                 while l_idx < cur_lines.len() {
@@ -9263,9 +12087,21 @@ fn compute_balanced_tail_target(
                             &mut tail_sub_idx,
                             &mut tail_reg_top,
                         );
+                        if l_idx == 0
+                            && is_bare_col_brk
+                            && l_idx + 1 < cur_lines.len()
+                            && cur_col > 0
+                            && ir.space_before_pt > 0.0
+                            && !ir.before_auto
+                        {
+                            cur_y += ir.space_before_pt;
+                        }
                         lines_on_col = 0;
                     }
                     l_idx += 1;
+                }
+                if dc_min_h > 0.0 && cur_y < dc_start_y + dc_min_h {
+                    cur_y = dc_start_y + dc_min_h;
                 }
                 prev_meta = Some(meta.clone());
             }
@@ -9320,16 +12156,21 @@ fn compute_balanced_tail_target(
         tail_block_idx,
         tail_sub_idx,
         avail_h,
+        sec_page_idx == 0 && mid_page_cont_start,
+        if sec_page_idx == 0 { sec_carried_after } else { 0.0 },
         settings,
     )
     .map(|target_h| (sec_page_idx, target_h))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_live_balance_height(
     col_blocks: &[&[PreparedBlock<'_>]],
     tail_block_idx: usize,
     tail_sub_idx: usize,
     avail_h: f64,
+    mid_page_cont_start: bool,
+    sec_carried_after: f64,
     settings: &WordLayoutSettings,
 ) -> Option<f64> {
     let num_cols = col_blocks.len();
@@ -9340,15 +12181,29 @@ fn compute_live_balance_height(
         PreparedBlock::Paragraph { ir, lines, .. } => {
             (off > 0 && ir.page_break_before)
                 || lines.iter().any(|l| l.ends_with_page_break)
-                || ir.anchored_images.iter().any(|a| a.wrap_mode != WrapMode::None)
-                || ir.anchored_textboxes.iter().any(|t| t.wrap_mode != WrapMode::None)
+                || ir
+                    .anchored_images
+                    .iter()
+                    .any(|a| !a.behind_doc && a.wrap_mode != WrapMode::None)
+                || ir
+                    .anchored_textboxes
+                    .iter()
+                    .any(|t| !t.behind_doc && t.wrap_mode != WrapMode::None)
         }
         PreparedBlock::Table { table, .. } => table.floating.is_some(),
     });
     if has_blocking_tail {
         return None;
     }
-    if !tail_fits_in_columns(col_blocks, tail_block_idx, tail_sub_idx, avail_h, settings) {
+    if !tail_fits_in_columns(
+        col_blocks,
+        tail_block_idx,
+        tail_sub_idx,
+        avail_h,
+        mid_page_cont_start,
+        sec_carried_after,
+        settings,
+    ) {
         return None;
     }
 
@@ -9356,7 +12211,15 @@ fn compute_live_balance_height(
     let mut hi = avail_h;
     for _ in 0..24 {
         let mid = (lo + hi) * 0.5;
-        if tail_fits_in_columns(col_blocks, tail_block_idx, tail_sub_idx, mid, settings) {
+        if tail_fits_in_columns(
+            col_blocks,
+            tail_block_idx,
+            tail_sub_idx,
+            mid,
+            mid_page_cont_start,
+            sec_carried_after,
+            settings,
+        ) {
             hi = mid;
         } else {
             lo = mid;
@@ -9370,11 +12233,32 @@ fn compute_live_balance_height(
     Some(target_h)
 }
 
+fn is_non_advancing_frame(frame_pr: Option<FramePrIR>) -> bool {
+    let Some(f) = frame_pr else {
+        return false;
+    };
+    if f.drop_cap != DropCapKind::None {
+        return false;
+    }
+    (matches!(f.v_anchor, AnchorRelV::Page | AnchorRelV::Margin)
+        || (!f.wrap_none
+            && (f.width_pt.is_some_and(|w| w > 1.0)
+                || f.x_pt.is_some()
+                || f.x_align.is_some())))
+        && (f.x_pt.is_some()
+            || f.x_align.is_some()
+            || f.y_pt.is_some()
+            || f.y_align.is_some())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn tail_fits_in_columns(
     col_blocks: &[&[PreparedBlock<'_>]],
     start_block_idx: usize,
     start_sub_idx: usize,
     col_limit_h: f64,
+    mid_page_cont_start: bool,
+    sec_carried_after: f64,
     settings: &WordLayoutSettings,
 ) -> bool {
     let num_cols = col_blocks.len();
@@ -9383,6 +12267,7 @@ fn tail_fits_in_columns(
     let mut y = 0.0_f64;
     let mut at_top = true;
     let mut prev_meta: Option<BlockSpacingMeta> = None;
+    let mut suppress_next_gap = false;
 
     let next_col = |col: &mut usize,
                     y: &mut f64,
@@ -9407,8 +12292,65 @@ fn tail_fits_in_columns(
         };
         let cur_prepared = col_blocks[col];
         match &cur_prepared[b_idx] {
-            PreparedBlock::Paragraph { ir, lines, meta } => {
-                if sub_start >= lines.len() {
+            PreparedBlock::Paragraph {
+                ir,
+                lines,
+                meta,
+                drop_cap_balance,
+            } => {
+                if let Some(fp) = ir.frame_pr.filter(|f| f.drop_cap != DropCapKind::None) {
+                    let mut dc_gap = if suppress_next_gap {
+                        0.0
+                    } else if b_idx == 0 && mid_page_cont_start && at_top && meta.before_auto {
+                        (meta.space_before_pt.max(0.0) - sec_carried_after).max(0.0)
+                    } else {
+                        let g = compute_inter_block_gap(
+                            prev_meta.as_ref(),
+                            meta,
+                            settings,
+                            at_top,
+                            b_idx == 0 || (ir.page_break_before && settings.compatibility_mode <= 14),
+                        );
+                        if b_idx == 0 && at_top && sec_carried_after > 0.0 {
+                            (g - sec_carried_after).max(0.0)
+                        } else {
+                            g
+                        }
+                    };
+                    let body_lh = cur_prepared
+                        .get(b_idx + 1)
+                        .and_then(|nb| match nb {
+                            PreparedBlock::Paragraph { lines: nl, .. } => {
+                                nl.first().map(|l| l.height_pt)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(14.0);
+                    let drop_span_h = f64::from(fp.drop_cap_lines.max(1)) * body_lh;
+                    if !at_top
+                        && y + dc_gap + drop_span_h > col_limit_h + 0.5
+                        && drop_span_h <= col_limit_h
+                    {
+                        if !next_col(&mut col, &mut y, &mut at_top, &mut prev_meta) {
+                            return false;
+                        }
+                        dc_gap = 0.0;
+                    }
+                    y += dc_gap;
+                    suppress_next_gap = true;
+                    prev_meta = None;
+                    at_top = false;
+                    continue;
+                }
+                if is_non_advancing_frame(ir.frame_pr) {
+                    prev_meta = None;
+                    continue;
+                }
+                let eff_lines = drop_cap_balance
+                    .as_ref()
+                    .map_or(lines.as_slice(), |(dl, _)| dl.as_slice());
+                let dc_min_h = drop_cap_balance.as_ref().map_or(0.0, |&(_, mh)| mh);
+                if sub_start >= eff_lines.len() {
                     continue;
                 }
                 let prev_bdr: Option<&BoxBorders> = if b_idx > 0 && !at_top {
@@ -9427,24 +12369,53 @@ fn tail_fits_in_columns(
                 });
                 let mut pbdr_top = para_border_top_extent(prev_bdr, &ir.borders);
                 let pbdr_bot = para_border_bottom_extent(&ir.borders, next_bdr);
+                let starts_with_bare_col = !ir.page_break_before
+                    && eff_lines
+                        .first()
+                        .is_some_and(|l| l.ends_with_column_break && line_is_visually_empty(l));
                 let gap = if sub_start == 0 {
-                    let preserve_top = b_idx == 0 || ir.page_break_before;
-                    compute_inter_block_gap(prev_meta.as_ref(), meta, settings, at_top, preserve_top)
+                    if suppress_next_gap {
+                        suppress_next_gap = false;
+                        0.0
+                    } else if drop_cap_balance.is_some() || starts_with_bare_col {
+                        0.0
+                    } else if b_idx == 0 && mid_page_cont_start && at_top && meta.before_auto {
+                        (meta.space_before_pt.max(0.0) - sec_carried_after).max(0.0)
+                    } else {
+                        let preserve_top = b_idx == 0
+                            || (ir.page_break_before && settings.compatibility_mode <= 14);
+                        let g = compute_inter_block_gap(
+                            prev_meta.as_ref(),
+                            meta,
+                            settings,
+                            at_top,
+                            preserve_top,
+                        );
+                        if b_idx == 0 && at_top && sec_carried_after > 0.0 {
+                            (g - sec_carried_after).max(0.0)
+                        } else {
+                            g
+                        }
+                    }
                 } else {
                     0.0
                 };
                 if !at_top && sub_start == 0 {
                     let rem_h = col_limit_h - (y + gap);
-                    let para_h = pbdr_top + lines_visual_span(lines) + pbdr_bot;
+                    let para_h = pbdr_top + lines_visual_span(eff_lines) + pbdr_bot;
                     let need_kl = ir.keep_lines && para_h > rem_h + 0.05 && para_h <= col_limit_h;
-                    let min_open = if ir.widow_control && (lines.len() == 2 || lines.len() == 3) {
+                    let min_open = if starts_with_bare_col {
+                        0.0
+                    } else if ir.widow_control && (eff_lines.len() == 2 || eff_lines.len() == 3) {
                         para_h
-                    } else if ir.widow_control && lines.len() >= 4 {
-                        pbdr_top + lines[0].height_pt + lines[1].visual_height_pt
+                    } else if ir.widow_control && eff_lines.len() >= 4 {
+                        pbdr_top + eff_lines[0].height_pt + eff_lines[1].visual_height_pt
                     } else {
-                        pbdr_top + lines.first().map_or(0.0, |l| l.visual_height_pt)
+                        pbdr_top + eff_lines.first().map_or(0.0, |l| l.visual_height_pt)
                     };
-                    let need_wo = min_open > rem_h + 0.05 && min_open <= col_limit_h;
+                    let need_wo = !starts_with_bare_col
+                        && min_open > rem_h + 0.05
+                        && min_open <= col_limit_h;
                     let is_balanced_col_break_empty = num_cols >= 3
                         && col + 1 < num_cols
                         && b_idx + 1 < total_blocks
@@ -9456,17 +12427,24 @@ fn tail_fits_in_columns(
                         && ir.borders == BoxBorders::default()
                         && ir.endnote_separator.is_none()
                         && !ir.page_break_before
-                        && !lines
+                        && !eff_lines
                             .iter()
                             .any(|l| l.ends_with_page_break || l.ends_with_column_break);
                     if is_balanced_col_break_empty && min_open > rem_h + 0.05 {
                         prev_meta = Some(meta.clone());
                         continue;
                     }
-                    let need_kn = ir.keep_next && !lines.iter().any(|l| l.ends_with_page_break) && {
-                        let ch = required_keep_next_height(cur_prepared, b_idx, settings, false);
-                        ch > rem_h + 0.05 && ch <= col_limit_h
-                    };
+                    let need_kn = !starts_with_bare_col
+                        && ir.keep_next
+                        && !eff_lines.iter().any(|l| l.ends_with_page_break)
+                        && keep_next_chain_requires_break(
+                            cur_prepared,
+                            b_idx,
+                            rem_h,
+                            col_limit_h,
+                            settings,
+                            false,
+                        );
                     if need_kl || need_wo || need_kn {
                         if !next_col(&mut col, &mut y, &mut at_top, &mut prev_meta) {
                             return false;
@@ -9479,10 +12457,28 @@ fn tail_fits_in_columns(
                     y += gap;
                 }
                 y += pbdr_top;
+                let dc_start_y = y;
+                let behind_wrap_extra_h: f64 = ir
+                    .anchored_textboxes
+                    .iter()
+                    .filter(|t| {
+                        t.behind_doc
+                            && t.wrap_mode != WrapMode::None
+                            && matches!(t.rel_v, AnchorRelV::Paragraph | AnchorRelV::Line)
+                    })
+                    .map(|t| t.height_pt)
+                    .fold(0.0, f64::max);
+                if behind_wrap_extra_h > 1.0 && sub_start == 0 {
+                    y += behind_wrap_extra_h;
+                }
 
                 let mut active_lines = match &col_blocks[col][b_idx] {
-                    PreparedBlock::Paragraph { lines: ls, .. } => ls.as_slice(),
-                    _ => lines.as_slice(),
+                    PreparedBlock::Paragraph {
+                        lines: ls,
+                        drop_cap_balance: dcb,
+                        ..
+                    } => dcb.as_ref().map_or(ls.as_slice(), |(dl, _)| dl.as_slice()),
+                    _ => eff_lines,
                 };
                 let mut l_idx = sub_start;
                 let mut lines_on_col = 0usize;
@@ -9503,9 +12499,17 @@ fn tail_fits_in_columns(
                             return false;
                         }
                         lines_on_col = 0;
-                        if let PreparedBlock::Paragraph { lines: next_ls, .. } = &col_blocks[col][b_idx] {
-                            if !std::ptr::eq(active_lines.as_ptr(), next_ls.as_ptr()) {
-                                active_lines = next_ls.as_slice();
+                        if let PreparedBlock::Paragraph {
+                            lines: next_ls,
+                            drop_cap_balance: next_dcb,
+                            ..
+                        } = &col_blocks[col][b_idx]
+                        {
+                            let next_slice = next_dcb
+                                .as_ref()
+                                .map_or(next_ls.as_slice(), |(dl, _)| dl.as_slice());
+                            if !std::ptr::eq(active_lines.as_ptr(), next_slice.as_ptr()) {
+                                active_lines = next_slice;
                                 l_idx = if resume_tok == 0 {
                                     0
                                 } else {
@@ -9531,13 +12535,29 @@ fn tail_fits_in_columns(
                     if line.ends_with_column_break {
                         if l_idx + 1 < active_lines.len() || b_idx + 1 < total_blocks {
                             let resume_tok = line.token_end;
+                            let apply_lead_before = l_idx == 0
+                                && is_bare_col_brk
+                                && l_idx + 1 < active_lines.len()
+                                && ir.space_before_pt > 0.0
+                                && !ir.before_auto;
                             if !next_col(&mut col, &mut y, &mut at_top, &mut prev_meta) {
                                 return false;
                             }
+                            if apply_lead_before {
+                                y += ir.space_before_pt;
+                            }
                             lines_on_col = 0;
-                            if let PreparedBlock::Paragraph { lines: next_ls, .. } = &col_blocks[col][b_idx] {
-                                if !std::ptr::eq(active_lines.as_ptr(), next_ls.as_ptr()) {
-                                    active_lines = next_ls.as_slice();
+                            if let PreparedBlock::Paragraph {
+                                lines: next_ls,
+                                drop_cap_balance: next_dcb,
+                                ..
+                            } = &col_blocks[col][b_idx]
+                            {
+                                let next_slice = next_dcb
+                                    .as_ref()
+                                    .map_or(next_ls.as_slice(), |(dl, _)| dl.as_slice());
+                                if !std::ptr::eq(active_lines.as_ptr(), next_slice.as_ptr()) {
+                                    active_lines = next_slice;
                                     l_idx = active_lines
                                         .iter()
                                         .position(|ol| ol.token_end > resume_tok)
@@ -9548,6 +12568,12 @@ fn tail_fits_in_columns(
                         }
                     }
                     l_idx += 1;
+                }
+                if dc_min_h > 0.0 && y < dc_start_y + dc_min_h {
+                    if dc_start_y + dc_min_h > col_limit_h + 0.05 {
+                        return false;
+                    }
+                    y = dc_start_y + dc_min_h;
                 }
                 y += pbdr_bot;
                 prev_meta = Some(meta.clone());

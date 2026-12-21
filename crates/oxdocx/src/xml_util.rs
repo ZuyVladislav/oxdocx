@@ -277,7 +277,8 @@ fn normalize_posix(path: &str) -> String {
 }
 
 pub(crate) fn resolve_zip_target(base_part: &str, target: &str) -> String {
-    let target = target.split(['?', '#']).next().unwrap_or_default();
+    let target_norm = target.replace('\\', "/");
+    let target = target_norm.split(['?', '#']).next().unwrap_or_default();
     if target.is_empty() {
         return base_part.to_owned();
     }
