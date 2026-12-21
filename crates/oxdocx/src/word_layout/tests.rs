@@ -5716,6 +5716,16 @@ fn doc_font_snapshot_preserves_font_context_for_layout() {
 
 #[test]
 fn meiryo_on_docgrid_uses_effective_single_line_for_grid_steps() {
+    // When `Meiryo` is absent but another Japanese/CJK fallback (e.g. `Yu Gothic` / `MS Gothic`
+    // on Windows Server runners) is installed, `resolve_effective_fe_face` intentionally adopts
+    // the fallback face's docGrid metrics instead of Meiryo's 1.50 single-line height.
+    if !crate::metrics::has_exact_font("Meiryo")
+        && ["Yu Gothic", "Yu Mincho", "MS Mincho", "MS Gothic", "SimSun"]
+            .iter()
+            .any(|f| crate::metrics::has_exact_font(f))
+    {
+        return;
+    }
     let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:body>
