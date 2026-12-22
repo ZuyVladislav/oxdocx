@@ -367,7 +367,7 @@ pub(crate) fn rare_script_fallback_for_char(ch: char) -> Option<&'static [&'stat
     }
 }
 
-fn script_fallback_for_family(family: &str) -> Option<&'static [&'static str]> {
+pub(super) fn script_fallback_for_family(family: &str) -> Option<&'static [&'static str]> {
     let trimmed = family.trim();
     if trimmed.is_empty() {
         return None;
@@ -403,10 +403,10 @@ fn script_fallback_for_family(family: &str) -> Option<&'static [&'static str]> {
             Some(CJK_FALLBACK_KR)
         }
         "fangsong" | "kaiti" | "fangsong_gb2312" | "kaiti_gb2312" | "simfang" | "simkai"
-        | "microsoft yahei" | "microsoft yahei ui" | "dengxian" | "dengxian light" => {
+        | "simhei" | "microsoft yahei" | "microsoft yahei ui" | "dengxian" | "dengxian light" => {
             Some(CJK_FALLBACK_SC_SANS)
         }
-        "simsun" | "nsimsun" | "simhei" | "stfangsong" | "stkaiti" | "stsong" | "stzhongsong" => {
+        "simsun" | "nsimsun" | "stfangsong" | "stkaiti" | "stsong" | "stzhongsong" => {
             Some(CJK_FALLBACK_SC)
         }
         "pmingliu" | "mingliu" | "dfkai-sb" | "microsoft jhenghei" | "microsoft jhenghei ui" => {
@@ -798,6 +798,11 @@ impl FontPool {
                 low.starts_with("zh-tw") || low.starts_with("zh-hk") || low.starts_with("zh-hant")
             }) {
                 CJK_FALLBACK_TC
+            } else if let Some(chain) = east_asia_family
+                .and_then(script_fallback_for_family)
+                .or_else(|| script_fallback_for_family(primary_family))
+            {
+                chain
             } else {
                 CJK_FALLBACK_SC
             };

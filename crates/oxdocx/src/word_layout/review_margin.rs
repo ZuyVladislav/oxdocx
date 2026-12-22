@@ -58,6 +58,10 @@ pub(crate) fn apply_review_margin(
         if ir.settings.mirror_margins {
             let mr = s.margins.right_pt;
             valid_bar_xs.push(mr - (mr * 0.5).clamp(8.0, 42.0) - 0.375);
+            valid_bar_xs.push(s.page_width_pt - mr + (mr * 0.5).clamp(8.0, 42.0) - 0.375);
+            if ir.margin_comments.enabled() {
+                valid_bar_xs.push(s.page_width_pt - mr + 3.0 - 0.375);
+            }
         }
     }
     let mut line_metrics_cache: HashMap<FontId, (f64, f64, f64, f64)> = HashMap::new();
@@ -912,10 +916,11 @@ fn font_revision_line_ratios(
 }
 
 fn refine_revision_decorations(
-    cmds: &mut [DrawCmd],
+    cmds: &mut Vec<DrawCmd>,
     pool: &FontPool,
     cache: &mut HashMap<FontId, (f64, f64, f64, f64)>,
 ) {
+    let mut deco_indices: Vec<usize> = Vec::new();
     let mut idx = 0usize;
     while idx < cmds.len() {
         match &mut cmds[idx] {
@@ -945,6 +950,7 @@ fn refine_revision_decorations(
                         && (*y1 - *y2).abs() < 0.01
                         && stroke.color == st_color
                     {
+                        let mut matched = false;
                         if is_ds && *y1 < base_y {
                             let sep = (sz * 0.13).clamp(1.0, 2.2);
                             let sy = if ds_seen == 0 {
@@ -956,11 +962,13 @@ fn refine_revision_decorations(
                             *y2 = sy;
                             stroke.width_pt = (sz * s_thick * 0.85).clamp(0.36, 1.8);
                             ds_seen += 1;
+                            matched = true;
                         } else if is_s && *y1 < base_y {
                             let sy = base_y - sz * s_pos;
                             *y1 = sy;
                             *y2 = sy;
                             stroke.width_pt = (sz * s_thick).clamp(0.36, 2.2);
+                            matched = true;
                         } else if is_du && *y1 > base_y {
                             let sep = (sz * 0.12).clamp(1.0, 2.0);
                             let uy = if du_seen == 0 {
@@ -972,11 +980,16 @@ fn refine_revision_decorations(
                             *y2 = uy;
                             stroke.width_pt = (sz * u_thick * 0.85).clamp(0.36, 1.8);
                             du_seen += 1;
+                            matched = true;
                         } else if is_u && *y1 > base_y {
                             let uy = base_y + sz * u_pos;
                             *y1 = uy;
                             *y2 = uy;
                             stroke.width_pt = (sz * u_thick).clamp(0.36, 2.5);
+                            matched = true;
+                        }
+                        if matched {
+                            deco_indices.push(look);
                         }
                         look += 1;
                     } else {
@@ -987,6 +1000,82 @@ fn refine_revision_decorations(
             _ => {}
         }
         idx += 1;
+    }
+
+    if deco_indices.is_empty() {
+        return;
+    }
+
+    // Convert refined text-decoration strokes to crisp filled rectangles and merge
+    // horizontally adjacent segments on the same baseline (word + space + word) so
+    // continuous revision underlines/strikethroughs match MS Word's FillRect geometry.
+    let mut active_runs: Vec<(usize, f64, f64, f64, f64, RgbColor)> = Vec::new();
+    let mut to_remove: Vec<bool> = vec![false; cmds.len()];
+    for &di in &deco_indices {
+        let DrawCmd::StrokeLine {
+            x1,
+            y1,
+            x2,
+            y2,
+            stroke,
+        } = cmds[di]
+        else {
+            continue;
+        };
+        if (y1 - y2).abs() >= 0.01 || stroke.width_pt <= 0.05 {
+            continue;
+        }
+        let lx = x1.min(x2);
+        let rx = x1.max(x2);
+        let w = rx - lx;
+        if w <= 0.05 {
+            continue;
+        }
+        let h = stroke.width_pt;
+        let top = y1 - h * 0.5;
+        let color = stroke.color;
+
+        if let Some(prev) = active_runs.iter_mut().rev().find(|p| {
+            p.5 == color
+                && (p.3 - top).abs() < 0.08
+                && (p.4 - h).abs() < 0.08
+                && lx <= p.2 + 0.75
+                && rx >= p.1 - 0.75
+        }) {
+            prev.1 = prev.1.min(lx);
+            prev.2 = prev.2.max(rx);
+            let prev_idx = prev.0;
+            let new_x = prev.1;
+            let new_w = prev.2 - prev.1;
+            if let DrawCmd::FillRect {
+                x: px,
+                w: pw,
+                ..
+            } = &mut cmds[prev_idx]
+            {
+                *px = new_x;
+                *pw = new_w;
+            }
+            to_remove[di] = true;
+        } else {
+            cmds[di] = DrawCmd::FillRect {
+                x: lx,
+                y: top,
+                w,
+                h,
+                color,
+            };
+            active_runs.push((di, lx, rx, top, h, color));
+        }
+    }
+
+    if to_remove.iter().any(|&r| r) {
+        let mut keep_idx = 0usize;
+        cmds.retain(|_| {
+            let keep = !to_remove[keep_idx];
+            keep_idx += 1;
+            keep
+        });
     }
 }
 
@@ -1277,18 +1366,20 @@ mod tests {
         match &cmds[0] {
             DrawCmd::ClipRect { ops, .. } => {
                 match &ops[1] {
-                    DrawCmd::StrokeLine { y1, stroke: st, .. } => {
-                        assert!((*y1 - (110.0 + 12.0 * u_pos)).abs() < 1e-4);
-                        assert!((st.width_pt - (12.0 * u_thick).clamp(0.36, 2.5)).abs() < 1e-4);
+                    DrawCmd::FillRect { y, h, .. } => {
+                        let exp_h = (12.0 * u_thick).clamp(0.36, 2.5);
+                        assert!(((*y + *h * 0.5) - (110.0 + 12.0 * u_pos)).abs() < 1e-4);
+                        assert!((*h - exp_h).abs() < 1e-4);
                     }
-                    _ => panic!("expected underline StrokeLine"),
+                    _ => panic!("expected underline FillRect"),
                 }
                 match &ops[2] {
-                    DrawCmd::StrokeLine { y1, stroke: st, .. } => {
-                        assert!((*y1 - (110.0 - 12.0 * s_pos)).abs() < 1e-4);
-                        assert!((st.width_pt - (12.0 * s_thick).clamp(0.36, 2.2)).abs() < 1e-4);
+                    DrawCmd::FillRect { y, h, .. } => {
+                        let exp_h = (12.0 * s_thick).clamp(0.36, 2.2);
+                        assert!(((*y + *h * 0.5) - (110.0 - 12.0 * s_pos)).abs() < 1e-4);
+                        assert!((*h - exp_h).abs() < 1e-4);
                     }
-                    _ => panic!("expected strike StrokeLine"),
+                    _ => panic!("expected strike FillRect"),
                 }
             }
             _ => panic!("expected ClipRect"),

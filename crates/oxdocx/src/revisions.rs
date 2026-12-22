@@ -815,18 +815,28 @@ fn cell_revision<'a>(node: Node<'a, '_>) -> Option<Revision<'a>> {
     })
 }
 
+fn table_has_table_level_revision(row: Node) -> bool {
+    let Some(tbl) = row.parent_element().filter(|p| is_w(*p, "tbl")) else {
+        return false;
+    };
+    child_w(tbl, "tblPr").is_some_and(|pr| child_w(pr, "tblPrChange").is_some())
+        || child_w(tbl, "tblGrid").is_some_and(|g| child_w(g, "tblGridChange").is_some())
+}
+
 fn row_has_revision(row: Node, inherited: Option<Revision>) -> bool {
-    inherited.is_some() || row.descendants().any(|n| {
-        n.tag_name().namespace() == Some(W_NS)
-            && matches!(
-                n.tag_name().name(),
-                "ins" | "del" | "moveFrom" | "moveTo" | "rPrChange" | "pPrChange"
-                    | "trPrChange" | "tcPrChange" | "tblPrExChange" | "numberingChange"
-                    | "sectPrChange" | "cellIns" | "cellDel" | "cellMerge"
-            )
-            && !n.ancestors().take_while(|a| *a != row).any(|a| is_w(a, "txbxContent"))
-            && in_selected_alternate_content(n)
-    })
+    inherited.is_some()
+        || table_has_table_level_revision(row)
+        || row.descendants().any(|n| {
+            n.tag_name().namespace() == Some(W_NS)
+                && matches!(
+                    n.tag_name().name(),
+                    "ins" | "del" | "moveFrom" | "moveTo" | "rPrChange" | "pPrChange"
+                        | "trPrChange" | "tcPrChange" | "tblPrExChange" | "numberingChange"
+                        | "sectPrChange" | "cellIns" | "cellDel" | "cellMerge"
+                )
+                && !n.ancestors().take_while(|a| *a != row).any(|a| is_w(a, "txbxContent"))
+                && in_selected_alternate_content(n)
+        })
 }
 
 fn is_removed_revision(node: Node) -> bool {

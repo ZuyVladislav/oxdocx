@@ -1498,12 +1498,35 @@ impl RPr {
 
     // List markers are ambiguous symbols. Test coverage in the slot that
     // would actually supply the glyph, before measuring the line.
-    fn marker_face(&self) -> &str {
+    pub(crate) fn marker_face(&self) -> &str {
         if self.east_asian_symbol_context() {
             &self.font
         } else {
             self.latin_high_ansi().unwrap_or(&self.font)
         }
+    }
+
+    pub(crate) fn apply_embedded_marker_fallback(&mut self, text: &str) -> bool {
+        if self.rtl
+            || self.complex.force == Some(true)
+            || !crate::metrics::has_active_embedded_fonts()
+        {
+            return false;
+        }
+        let mut chars = text.chars().filter(|ch| !ch.is_whitespace());
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && let Some(family) = crate::metrics::embedded_marker_fallback(
+                self.marker_face(),
+                self.bold,
+                self.italic,
+                ch,
+            )
+        {
+            self.font = family.to_owned();
+            self.high_ansi_font = None;
+            return true;
+        }
+        false
     }
 
     fn apply_complex_script_style(&mut self, declared_fonts: Option<&HashSet<String>>) {
@@ -1557,6 +1580,7 @@ pub struct PPr {
     pub bidi: bool,
     pub space_before_pt: f64,
     pub space_after_pt: f64,
+    pub(crate) inline_rule_descent_pad_pt: f64,
     pub before_auto: bool,
     pub after_auto: bool,
     pub line_val: Option<f64>,
@@ -1576,6 +1600,7 @@ pub struct PPr {
     pub style_ind_left: bool,
     pub style_ind_right: bool,
     pub style_ind_fh: bool,
+    pub(crate) list_style_ind_fh: bool,
     pub keep_next: bool,
     pub keep_lines: bool,
     pub page_break_before: bool,
@@ -1704,7 +1729,9 @@ impl PPr {
             // An inline rule thinner than its stroke supplies no descent for
             // the paragraph mark. Reserve the mark's depth below the rule.
             let metrics = crate::metrics::get_font_metrics(Some(&mark.font), mark.bold, mark.italic);
-            self.space_after_pt += (metrics.win_descent_ratio * mark.size_pt - height).max(0.0);
+            let pad = (metrics.win_descent_ratio * mark.size_pt - height).max(0.0);
+            self.space_after_pt += pad;
+            self.inline_rule_descent_pad_pt += pad;
         }
     }
     pub(crate) fn resolve_line_unit_spacing(&mut self, line_pt: f64, section_grid: bool) {
@@ -1761,11 +1788,16 @@ impl PPr {
         }
         if let Some(chars) = self.ind_left_chars.filter(|chars| *chars != 0) {
             let chars_pt = chars as f64 * grid_char_pt / 100.0;
+            let eff_raw_left = self.ind_left_raw_pt.unwrap_or(0.0);
             if self.ind_hanging_pt > 0.0
-                && let Some(raw_left) = self.ind_left_raw_pt
-                && ((raw_left - self.ind_hanging_pt) - chars_pt).abs() <= 0.6
+                && ((eff_raw_left - self.ind_hanging_pt) - chars_pt).abs() <= 0.6
             {
                 self.ind_left_pt = chars_pt + self.ind_hanging_pt;
+            } else if self.ind_hanging_pt > 0.0
+                && self.ind_left_raw_pt.is_none()
+                && self.ind_hanging_chars.is_some_and(|hc| hc > 0 && chars == -hc)
+            {
+                self.ind_left_pt = 0.0;
             } else {
                 self.ind_left_pt = chars_pt;
             }
@@ -3031,6 +3063,7 @@ impl StyleResolver {
             bidi: false,
             space_before_pt: 0.0,
             space_after_pt: 0.0,
+            inline_rule_descent_pad_pt: 0.0,
             before_auto: false,
             after_auto: false,
             line_val: None,
@@ -3050,6 +3083,7 @@ impl StyleResolver {
             style_ind_left: false,
             style_ind_right: false,
             style_ind_fh: false,
+            list_style_ind_fh: false,
             keep_next: false,
             keep_lines: false,
             page_break_before: false,
@@ -3389,7 +3423,9 @@ impl StyleResolver {
                 if res.num_id.is_some_and(|id| id > 0) {
                     res.style_ind_left |= pp.ind_left_pt.is_some();
                     res.style_ind_right |= pp.ind_right_pt.is_some();
-                    res.style_ind_fh |= pp.ind_hanging_pt.is_some() || pp.ind_first_pt.is_some();
+                    let sets_fh = pp.ind_hanging_pt.is_some() || pp.ind_first_pt.is_some();
+                    res.style_ind_fh |= sets_fh;
+                    res.list_style_ind_fh |= sets_fh;
                 }
             }
             if let Some(ref rp) = pst.rpr {

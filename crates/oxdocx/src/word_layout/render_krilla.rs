@@ -116,6 +116,10 @@ pub fn render_paginated_to_pdf(
         if ir.settings.mirror_margins {
             let mr = s.margins.right_pt;
             valid_bar_xs.push(mr - (mr * 0.5).clamp(8.0, 42.0) - 0.375);
+            valid_bar_xs.push(s.page_width_pt - mr + (mr * 0.5).clamp(8.0, 42.0) - 0.375);
+            if ir.margin_comments.enabled() {
+                valid_bar_xs.push(s.page_width_pt - mr + 3.0 - 0.375);
+            }
         }
     }
 
@@ -179,7 +183,7 @@ fn execute_draw_cmd(
             if *w > 0.05 && *h > 0.05 {
                 let is_change_bar = *color == RgbColor::BLACK
                     && (*w - 0.75).abs() < 0.005
-                    && *h > 1.5
+                    && *h > 3.0
                     && valid_bar_xs.iter().any(|&bx| (*x - bx).abs() < 2.0);
                 let (rx, rw) = if is_change_bar {
                     (*x - 0.1875, 1.125)

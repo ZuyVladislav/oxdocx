@@ -911,8 +911,9 @@ fn load_cached_latin_cloud_faces(
             .map(|(_, f)| f)
             .filter(|f| styles.insert((f.bold, f.italic)))
             .collect();
-        let min_faces = if subfamily_low.is_some() { 1 } else { 2 };
-        if styles.contains(&(false, false)) && styles.len() >= min_faces {
+        // Retain all cached faces whenever a valid Regular `(false, false)` face exists;
+        // single-face vs multi-face policy is applied per document in `add()`.
+        if styles.contains(&(false, false)) {
             collected
         } else {
             Vec::new()
@@ -973,6 +974,31 @@ fn requested_latin_cloud_families(
     out
 }
 
+fn font_table_not_truetype_families(parts: &HashMap<String, Vec<u8>>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Some(ft_raw) = crate::styles::document_rel_part(parts, "/fontTable", "word/fontTable.xml")
+    else {
+        return out;
+    };
+    if !contains_ascii_ci(ft_raw, b"nottruetype") {
+        return out;
+    }
+    let Some(doc) = std::str::from_utf8(ft_raw)
+        .ok()
+        .and_then(|xml| roxmltree::Document::parse(xml).ok())
+    else {
+        return out;
+    };
+    for font in doc.descendants().filter(|n| is_w(*n, "font")) {
+        if font.children().any(|c| is_w(c, "notTrueType")) {
+            if let Some(name) = attr_w(font, "name").map(str::trim).filter(|s| !s.is_empty()) {
+                out.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
 /// The renderer accepts supplemental faces per document. Keep document fonts
 /// and the native system font book ahead of optional locally cached faces.
 pub(crate) fn add(parts: &HashMap<String, Vec<u8>>, fonts: &mut Vec<EmbeddedFont>) {
@@ -992,6 +1018,7 @@ pub(crate) fn add(parts: &HashMap<String, Vec<u8>>, fonts: &mut Vec<EmbeddedFont
                 }
             }
             let dirs = cloud_latin_dirs(root);
+            let not_tt = font_table_not_truetype_families(parts);
             for requested in requested_latin_cloud_families(parts, dirs) {
                 if crate::metrics::has_exact_font(&requested)
                     || fonts
@@ -1016,7 +1043,14 @@ pub(crate) fn add(parts: &HashMap<String, Vec<u8>>, fonts: &mut Vec<EmbeddedFont
                         declared,
                         sub_low.as_deref(),
                     );
-                    if !faces.is_empty() {
+                    let min_faces = if sub_low.is_some()
+                        || !not_tt.contains(&requested.to_ascii_lowercase())
+                    {
+                        1
+                    } else {
+                        2
+                    };
+                    if faces.len() >= min_faces {
                         fonts.extend(faces);
                     }
                 }
@@ -1787,5 +1821,24 @@ mod tests {
         );
         let req: Vec<_> = requested_families(&parts).into_iter().collect();
         assert_eq!(req, vec!["HGPGothicE", "Klee One", "STKaiti", "Yu Mincho"]);
+    }
+
+    #[test]
+    fn font_table_not_truetype_collects_only_flagged_families() {
+        use crate::xml_util::W_NS;
+        let mut parts = HashMap::new();
+        parts.insert(
+            "word/fontTable.xml".into(),
+            format!(
+                r#"<w:fonts xmlns:w="{W_NS}">
+                    <w:font w:name="Legacy Display"><w:notTrueType/></w:font>
+                    <w:font w:name="Script Regular"><w:charset w:val="00"/></w:font>
+                </w:fonts>"#
+            )
+            .into_bytes(),
+        );
+        let flagged = font_table_not_truetype_families(&parts);
+        assert!(flagged.contains("legacy display"));
+        assert!(!flagged.contains("script regular"));
     }
 }

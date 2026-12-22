@@ -358,6 +358,7 @@ fn shape_single_face_piece(
                         | "DFKai-SB"
                         | "FangSong"
                         | "KaiTi"
+                        | "SimHei"
                         | "FangSong_GB2312"
                         | "KaiTi_GB2312"
                 ) && actual_ea_canon == Some("Microsoft YaHei")))
@@ -1430,6 +1431,7 @@ fn resolve_segment_vertical_ratios(
                         | "DFKai-SB"
                         | "FangSong"
                         | "KaiTi"
+                        | "SimHei"
                         | "FangSong_GB2312"
                         | "KaiTi_GB2312"
                 )

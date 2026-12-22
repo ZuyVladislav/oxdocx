@@ -602,6 +602,7 @@ pub struct ListLabel {
     pub marker_align: MarkerAlign,
     pub legacy_empty_rtl_bullet: bool,
     pub empty_bullet: bool,
+    pub explicit_font: bool,
     pub ind_left_pt: Option<f64>,
     pub ind_right_pt: Option<f64>,
     pub ind_hanging_pt: Option<f64>,
@@ -1014,6 +1015,7 @@ impl NumberingEngine {
             },
             legacy_empty_rtl_bullet,
             empty_bullet,
+            explicit_font: lvl_explicit_font.is_some(),
             ind_left_pt: lvl.ind_left_pt,
             ind_right_pt: if legacy_empty_rtl_bullet { None } else { lvl.ind_right_pt },
             ind_hanging_pt: lvl.ind_hanging_pt,
@@ -1572,5 +1574,37 @@ mod tests {
         assert_eq!(to_cjk_counting(1020, false), "一千零二十");
         assert_eq!(to_cjk_counting(10_005, false), "一万五");
         assert_eq!(to_cjk_counting(10_005, true), "一萬五");
+    }
+
+    #[test]
+    fn list_label_tracks_explicit_level_font_flag() {
+        let xml = format!(
+            r#"<w:numbering {W_NS_DECL}>
+  <w:abstractNum w:abstractNumId="7">
+    <w:lvl w:ilvl="0">
+      <w:numFmt w:val="bullet"/>
+      <w:lvlText w:val="●"/>
+      <w:rPr><w:rFonts w:ascii="Noto Sans Symbols" w:hAnsi="Noto Sans Symbols"/></w:rPr>
+    </w:lvl>
+    <w:lvl w:ilvl="1">
+      <w:numFmt w:val="bullet"/>
+      <w:lvlText w:val="●"/>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="15"><w:abstractNumId w:val="7"/></w:num>
+</w:numbering>"#
+        );
+        let (styles, mut eng) = make_engine(&xml);
+        let mut p0 = styles.base_ppr();
+        p0.num_id = Some(15);
+        p0.num_ilvl = 0;
+        let lbl0 = eng.next_label(&p0).unwrap();
+        assert!(lbl0.explicit_font);
+
+        let mut p1 = styles.base_ppr();
+        p1.num_id = Some(15);
+        p1.num_ilvl = 1;
+        let lbl1 = eng.next_label(&p1).unwrap();
+        assert!(!lbl1.explicit_font);
     }
 }

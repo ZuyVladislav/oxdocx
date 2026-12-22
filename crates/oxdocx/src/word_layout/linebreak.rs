@@ -1531,6 +1531,7 @@ fn position_line_items(
     } else if has_tabs {
         let mut cur_x = text_start_x;
         let mut idx = 0usize;
+        let mut used_non_left_or_leader_tab = false;
         while idx < line_tokens.len() {
             let tab_spec: Option<(TabStopIR, &ResolvedRunStyle)> = match &line_tokens[idx] {
                 AtomicToken::Tab { style, is_list_tab } => {
@@ -1587,6 +1588,21 @@ fn position_line_items(
             };
 
             if let Some((stop, style)) = tab_spec {
+                let is_ptab_here = matches!(line_tokens[idx], AtomicToken::PositionalTab { .. });
+                let is_list_tab_token = matches!(
+                    line_tokens[idx],
+                    AtomicToken::Tab {
+                        is_list_tab: true,
+                        ..
+                    }
+                );
+                if is_ptab_here
+                    || is_list_tab_token
+                    || stop.align != TabAlignKind::Left
+                    || stop.leader != TabLeaderKind::None
+                {
+                    used_non_left_or_leader_tab = true;
+                }
                 let chunk_start = idx + 1;
                 let mut chunk_end = chunk_start;
                 let mut chunk_w = 0.0f64;
@@ -1763,15 +1779,12 @@ fn position_line_items(
                 idx = chunk_end;
             }
         }
-        // ECMA-376 §17.3.1.13: centered or right-aligned lines containing only default
-        // left `<w:tab/>` characters (without explicit custom/positional/list/leader tabs)
+        // ECMA-376 §17.3.1.13: centered or right-aligned lines containing only
+        // leaderless left `<w:tab/>` stops (default or explicit `val="left"`)
         // align the full tabbed line extent within the column.
         if matches!(para.align, ParaAlign::Center | ParaAlign::Right)
             && !para.bidi
-            && para.tabs.iter().all(|t| t.align == TabAlignKind::Clear || t.is_num_tab)
-            && line_tokens
-                .iter()
-                .all(|t| !matches!(t, AtomicToken::PositionalTab { .. } | AtomicToken::Tab { is_list_tab: true, .. }))
+            && !used_non_left_or_leader_tab
         {
             let shift = match para.align {
                 ParaAlign::Center => ((line_max_x - cur_x) * 0.5).max(0.0),
@@ -3563,7 +3576,7 @@ pub(crate) fn east_asian_line_metrics(
         "BIZ UDPGothic" => (1802.0 / 2048.0, 246.0 / 2048.0, 1.0),
         "MS Gothic" | "MS PGothic" | "MS UI Gothic" | "MS Mincho" | "MS PMincho" | "SimSun"
         | "NSimSun" | "SimHei" | "PMingLiU" | "FangSong" | "KaiTi" => (220.0 / 256.0, 36.0 / 256.0, 1.0),
-        "DengXian" | "DengXian Light" => (1839.0 / 2048.0, 316.0 / 2048.0, 1.0),
+        "DengXian" | "DengXian Light" => (1839.0 / 2048.0, 316.0 / 2048.0, 2155.0 / 2048.0),
         "STZhongsong" => (0.8, 0.2, 1.0),
         "Yu Mincho" => (2038.0 / 2048.0, 598.0 / 2048.0, 2636.0 / 2048.0),
         "Microsoft JhengHei" => (2194.0 / 2048.0, 536.0 / 2048.0, 2730.0 / 2048.0),
@@ -3603,7 +3616,7 @@ fn compute_word_line_vertical(
                     .unwrap_or("Malgun Gothic")
             } else if matches!(
                 declared,
-                "FangSong" | "KaiTi" | "DFKai-SB" | "FangSong_GB2312" | "KaiTi_GB2312"
+                "FangSong" | "KaiTi" | "SimHei" | "DFKai-SB" | "FangSong_GB2312" | "KaiTi_GB2312"
             )
                 && actual != Some(declared)
                 && (crate::metrics::is_pure_rust() || !crate::metrics::has_exact_font(declared))
@@ -3612,7 +3625,12 @@ fn compute_word_line_vertical(
                     .filter(|a| {
                         !matches!(
                             *a,
-                            "FangSong" | "KaiTi" | "DFKai-SB" | "FangSong_GB2312" | "KaiTi_GB2312"
+                            "FangSong"
+                                | "KaiTi"
+                                | "SimHei"
+                                | "DFKai-SB"
+                                | "FangSong_GB2312"
+                                | "KaiTi_GB2312"
                         )
                     })
                     .unwrap_or("Microsoft YaHei")
@@ -5998,10 +6016,19 @@ fn resolve_list_tab_x(
         .iter()
         .find(|t| t.align == TabAlignKind::Left && t.pos_pt > after_marker_x + 0.01)
         .map(|t| t.pos_pt);
-    let hanging_next = (!skip_hanging_tab
-        && ind_first_line_pt < -0.01
-        && ind_left_pt > after_marker_x + 0.01)
-        .then_some(ind_left_pt);
+    let hanging_next = (!skip_hanging_tab && ind_first_line_pt < -0.01)
+        .then(|| {
+            if ind_left_pt > after_marker_x + 0.01 {
+                Some(ind_left_pt)
+            } else if tabs.iter().any(|t| t.is_num_tab && t.pos_pt <= 0.01)
+                && (after_marker_x - ind_left_pt).abs() <= 0.6
+            {
+                Some(ind_left_pt.max(after_marker_x))
+            } else {
+                None
+            }
+        })
+        .flatten();
     match (explicit_next, hanging_next) {
         (Some(ex), Some(hg)) => ex.min(hg),
         (Some(ex), None) => ex,

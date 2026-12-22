@@ -827,6 +827,7 @@ pub struct AnchoredTextBoxIR {
     pub inset_bottom_pt: f64,
     pub v_align: CellVAlign,
     pub auto_fit_height: bool,
+    pub clip_vert_overflow: bool,
     pub rotation_deg: f64,
     pub fill_color: Option<RgbColor>,
     pub border: Option<BorderStroke>,

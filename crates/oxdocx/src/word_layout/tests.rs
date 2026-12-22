@@ -11558,6 +11558,1486 @@ fn narrow_fixed_table_cell_clamps_excessive_first_line_across_adjacent_runs() {
 }
 
 #[test]
+fn revised_paragraph_final_line_change_bar_extends_across_space_after() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:spacing w:after="160" w:line="240" w:lineRule="auto"/></w:pPr>
+      <w:ins w:id="1" w:author="Reviewer"><w:r><w:t>Tracked paragraph with post spacing.</w:t></w:r></w:ins>
+    </w:p>
+    <w:p>
+      <w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>
+      <w:r><w:t>Unrevised following paragraph.</w:t></w:r>
+    </w:p>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[("word/document.xml", doc_xml)]);
+    let opts = CompileOptions {
+        revisions: crate::RevisionsMode::Markup,
+        comments: crate::CommentsMode::Hide,
+        ..Default::default()
+    };
+    let ir = extract_docx_bytes_to_ir(&bytes, &opts).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let paged = paginate_document(&ir, &mut pool, &mut mb);
+    assert_eq!(paged.pages.len(), 1);
+    let bar_h = paged.pages[0]
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            DrawCmd::FillRect { w, h, color, .. }
+                if *color == RgbColor::BLACK && (*w - 0.75).abs() < 0.01 =>
+            {
+                Some(*h)
+            }
+            _ => None,
+        })
+        .expect("change bar FillRect");
+    // Single 10pt line (~11.5pt) plus 8pt space_after (160 dxa) => >= 19pt.
+    assert!(
+        bar_h >= 19.0,
+        "final revised line change bar must extend across eff_after (8pt), got h={bar_h:.2}"
+    );
+}
+
+#[test]
+fn mirrored_margins_place_change_bar_on_outside_margin_of_odd_pages() {
+    let settings_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:mirrorMargins/>
+</w:settings>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:ins w:id="1" w:author="Editor"><w:r><w:t>Odd page revision.</w:t></w:r></w:ins></w:p>
+    <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+    <w:p><w:ins w:id="2" w:author="Editor"><w:r><w:t>Even page revision.</w:t></w:r></w:ins></w:p>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1224" w:right="1022" w:bottom="1224" w:left="1613"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[
+        ("word/document.xml", doc_xml),
+        ("word/settings.xml", settings_xml),
+    ]);
+    let opts = CompileOptions {
+        revisions: crate::RevisionsMode::Markup,
+        comments: crate::CommentsMode::Hide,
+        ..Default::default()
+    };
+    let ir = extract_docx_bytes_to_ir(&bytes, &opts).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let paged = paginate_document(&ir, &mut pool, &mut mb);
+    assert_eq!(paged.pages.len(), 2);
+    let find_bar_x = |page_idx: usize| -> f64 {
+        paged.pages[page_idx]
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawCmd::FillRect { x, w, color, .. }
+                    if *color == RgbColor::BLACK && (*w - 0.75).abs() < 0.01 =>
+                {
+                    Some(*x)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing change bar on page {page_idx}"))
+    };
+    let odd_x = find_bar_x(0);
+    let even_x = find_bar_x(1);
+    // Page width 612pt, outside margin 51.1pt: odd page bar near 612 - 51.1 + 25.55 = 586.45pt;
+    // even page outside margin is on the left near 51.1 - 25.55 = 25.55pt.
+    assert!(
+        odd_x > 570.0 && odd_x < 600.0,
+        "odd mirrored page change bar must sit on right outside margin (~586pt), got {odd_x:.2}"
+    );
+    assert!(
+        even_x > 15.0 && even_x < 40.0,
+        "even mirrored page change bar must sit on left outside margin (~25pt), got {even_x:.2}"
+    );
+}
+
+#[test]
+fn centered_paragraph_with_explicit_left_tab_centers_full_line_extent() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr>
+        <w:tabs><w:tab w:val="left" w:pos="5206"/></w:tabs>
+        <w:jc w:val="center"/>
+      </w:pPr>
+      <w:r><w:t>(Place)</w:t><w:tab/><w:t>(Date)</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr>
+        <w:tabs><w:tab w:val="right" w:pos="9000"/></w:tabs>
+        <w:jc w:val="center"/>
+      </w:pPr>
+      <w:r><w:t>LeftText</w:t><w:tab/><w:t>RightText</w:t></w:r>
+    </w:p>
+    <w:sectPr><w:pgSz w:w="11910" w:h="16840"/><w:pgMar w:top="1040" w:right="708" w:bottom="280" w:left="850"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[("word/document.xml", doc_xml)]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+
+    let BlockIR::Paragraph(p0) = &ir.sections[0].blocks[0] else {
+        panic!("expected p0");
+    };
+    let lines0 = super::linebreak::layout_paragraph_lines(p0, 517.6, &ir.settings, &mut pool, &mut mb, None);
+    let place_x = lines0[0]
+        .items
+        .iter()
+        .find_map(|(x, it)| match it {
+            super::linebreak::PlacedInline::Text(s) if s.text.contains("Place") => Some(*x),
+            _ => None,
+        })
+        .expect("Place");
+    let date_x = lines0[0]
+        .items
+        .iter()
+        .find_map(|(x, it)| match it {
+            super::linebreak::PlacedInline::Text(s) if s.text.contains("Date") => Some(*x),
+            _ => None,
+        })
+        .expect("Date");
+    assert!(
+        place_x > 80.0 && ((date_x - place_x) - 260.3).abs() < 1.0,
+        "centered line with leaderless explicit left tab must shift whole extent while keeping 260.3pt tab span: place_x={place_x:.2}, date_x={date_x:.2}"
+    );
+
+    let BlockIR::Paragraph(p1) = &ir.sections[0].blocks[1] else {
+        panic!("expected p1");
+    };
+    let lines1 = super::linebreak::layout_paragraph_lines(p1, 517.6, &ir.settings, &mut pool, &mut mb, None);
+    let left_x = lines1[0]
+        .items
+        .iter()
+        .find_map(|(x, it)| match it {
+            super::linebreak::PlacedInline::Text(s) if s.text.contains("LeftText") => Some(*x),
+            _ => None,
+        })
+        .expect("LeftText");
+    assert!(
+        left_x < 5.0,
+        "centered paragraph using explicit right tab must remain anchored at left margin, got left_x={left_x:.2}"
+    );
+}
+
+#[test]
+fn header_wrapping_anchor_exclusions_shift_following_header_paragraph() {
+    let rels_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+</Relationships>"#;
+    let hdr_rels_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img1.png"/>
+</Relationships>"#;
+    let header_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+       xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:p>
+    <w:r>
+      <w:drawing>
+        <wp:anchor distT="0" distB="0" distL="0" distR="114300" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">
+          <wp:simplePos x="0" y="0"/>
+          <wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH>
+          <wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>
+          <wp:extent cx="1905000" cy="635000"/>
+          <wp:wrapThrough wrapText="bothSides"/>
+          <wp:docPr id="1" name="Logo"/>
+          <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
+            <pic:pic>
+              <pic:nvPicPr><pic:cNvPr id="1" name="Logo"/><pic:cNvPicPr/></pic:nvPicPr>
+              <pic:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>
+              <pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1905000" cy="635000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>
+            </pic:pic>
+          </a:graphicData></a:graphic>
+        </wp:anchor>
+      </w:drawing>
+    </w:r>
+  </w:p>
+  <w:p><w:r><w:t>HEADER_LABEL</w:t></w:r></w:p>
+</w:hdr>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p><w:r><w:t>Body text.</w:t></w:r></w:p>
+    <w:sectPr>
+      <w:headerReference w:type="default" r:id="rId1"/>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/>
+    </w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx_bytes(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/_rels/document.xml.rels", rels_xml.as_bytes()),
+        ("word/header1.xml", header_xml.as_bytes()),
+        ("word/_rels/header1.xml.rels", hdr_rels_xml.as_bytes()),
+        ("word/media/img1.png", TINY_1X1_PNG),
+    ]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let paged = paginate_document(&ir, &mut pool, &mut mb);
+    assert_eq!(paged.pages.len(), 1);
+    let lbl_x = paged.pages[0]
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            DrawCmd::TextSegment { x, seg, .. } if seg.text.contains("HEADER_LABEL") => Some(*x),
+            _ => None,
+        })
+        .expect("HEADER_LABEL");
+    // Left margin 72pt + image 150pt + distR 9pt = 231pt.
+    assert!(
+        lbl_x > 220.0,
+        "header paragraph beside wrapThrough logo (150pt + 9pt) must wrap right of logo, got x={lbl_x:.2}"
+    );
+}
+
+#[test]
+fn num_id_zero_preserves_non_list_ancestor_hanging_indent() {
+    let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="HangingBase">
+    <w:name w:val="HangingBase"/>
+    <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="NumberedChild">
+    <w:name w:val="NumberedChild"/>
+    <w:basedOn w:val="HangingBase"/>
+    <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+  </w:style>
+</w:styles>"#;
+    let numbering_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="0">
+    <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+</w:numbering>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="NumberedChild"/><w:numPr><w:numId w:val="0"/></w:numPr></w:pPr>
+      <w:r><w:t>Paragraph keeping non-list ancestor hanging indent.</w:t></w:r>
+    </w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[
+        ("word/document.xml", doc_xml),
+        ("word/styles.xml", styles_xml),
+        ("word/numbering.xml", numbering_xml),
+    ]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let BlockIR::Paragraph(p) = &ir.sections[0].blocks[0] else {
+        panic!("expected paragraph");
+    };
+    assert!(p.list_marker.is_none());
+    assert!(
+        (p.ind_left_pt - 36.0).abs() < 0.5 && (p.ind_first_line_pt + 18.0).abs() < 0.5,
+        "non-list ancestor hanging indent must be preserved when numId=0 cancels child numbering: left={:.2}, first={:.2}",
+        p.ind_left_pt,
+        p.ind_first_line_pt
+    );
+}
+
+#[test]
+fn rotated_anchor_aligns_by_visual_bounding_box() {
+    let png_1x1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+        0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/rot.png"/>
+</Relationships>"#;
+    // Unrotated 200pt x 40pt (2540000 x 508000 EMU), rotated 90 deg (5400000).
+    // Visual AABB is 40pt x 200pt; page width 600pt (12000 dxa), right margin 72pt (1440 dxa),
+    // so right margin edge is 528pt and visual left edge is 488pt -> unrotated center X = 508pt -> ax = 408pt.
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:body>
+    <w:p>
+      <w:r>
+        <w:drawing>
+          <wp:anchor behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1" relativeHeight="1">
+            <wp:simplePos x="0" y="0"/>
+            <wp:positionH relativeFrom="margin"><wp:align>right</wp:align></wp:positionH>
+            <wp:positionV relativeFrom="margin"><wp:align>top</wp:align></wp:positionV>
+            <wp:extent cx="2540000" cy="508000"/>
+            <wp:wrapNone/>
+            <wp:docPr id="1" name="Rotated"/>
+            <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
+              <pic:pic>
+                <pic:nvPicPr><pic:cNvPr id="1" name="Rotated"/><pic:cNvPicPr/></pic:nvPicPr>
+                <pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill>
+                <pic:spPr><a:xfrm rot="5400000"><a:off x="0" y="0"/><a:ext cx="2540000" cy="508000"/></a:xfrm></pic:spPr>
+              </pic:pic>
+            </a:graphicData></a:graphic>
+          </wp:anchor>
+        </w:drawing>
+      </w:r>
+    </w:p>
+    <w:sectPr><w:pgSz w:w="12000" w:h="16000"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx_raw(&[
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/media/rot.png", png_1x1),
+    ]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut math_bank = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let pag = paginate_document(&ir, &mut pool, &mut math_bank);
+    let (cx, cy) = pag.pages[0]
+        .ops
+        .iter()
+        .chain(&pag.pages[0].fg_ops)
+        .find_map(|op| match op {
+            DrawCmd::RotatedGroup { pivot_x, pivot_y, .. } => Some((*pivot_x, *pivot_y)),
+            _ => None,
+        })
+        .expect("rotated image draw cmd");
+    assert!(
+        (cx - 508.0).abs() < 1.5,
+        "rotated right-aligned anchor center X must align visual right edge to 528pt (cx=508pt), got cx={cx:.2}"
+    );
+    assert!(
+        (cy - 172.0).abs() < 1.5,
+        "rotated top-aligned anchor center Y must align visual top edge to 72pt (cy=172pt), got cy={cy:.2}"
+    );
+}
+
+#[test]
+fn tbl_pr_ex_row_jc_and_sub_four_pt_auto_spacer_row() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tblPr><w:tblW w:w="8000" w:type="dxa"/><w:jc w:val="left"/></w:tblPr>
+      <w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="6000"/></w:tblGrid>
+      <w:tr>
+        <w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p></w:tc>
+        <w:tc><w:tcPr><w:tcW w:w="6000" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tblPrEx><w:jc w:val="right"/></w:tblPrEx>
+        <w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>RIGHT_ROW</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[("word/document.xml", doc_xml)]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut math_bank = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let pag = paginate_document(&ir, &mut pool, &mut math_bank);
+    let (rx, ry) = pag.pages[0]
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            DrawCmd::TextSegment { x, baseline_y, seg, .. } if seg.text.contains("RIGHT_ROW") => {
+                Some((*x, *baseline_y))
+            }
+            _ => None,
+        })
+        .expect("RIGHT_ROW");
+    // Body width = 595.3 - 144 = 451.3pt; right edge = 523.3pt; 100pt cell starts near 423.3pt.
+    assert!(
+        rx > 410.0,
+        "row with tblPrEx jc=right must shift narrow cell to right edge (~423pt), got x={rx:.2}"
+    );
+    // First row has 1pt font -> height ~1.2pt (well below 4pt), so row 2 baseline is below 72 + 1.2 + 11.
+    assert!(
+        ry < 86.0,
+        "1pt Auto spacer row must not be inflated to 4pt floor, got row 2 baseline y={ry:.2}"
+    );
+}
+
+#[test]
+fn split_center_aligned_atleast_row_retains_min_height_on_continuation() {
+    let mut paras = String::new();
+    for i in 1..=8 {
+        paras.push_str(&format!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>Line {i}</w:t></w:r></w:p>"#
+        ));
+    }
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tblPr><w:tblW w:w="6000" w:type="dxa"/></w:tblPr>
+      <w:tblGrid><w:gridCol w:w="6000"/></w:tblGrid>
+      <w:tr>
+        <w:trPr><w:trHeight w:val="1200" w:hRule="atLeast"/></w:trPr>
+        <w:tc><w:tcPr><w:tcW w:w="6000" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>{paras}</w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:tcPr><w:tcW w:w="6000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>FOLLOW_ROW</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:sectPr><w:pgSz w:w="11906" w:h="3600"/><w:pgMar w:top="720" w:right="1440" w:bottom="720" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>"#
+    );
+    let bytes = build_test_docx(&[("word/document.xml", &doc_xml)]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut math_bank = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let pag = paginate_document(&ir, &mut pool, &mut math_bank);
+    assert!(pag.pages.len() >= 2, "row must split onto page 2");
+    let follow_y = pag.pages[1]
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            DrawCmd::TextSegment { baseline_y, seg, .. } if seg.text.contains("FOLLOW_ROW") => {
+                Some(*baseline_y)
+            }
+            _ => None,
+        })
+        .expect("FOLLOW_ROW on page 2");
+    // Top margin 36pt + continued row atLeast floor 60pt (1200 twips) -> FOLLOW_ROW starts >= 96pt.
+    assert!(
+        follow_y >= 96.0,
+        "center-aligned atLeast split row must preserve 60pt floor on continuation page, got FOLLOW_ROW y={follow_y:.2}"
+    );
+}
+
+#[test]
+fn continuous_section_overflow_collapses_first_block_before_against_carried_after() {
+    let mut filler = String::new();
+    for i in 1..=9 {
+        filler.push_str(&format!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>Filler {i}</w:t></w:r></w:p>"#
+        ));
+    }
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    {filler}
+    <w:p>
+      <w:pPr>
+        <w:spacing w:before="0" w:after="240" w:line="240" w:lineRule="auto"/>
+        <w:sectPr><w:pgSz w:w="11906" w:h="4300"/><w:pgMar w:top="720" w:right="1440" w:bottom="720" w:left="1440"/></w:sectPr>
+      </w:pPr>
+      <w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>Outgoing carrier</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:spacing w:before="480" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>
+      <w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>NEXT_SEC_OPEN</w:t></w:r>
+    </w:p>
+    <w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="11906" w:h="4300"/><w:pgMar w:top="720" w:right="1440" w:bottom="720" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>"#
+    );
+    let bytes = build_test_docx(&[("word/document.xml", &doc_xml)]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut math_bank = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let pag = paginate_document(&ir, &mut pool, &mut math_bank);
+    assert_eq!(pag.pages.len(), 2, "opening paragraph of continuous section must overflow to page 2");
+    let open_y = pag.pages[1]
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            DrawCmd::TextSegment { baseline_y, seg, .. } if seg.text.contains("NEXT_SEC_OPEN") => {
+                Some(*baseline_y)
+            }
+            _ => None,
+        })
+        .expect("NEXT_SEC_OPEN on page 2");
+    // Top margin 36pt + collapsed space_before (24pt - 12pt carried_after = 12pt) + ~11pt ascent = ~59pt (not ~71pt).
+    assert!(
+        open_y < 64.0,
+        "overflowing opening block of continuous section must collapse before against outgoing carried_after, got y={open_y:.2}"
+    );
+}
+
+#[test]
+fn grid_character_indents_use_normal_font_size_and_cancel_negative_hanging_chars() {
+    let styles_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults>
+    <w:rPrDefault><w:rPr><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr></w:rPrDefault>
+  </w:docDefaults>
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+    <w:name w:val="Normal"/>
+    <w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>
+  </w:style>
+</w:styles>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:ind w:leftChars="200"/></w:pPr>
+      <w:r><w:t>Normal-based leftChars</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:ind w:leftChars="-200" w:hangingChars="200" w:hanging="480"/></w:pPr>
+      <w:r><w:t>Negative leftChars matching hangingChars</w:t></w:r>
+    </w:p>
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+      <w:docGrid w:type="lines" w:linePitch="312"/>
+    </w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[
+        ("word/styles.xml", styles_xml),
+        ("word/document.xml", doc_xml),
+    ]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let BlockIR::Paragraph(p0) = &ir.sections[0].blocks[0] else {
+        panic!("expected p0");
+    };
+    let BlockIR::Paragraph(p1) = &ir.sections[0].blocks[1] else {
+        panic!("expected p1");
+    };
+    assert!(
+        (p0.ind_left_pt - 24.0).abs() < 0.25,
+        "leftChars=200 must resolve against Normal 12pt (24pt), not docDefaults 10.5pt (21pt), got {:.2}",
+        p0.ind_left_pt
+    );
+    assert!(
+        p1.ind_left_pt.abs() < 0.25,
+        "leftChars=-200 paired with hangingChars=200 and no explicit w:left must clamp left indent to 0pt, got {:.2}",
+        p1.ind_left_pt
+    );
+}
+
+#[test]
+fn dengxian_12pt_on_standard_docgrid_advances_two_grid_rows() {
+    let settings_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:compat><w:useFELayout/></w:compat>
+</w:settings>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:rPr><w:rFonts w:eastAsia="DengXian"/><w:sz w:val="21"/></w:rPr></w:pPr>
+      <w:r><w:rPr><w:rFonts w:eastAsia="DengXian"/><w:sz w:val="21"/></w:rPr><w:t>十点五磅等线</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:rPr><w:rFonts w:eastAsia="DengXian"/><w:sz w:val="24"/></w:rPr></w:pPr>
+      <w:r><w:rPr><w:rFonts w:eastAsia="DengXian"/><w:sz w:val="24"/></w:rPr><w:t>十二磅等线</w:t></w:r>
+    </w:p>
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+      <w:docGrid w:type="lines" w:linePitch="312"/>
+    </w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[
+        ("word/settings.xml", settings_xml),
+        ("word/document.xml", doc_xml),
+    ]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut math_bank = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let BlockIR::Paragraph(p105) = &ir.sections[0].blocks[0] else {
+        panic!("expected p105");
+    };
+    let BlockIR::Paragraph(p12) = &ir.sections[0].blocks[1] else {
+        panic!("expected p12");
+    };
+    let l105 = super::linebreak::layout_paragraph_lines(p105, 400.0, &ir.settings, &mut pool, &mut math_bank, None);
+    let l12 = super::linebreak::layout_paragraph_lines(p12, 400.0, &ir.settings, &mut pool, &mut math_bank, None);
+    assert!(
+        (l105[0].height_pt - 15.6).abs() < 0.25,
+        "DengXian 10.5pt on 15.6pt docGrid must stay 1 grid row (15.6pt), got {:.2}",
+        l105[0].height_pt
+    );
+    assert!(
+        (l12[0].height_pt - 31.2).abs() < 0.25,
+        "DengXian 12pt on 15.6pt docGrid must advance to 2 grid rows (31.2pt), got {:.2}",
+        l12[0].height_pt
+    );
+}
+
+#[test]
+fn table_vmerge_continue_direct_tc_mar_shares_row_padding() {
+    let make_doc = |cont_tcmar: &str| {
+        let body = format!(
+            r#"<w:tbl>
+  <w:tblPr>
+    <w:tblW w:w="8000" w:type="dxa"/>
+    <w:tblCellMar>
+      <w:top w:w="0" w:type="dxa"/>
+      <w:bottom w:w="0" w:type="dxa"/>
+    </w:tblCellMar>
+  </w:tblPr>
+  <w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>
+  <w:tr>
+    <w:tc>
+      <w:tcPr><w:vMerge w:val="restart"/></w:tcPr>
+      <w:p><w:r><w:t>SpanTop</w:t></w:r></w:p>
+    </w:tc>
+    <w:tc>
+      <w:p><w:r><w:t>RowZero</w:t></w:r></w:p>
+    </w:tc>
+  </w:tr>
+  <w:tr>
+    <w:tc>
+      <w:tcPr><w:vMerge/>{cont_tcmar}</w:tcPr>
+      <w:p/>
+    </w:tc>
+    <w:tc>
+      <w:p><w:r><w:t>RowOne</w:t></w:r></w:p>
+    </w:tc>
+  </w:tr>
+  <w:tr>
+    <w:tc><w:p><w:r><w:t>LeftTwo</w:t></w:r></w:p></w:tc>
+    <w:tc><w:p><w:r><w:t>RowTwo</w:t></w:r></w:p></w:tc>
+  </w:tr>
+</w:tbl>"#
+        );
+        let bytes = minimal_docx(&body);
+        let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+        let mut pool = FontPool::new(&ir.embedded_fonts);
+        let mut math_bank = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+        let paginated = paginate_document(&ir, &mut pool, &mut math_bank);
+        paginated.pages[0]
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawCmd::TextSegment { baseline_y, seg, .. } if seg.text.contains("RowTwo") => {
+                    Some(*baseline_y)
+                }
+                _ => None,
+            })
+            .expect("RowTwo baseline")
+    };
+
+    let y_plain = make_doc("");
+    let y_padded = make_doc(
+        r#"<w:tcMar><w:top w:w="144" w:type="dxa"/><w:bottom w:w="144" w:type="dxa"/></w:tcMar>"#,
+    );
+    let delta = y_padded - y_plain;
+    assert!(
+        (delta - 14.4).abs() < 0.75,
+        "vMerge=continue direct top+bottom tcMar (14.4pt) must expand shared row height, got delta={delta:.2} (plain={y_plain:.2}, padded={y_padded:.2})"
+    );
+}
+
+#[test]
+fn polygon_through_wrap_preserves_concave_pocket_while_tight_uses_envelope() {
+    // U-shaped concave polygon in normalized [0..1] coordinates:
+    // left arm x in [0.0, 0.25], right arm x in [0.75, 1.0], bottom bridge y in [0.6, 1.0].
+    let u_poly: Vec<(f64, f64)> = vec![
+        (0.0, 0.0),
+        (0.25, 0.0),
+        (0.25, 0.6),
+        (0.75, 0.6),
+        (0.75, 0.0),
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.0, 1.0),
+    ];
+
+    let mut through_out = Vec::new();
+    super::paginator::push_polygon_float_exclusions(
+        &mut through_out,
+        100.0,
+        50.0,
+        100.0,
+        100.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        WrapMode::Through(WrapSide::BothSides),
+        &u_poly,
+        None,
+        None,
+    );
+    let upper_through: Vec<_> = through_out
+        .iter()
+        .filter(|e| e.y_top_pt < 95.0 && e.y_bottom_pt > 65.0)
+        .collect();
+    assert!(
+        upper_through.iter().any(|e| e.x_left_pt <= 101.0 && e.x_right_pt <= 126.0)
+            && upper_through.iter().any(|e| e.x_left_pt >= 174.0 && e.x_right_pt >= 199.0),
+        "WrapMode::Through must emit separate left/right exclusion arms around the concave pocket: {upper_through:?}"
+    );
+    assert!(
+        !upper_through.iter().any(|e| e.x_left_pt < 130.0 && e.x_right_pt > 170.0),
+        "WrapMode::Through must not seal the concave interior pocket: {upper_through:?}"
+    );
+
+    let mut tight_out = Vec::new();
+    super::paginator::push_polygon_float_exclusions(
+        &mut tight_out,
+        100.0,
+        50.0,
+        100.0,
+        100.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        WrapMode::Tight(WrapSide::BothSides),
+        &u_poly,
+        None,
+        None,
+    );
+    let upper_tight: Vec<_> = tight_out
+        .iter()
+        .filter(|e| e.y_top_pt < 95.0 && e.y_bottom_pt > 65.0)
+        .collect();
+    assert!(
+        !upper_tight.is_empty()
+            && upper_tight.iter().all(|e| e.x_left_pt <= 101.0 && e.x_right_pt >= 199.0),
+        "WrapMode::Tight must enclose the outer contour across the concave top: {upper_tight:?}"
+    );
+}
+
+#[test]
+fn inline_zero_height_connector_preserves_zero_height_without_double_descent() {
+    let body = r#"
+<w:p>
+  <w:pPr><w:rPr><w:rFonts w:ascii="Georgia" w:hAnsi="Georgia"/><w:sz w:val="16"/></w:rPr></w:pPr>
+  <w:r>
+    <w:rPr><w:rFonts w:ascii="Georgia" w:hAnsi="Georgia"/><w:sz w:val="16"/></w:rPr>
+    <w:drawing>
+      <wp:inline distT="0" distB="0" distL="0" distR="0"
+        xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+        xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+        xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+        <wp:extent cx="4572000" cy="0"/>
+        <wp:docPr id="1" name="RuleConnector"/>
+        <a:graphic>
+          <a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+            <wps:wsp>
+              <wps:spPr>
+                <a:xfrm><a:off x="0" y="0"/><a:ext cx="4572000" cy="0"/></a:xfrm>
+                <a:prstGeom prst="line"><a:avLst/></a:prstGeom>
+                <a:noFill/>
+                <a:ln w="9525"><a:solidFill><a:srgbClr val="333333"/></a:solidFill></a:ln>
+              </wps:spPr>
+            </wps:wsp>
+          </a:graphicData>
+        </a:graphic>
+      </wp:inline>
+    </w:drawing>
+  </w:r>
+</w:p>
+<w:p><w:r><w:t>AfterRule</w:t></w:r></w:p>"#;
+    let bytes = minimal_docx(body);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let para = match &ir.sections[0].blocks[0] {
+        BlockIR::Paragraph(p) => p,
+        _ => unreachable!(),
+    };
+    assert!(
+        para.space_after_pt.abs() < 0.05,
+        "direct-layout must subtract inline rule descent pad instead of doubling space_after_pt (got {})",
+        para.space_after_pt
+    );
+    let has_compact_rule = para.inlines.iter().any(|inl| match inl {
+        InlineIR::InlineImage(im) => im.height_pt <= 4.0,
+        InlineIR::InlineComposite(c) => c.height_pt <= 4.0,
+        _ => false,
+    });
+    assert!(
+        has_compact_rule,
+        "explicit cy=0 inline connector must not fall back to 24pt default height: {:?}",
+        para.inlines
+    );
+}
+
+#[test]
+fn inline_table_picture_keeps_compact_visual_effect_extent() {
+    let png_1x1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pixel.png"/>
+</Relationships>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:body>
+    <w:tbl>
+      <w:tblGrid><w:gridCol w:w="3600"/></w:tblGrid>
+      <w:tr><w:tc><w:p><w:r><w:drawing>
+        <wp:inline distT="0" distB="0" distL="0" distR="0">
+          <wp:extent cx="635000" cy="635000"/>
+          <wp:effectExtent l="6350" t="6350" r="6350" b="6350"/>
+          <wp:docPr id="1" name="CellPic"/>
+          <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
+            <pic:pic>
+              <pic:nvPicPr><pic:cNvPr id="1" name="CellPic"/><pic:cNvPicPr/></pic:nvPicPr>
+              <pic:blipFill><a:blip r:embed="rIdImg"/><a:stretch/></pic:blipFill>
+              <pic:spPr>
+                <a:xfrm><a:off x="0" y="0"/><a:ext cx="635000" cy="635000"/></a:xfrm>
+                <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                <a:ln w="12700"><a:noFill/><a:prstDash val="solid"/></a:ln>
+              </pic:spPr>
+            </pic:pic>
+          </a:graphicData></a:graphic>
+        </wp:inline>
+      </w:drawing></w:r></w:p></w:tc></w:tr>
+    </w:tbl>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx_raw(&[
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/media/pixel.png", png_1x1),
+    ]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let tbl = match &ir.sections[0].blocks[0] {
+        BlockIR::Table(t) => t,
+        _ => unreachable!(),
+    };
+    let para = match &tbl.rows[0].cells[0].blocks[0] {
+        BlockIR::Paragraph(p) => p,
+        _ => unreachable!(),
+    };
+    let img = para.inlines.iter().find_map(|inl| match inl {
+        InlineIR::InlineImage(im) => Some(im),
+        _ => None,
+    }).expect("inline image in table cell");
+    assert!(
+        (img.effect_top_pt - 0.5).abs() < 0.05 && (img.effect_bottom_pt - 0.5).abs() < 0.05,
+        "compact 0.5pt effectExtent on bordered table inline image must be preserved (got t={}, b={})",
+        img.effect_top_pt,
+        img.effect_bottom_pt
+    );
+}
+
+#[test]
+fn textbox_no_autofit_without_overflow_hides_second_overflow_line() {
+    let body = r#"
+<w:p>
+  <w:r>
+    <w:drawing>
+      <wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"
+        xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+        xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+        xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+        <wp:simplePos x="0" y="0"/>
+        <wp:positionH relativeFrom="page"><wp:posOffset>914400</wp:posOffset></wp:positionH>
+        <wp:positionV relativeFrom="page"><wp:posOffset>914400</wp:posOffset></wp:positionV>
+        <wp:extent cx="914400" cy="228600"/>
+        <wp:wrapNone/>
+        <wp:docPr id="1" name="ClippedBox"/>
+        <a:graphic>
+          <a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+            <wps:wsp>
+              <wps:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr>
+              <wps:txbx>
+                <w:txbxContent>
+                  <w:p><w:r><w:rPr><w:sz w:val="28"/></w:rPr><w:t>FirstVisibleLine</w:t></w:r></w:p>
+                  <w:p><w:r><w:rPr><w:sz w:val="28"/></w:rPr><w:t>HiddenOverflowLine</w:t></w:r></w:p>
+                </w:txbxContent>
+              </wps:txbx>
+              <wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0" anchor="t"><a:noAutofit/></wps:bodyPr>
+            </wps:wsp>
+          </a:graphicData>
+        </a:graphic>
+      </wp:anchor>
+    </w:drawing>
+  </w:r>
+</w:p>"#;
+    let bytes = minimal_docx(body);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut math_bank = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let paginated = paginate_document(&ir, &mut pool, &mut math_bank);
+    let all_text: String = paginated.pages[0]
+        .fg_ops
+        .iter()
+        .chain(paginated.pages[0].ops.iter())
+        .filter_map(|op| match op {
+            DrawCmd::TextSegment { seg, .. } => Some(seg.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        all_text.contains("FirstVisibleLine"),
+        "first line of noAutofit textbox must stay visible: {all_text:?}"
+    );
+    assert!(
+        !all_text.contains("HiddenOverflowLine"),
+        "second line beyond fixed box height without vertOverflow=overflow must be hidden: {all_text:?}"
+    );
+}
+
+#[test]
+fn vmerge_continue_shared_margins_expand_at_least_row_height() {
+    let make_doc = |continue_tc_mar: &str| -> f64 {
+        let body = format!(
+            r#"
+<w:tbl>
+  <w:tblGrid><w:gridCol w:w="2400"/><w:gridCol w:w="4800"/></w:tblGrid>
+  <w:tr>
+    <w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Span</w:t></w:r></w:p></w:tc>
+    <w:tc><w:p><w:r><w:t>Top</w:t></w:r></w:p></w:tc>
+  </w:tr>
+  <w:tr>
+    <w:trPr><w:cantSplit/><w:trHeight w:val="600" w:hRule="atLeast"/></w:trPr>
+    <w:tc><w:tcPr><w:vMerge/>{continue_tc_mar}</w:tcPr><w:p/></w:tc>
+    <w:tc><w:p><w:r><w:t>RowTwo</w:t></w:r></w:p></w:tc>
+  </w:tr>
+  <w:tr>
+    <w:tc><w:p><w:r><w:t>After</w:t></w:r></w:p></w:tc>
+    <w:tc><w:p><w:r><w:t>RowThree</w:t></w:r></w:p></w:tc>
+  </w:tr>
+</w:tbl>"#
+        );
+        let bytes = minimal_docx(&body);
+        let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+        let mut pool = FontPool::new(&ir.embedded_fonts);
+        let mut math_bank = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+        let paginated = paginate_document(&ir, &mut pool, &mut math_bank);
+        paginated.pages[0]
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawCmd::TextSegment { baseline_y, seg, .. } if seg.text.contains("RowThree") => {
+                    Some(*baseline_y)
+                }
+                _ => None,
+            })
+            .expect("RowThree baseline")
+    };
+
+    let y_plain = make_doc("");
+    let y_padded = make_doc(
+        r#"<w:tcMar><w:top w:w="144" w:type="dxa"/><w:bottom w:w="144" w:type="dxa"/></w:tcMar>"#,
+    );
+    assert!(
+        y_padded - y_plain > 10.0,
+        "shared row tcMar from sibling vMerge=continue cell must add to atLeast row floor (plain={y_plain:.2}, padded={y_padded:.2})"
+    );
+}
+
+#[test]
+fn mirrored_margin_review_pane_places_odd_change_bar_between_body_and_pane() {
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdSettings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
+  <Relationship Id="rIdComments" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>
+</Relationships>"#;
+    let settings_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:mirrorMargins/>
+</w:settings>"#;
+    let comments_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:comment w:id="0" w:author="Reviewer" w:date="2026-01-01T00:00:00Z">
+    <w:p><w:r><w:t>Margin note</w:t></w:r></w:p>
+  </w:comment>
+</w:comments>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:commentRangeStart w:id="0"/>
+      <w:ins w:id="1" w:author="Editor" w:date="2026-01-01T00:00:00Z">
+        <w:r><w:t>Inserted mirrored line</w:t></w:r>
+      </w:ins>
+      <w:commentRangeEnd w:id="0"/>
+      <w:r><w:commentReference w:id="0"/></w:r>
+    </w:p>
+    <w:sectPr>
+      <w:pgSz w:w="12240" w:h="15840"/>
+      <w:pgMar w:top="1440" w:right="1080" w:bottom="1440" w:left="2160"/>
+    </w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[
+        ("_rels/.rels", root_rels),
+        ("word/_rels/document.xml.rels", doc_rels),
+        ("word/settings.xml", settings_xml),
+        ("word/comments.xml", comments_xml),
+        ("word/document.xml", doc_xml),
+    ]);
+    let opts = CompileOptions {
+        revisions: crate::RevisionsMode::Markup,
+        comments: crate::CommentsMode::Margin,
+        ..CompileOptions::default()
+    };
+    let ir = extract_docx_bytes_to_ir(&bytes, &opts).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut math_bank = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let paginated = paginate_document(&ir, &mut pool, &mut math_bank);
+    let page = &paginated.pages[0];
+    // On odd page with mirrorMargins and open review pane, change bar sits just past body right
+    // (`page_w - eff_mr + 3.0`) rather than deep inside the right comment strip.
+    let expected_x = page.width_pt - 54.0 + 3.0;
+    let has_strip_bar = page.ops.iter().chain(page.fg_ops.iter()).any(|op| {
+        matches!(
+            op,
+            DrawCmd::FillRect { x, w, h, .. }
+                if *w <= 1.5 && *h >= 4.0 && ((*x + *w * 0.5) - expected_x).abs() < 2.0
+        )
+    });
+    assert!(
+        has_strip_bar,
+        "odd mirrored page with open review pane must place change bar near x={expected_x:.2}"
+    );
+}
+
+#[test]
+fn implicit_hanging_list_tab_beats_style_tab_stop_right_of_left() {
+    let numbering_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="1">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/>
+      <w:numFmt w:val="decimal"/>
+      <w:lvlText w:val="%1."/>
+      <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+</w:numbering>"#;
+    let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+    <w:name w:val="Normal"/>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="ListWithUserTab">
+    <w:basedOn w:val="Normal"/>
+    <w:pPr>
+      <w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>
+      <w:tabs>
+        <w:tab w:val="clear" w:pos="720"/>
+        <w:tab w:val="left" w:pos="993"/>
+      </w:tabs>
+    </w:pPr>
+  </w:style>
+</w:styles>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="ListWithUserTab"/></w:pPr>
+      <w:r><w:t>Item text</w:t></w:r>
+    </w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[
+        ("word/document.xml", doc_xml),
+        ("word/styles.xml", styles_xml),
+        ("word/numbering.xml", numbering_xml),
+    ]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let BlockIR::Paragraph(p0) = &ir.sections[0].blocks[0] else {
+        panic!("expected paragraph");
+    };
+    let lines = super::linebreak::layout_paragraph_lines(p0, 451.3, &ir.settings, &mut pool, &mut mb, None);
+    let texts: Vec<(f64, &str)> = lines[0]
+        .items
+        .iter()
+        .filter_map(|(x, it)| match it {
+            super::linebreak::PlacedInline::Text(seg) => Some((*x, seg.text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.len() >= 2, "expected marker + text, got {texts:?}");
+    assert!(
+        (texts[0].0 - 18.0).abs() < 0.2,
+        "marker must start at left-hanging=18.0pt, got {:.2}",
+        texts[0].0
+    );
+    assert!(
+        (texts[1].0 - 36.0).abs() < 0.2,
+        "implicit hanging list tab at 36.0pt must beat style tab at 49.65pt, got {:.2}",
+        texts[1].0
+    );
+}
+
+#[test]
+fn contextual_spacing_suppresses_top_before_across_consecutive_table_rows() {
+    let settings_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:compat>
+    <w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>
+  </w:compat>
+</w:settings>"#;
+    let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+    <w:name w:val="Normal"/>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="CellCtx">
+    <w:basedOn w:val="Normal"/>
+    <w:pPr>
+      <w:spacing w:before="240" w:after="120"/>
+      <w:contextualSpacing/>
+    </w:pPr>
+  </w:style>
+</w:styles>"#;
+    let make_tbl_doc = |row0_style: &str| {
+        let doc_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tblPr>
+        <w:tblW w:w="5000" w:type="dxa"/>
+        <w:tblLayout w:type="fixed"/>
+      </w:tblPr>
+      <w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid>
+      <w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr>
+        <w:p><w:pPr>{row0_style}</w:pPr><w:r><w:t>RowAlpha</w:t></w:r></w:p>
+      </w:tc></w:tr>
+      <w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr>
+        <w:p><w:pPr><w:pStyle w:val="CellCtx"/></w:pPr><w:r><w:t>RowBeta</w:t></w:r></w:p>
+      </w:tc></w:tr>
+    </w:tbl>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>"#
+        );
+        build_test_docx(&[
+            ("word/document.xml", &doc_xml),
+            ("word/styles.xml", styles_xml),
+            ("word/settings.xml", settings_xml),
+        ])
+    };
+    let row_gap = |bytes: &[u8]| -> f64 {
+        let ir = extract_docx_bytes_to_ir(bytes, &CompileOptions::default()).expect("ir");
+        let mut pool = FontPool::new(&ir.embedded_fonts);
+        let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+        let paginated = paginate_document(&ir, &mut pool, &mut mb);
+        let mut y_a = None;
+        let mut y_b = None;
+        for op in &paginated.pages[0].ops {
+            if let super::paginator::DrawCmd::TextSegment { baseline_y, seg, .. } = op {
+                if seg.text.contains("RowAlpha") {
+                    y_a = Some(*baseline_y);
+                } else if seg.text.contains("RowBeta") {
+                    y_b = Some(*baseline_y);
+                }
+            }
+        }
+        y_b.expect("RowBeta") - y_a.expect("RowAlpha")
+    };
+    let gap_same = row_gap(&make_tbl_doc(r#"<w:pStyle w:val="CellCtx"/>"#));
+    let gap_diff = row_gap(&make_tbl_doc(""));
+    assert!(
+        gap_diff - gap_same >= 10.0,
+        "contextualSpacing must suppress 12pt space_before on row 2 when row 1 has the same style: same={gap_same:.2}, diff={gap_diff:.2}"
+    );
+}
+
+#[test]
+fn transitional_start_end_hanging_list_with_zero_num_tab_aligns_at_zero() {
+    let numbering_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="1">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/>
+      <w:numFmt w:val="decimal"/>
+      <w:lvlText w:val="%1."/>
+      <w:pPr><w:tabs><w:tab w:val="num" w:pos="0"/></w:tabs><w:ind w:start="432" w:hanging="432"/></w:pPr>
+    </w:lvl>
+    <w:lvl w:ilvl="1">
+      <w:start w:val="1"/>
+      <w:numFmt w:val="decimal"/>
+      <w:lvlText w:val="%1.%2."/>
+      <w:pPr>
+        <w:tabs><w:tab w:val="num" w:pos="0"/></w:tabs>
+        <w:ind w:start="574" w:hanging="432"/>
+      </w:pPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+</w:numbering>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr>
+        <w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr>
+        <w:tabs>
+          <w:tab w:val="clear" w:pos="708"/>
+          <w:tab w:val="left" w:pos="142"/>
+          <w:tab w:val="left" w:pos="567"/>
+        </w:tabs>
+        <w:ind w:hanging="432" w:start="567" w:end="0"/>
+        <w:jc w:val="both"/>
+      </w:pPr>
+      <w:r><w:t>Long clause text that wraps onto a second continuation line to verify hanging indent alignment in numbered paragraphs exported with start and end attributes.</w:t></w:r>
+    </w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[
+        ("word/document.xml", doc_xml),
+        ("word/numbering.xml", numbering_xml),
+    ]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let BlockIR::Paragraph(p0) = &ir.sections[0].blocks[0] else {
+        panic!("expected paragraph");
+    };
+    let lines = super::linebreak::layout_paragraph_lines(p0, 320.0, &ir.settings, &mut pool, &mut mb, None);
+    assert!(lines.len() >= 2, "paragraph must wrap to >= 2 lines");
+    let first_x = lines[0]
+        .items
+        .iter()
+        .find_map(|(x, it)| matches!(it, super::linebreak::PlacedInline::Text(_)).then_some(*x))
+        .expect("marker x");
+    let cont_x = lines[1]
+        .items
+        .iter()
+        .find_map(|(x, it)| matches!(it, super::linebreak::PlacedInline::Text(_)).then_some(*x))
+        .expect("continuation x");
+    assert!(
+        first_x.abs() < 0.2,
+        "number marker must sit at 0.0pt without +6.75pt shift, got {first_x:.2}"
+    );
+    assert!(
+        (cont_x - 21.6).abs() < 0.2,
+        "continuation line must align at +21.6pt (432 dxa), got {cont_x:.2}"
+    );
+}
+
+#[test]
+fn full_width_page_anchored_floating_table_pushes_following_list_below() {
+    let numbering_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="1">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/>
+      <w:numFmt w:val="decimal"/>
+      <w:lvlText w:val="%1."/>
+      <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+</w:numbering>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Table caption at top</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tblPr>
+        <w:tblpPr w:vertAnchor="page" w:horzAnchor="margin" w:tblpXSpec="center" w:leftFromText="180" w:rightFromText="180" w:tblpY="3901"/>
+        <w:tblW w:w="9026" w:type="dxa"/>
+      </w:tblPr>
+      <w:tblGrid><w:gridCol w:w="4513"/><w:gridCol w:w="4513"/></w:tblGrid>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>FloatCellLeft</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>FloatCellRight</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>FollowingClauseItem</w:t></w:r>
+    </w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[
+        ("word/document.xml", doc_xml),
+        ("word/numbering.xml", numbering_xml),
+    ]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let paginated = paginate_document(&ir, &mut pool, &mut mb);
+    let mut tbl_y = None;
+    let mut clause_y = None;
+    for op in &paginated.pages[0].ops {
+        if let super::paginator::DrawCmd::TextSegment { baseline_y, seg, .. } = op {
+            if seg.text.contains("FloatCellLeft") {
+                tbl_y = Some(*baseline_y);
+            } else if seg.text.contains("FollowingClauseItem") {
+                clause_y = Some(*baseline_y);
+            }
+        }
+    }
+    let ty = tbl_y.expect("table cell y");
+    let cy = clause_y.expect("following clause y");
+    assert!(
+        cy > ty + 10.0,
+        "numbered paragraph after full-width page-anchored floating table must sit below table: tbl_y={ty:.2}, clause_y={cy:.2}"
+    );
+}
+
+#[test]
+fn zero_num_tab_marker_at_left_indent_does_not_jump_to_default_tab() {
+    let settings_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:defaultTabStop w:val="708"/>
+</w:settings>"#;
+    let numbering_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="2">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>
+      <w:pPr><w:tabs><w:tab w:val="num" w:pos="0"/></w:tabs><w:ind w:start="720" w:hanging="360"/></w:pPr>
+    </w:lvl>
+    <w:lvl w:ilvl="1">
+      <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1.%2."/>
+      <w:pPr><w:tabs><w:tab w:val="num" w:pos="0"/></w:tabs><w:ind w:start="1080" w:hanging="360"/></w:pPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="2"><w:abstractNumId w:val="2"/></w:num>
+</w:numbering>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="2"/></w:numPr></w:pPr>
+      <w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:b/><w:sz w:val="24"/></w:rPr><w:t>Heading</w:t></w:r>
+    </w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[
+        ("word/document.xml", doc_xml),
+        ("word/numbering.xml", numbering_xml),
+        ("word/settings.xml", settings_xml),
+    ]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let BlockIR::Paragraph(p0) = &ir.sections[0].blocks[0] else {
+        panic!("expected p0");
+    };
+    let lines = super::linebreak::layout_paragraph_lines(p0, 451.3, &ir.settings, &mut pool, &mut mb, None);
+    let texts: Vec<(f64, &str)> = lines[0]
+        .items
+        .iter()
+        .filter_map(|(x, it)| match it {
+            super::linebreak::PlacedInline::Text(seg) => Some((*x, seg.text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.len() >= 2, "expected marker + heading, got {texts:?}");
+    assert!(
+        texts[1].0 < 56.0,
+        "text after 1.1. with num tab @ 0 must stay near left indent 54pt (not jump to 70.8pt), got {:.2}",
+        texts[1].0
+    );
+}
+
+#[test]
+fn simhei_falls_back_to_sc_sans_chain_before_serif_simsun() {
+    let chain = super::font_pool::script_fallback_for_family("SimHei")
+        .expect("SimHei fallback chain");
+    let yahei_pos = chain.iter().position(|f| *f == "Microsoft YaHei");
+    let simsun_pos = chain.iter().position(|f| *f == "SimSun");
+    assert!(
+        matches!((yahei_pos, simsun_pos), (Some(y), Some(s)) if y < s),
+        "SimHei fallback chain must prefer Microsoft YaHei before SimSun, got {chain:?}"
+    );
+    if !["SimHei", "Microsoft YaHei", "Noto Sans SC", "Noto Sans CJK SC"]
+        .iter()
+        .any(|f| crate::metrics::has_exact_font(f))
+    {
+        return;
+    }
+    let mut pool = FontPool::new(&[]);
+    let (_, actual, _) = pool
+        .resolve_for_char("SimHei", Some("SimHei"), Some("zh-CN"), false, false, '中')
+        .expect("resolved SimHei or fallback");
+    let low = actual.to_ascii_lowercase();
+    assert!(
+        low.contains("simhei") || low.contains("yahei") || low.contains("noto sans"),
+        "SimHei must resolve either directly or via SC sans-serif fallback (not serif SimSun), got {actual}"
+    );
+}
+
+#[test]
+fn table_level_tbl_pr_change_emits_row_change_bar() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tblPr>
+        <w:tblW w:w="5000" w:type="dxa"/>
+        <w:tblPrChange w:id="1" w:author="Editor" w:date="2026-01-01T00:00:00Z">
+          <w:tblPr><w:tblW w:w="4500" w:type="dxa"/></w:tblPr>
+        </w:tblPrChange>
+      </w:tblPr>
+      <w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid>
+      <w:tr><w:tc><w:p><w:r><w:t>Tracked table row</w:t></w:r></w:p></w:tc></w:tr>
+    </w:tbl>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[("word/document.xml", doc_xml)]);
+    let opts = CompileOptions {
+        revisions: crate::RevisionsMode::Markup,
+        comments: crate::CommentsMode::Margin,
+        ..CompileOptions::default()
+    };
+    let ir = extract_docx_bytes_to_ir(&bytes, &opts).expect("ir");
+    let BlockIR::Table(tbl) = &ir.sections[0].blocks[0] else {
+        panic!("expected table");
+    };
+    assert!(
+        tbl.rows[0].has_change_bar,
+        "table with <w:tblPrChange> must mark its rows with a revision change bar"
+    );
+}
+
+#[test]
 fn font_availability_guard_rejects_text_without_fonts_and_bundled_fonts_cover_core_families() {
     assert!(super::validate_font_availability(true, 0, false).is_err());
     assert!(super::validate_font_availability(false, 0, false).is_ok());

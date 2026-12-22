@@ -695,6 +695,30 @@ struct AnchorPageOrigin {
     margin_bottom_pt: f64,
 }
 
+fn change_bar_x_for_binding(
+    sec: &SectionIR,
+    binding: Option<&PageFurnitureBinding>,
+    mirror_margins: bool,
+) -> f64 {
+    let cur_ml = binding.map_or(sec.margins.left_pt, |b| b.margin_left_pt);
+    let cur_mr = binding.map_or(sec.margins.right_pt, |b| b.margin_right_pt);
+    let is_even = binding.is_some_and(|b| b.logical_page_number.is_multiple_of(2));
+    let has_review_pane = binding.is_some_and(|b| b.has_review_pane);
+    if mirror_margins && !is_even {
+        // MS Word default "Outside border": on odd pages of mirrored spreads,
+        // the outside margin is the right margin. When the right-hand review pane
+        // is open, Word places the bar in the strip between body right and pane left
+        // instead of inside the shaded comment strip.
+        if has_review_pane {
+            sec.page_width_pt - cur_mr + 3.0
+        } else {
+            sec.page_width_pt - cur_mr + (cur_mr * 0.5).clamp(8.0, 42.0)
+        }
+    } else {
+        cur_ml - (cur_ml * 0.5).clamp(8.0, 42.0)
+    }
+}
+
 #[derive(Clone)]
 struct PageFurnitureBinding {
     sec_idx: usize,
@@ -714,6 +738,7 @@ struct PageFurnitureBinding {
     fn_reserved_on_page: f64,
     ops_before_fn_len: Option<usize>,
     has_continuous_continuation: bool,
+    has_review_pane: bool,
     fn_cols: Vec<(f64, f64)>,
     fn_cols_sep: bool,
 }
@@ -1204,9 +1229,9 @@ fn paginate_document_inner(
                 && sec.margins.gutter_pt > 0.0
                 && (sec.margins.left_pt - sec.margins.gutter_pt - sec.margins.right_pt).abs()
                     <= 0.5);
-        let mirror_phys = sec_mirror_margins
-            && doc.margin_comments.page_width(sec.page_width_pt, sec.margins.right_pt) == 0.0;
-        let (eff_ml, eff_mr) = effective_lr_margins(sec, mirror_phys, logical_num);
+        let has_review_pane =
+            doc.margin_comments.page_width(sec.page_width_pt, sec.margins.right_pt) > 0.0;
+        let (eff_ml, eff_mr) = effective_lr_margins(sec, sec_mirror_margins, logical_num);
         let (bt, bb) = compute_page_bounds(sec, sec_idx, is_first_in_sec, logical_num);
         let (fn_cols, fn_cols_sep) = {
             let full_w = (sec.page_width_pt - eff_ml - eff_mr).max(72.0);
@@ -1260,6 +1285,7 @@ fn paginate_document_inner(
             fn_reserved_on_page: 0.0,
             ops_before_fn_len: None,
             has_continuous_continuation: false,
+            has_review_pane,
             fn_cols,
             fn_cols_sep,
         });
@@ -2249,16 +2275,23 @@ fn paginate_document_inner(
                     // (`sec_idx > 0 && b_idx == 0`) or a legacy `<w:pageBreakBefore/>`, the
                     // opening paragraph's `space_before` collapses against the outgoing block's
                     // trailing `space_after`.
-                    if b_idx == 0
-                        && sec_idx > 0
-                        && at_col_top
-                        && sec_carried_after > 0.0
-                    {
-                        gap = (gap - sec_carried_after).max(0.0);
-                        sec_carried_after = 0.0;
-                    } else if pbb_prev_after > 0.0 {
-                        gap = (gap - pbb_prev_after).max(0.0);
-                    }
+                    let block_sec_carried_after = if b_idx == 0 && sec_idx > 0 {
+                        if at_col_top && sec_carried_after > 0.0 {
+                            let carried = sec_carried_after;
+                            gap = (gap - carried).max(0.0);
+                            sec_carried_after = 0.0;
+                            carried
+                        } else if can_continue_on_same_page && carried_after > 0.0 {
+                            carried_after
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        if pbb_prev_after > 0.0 {
+                            gap = (gap - pbb_prev_after).max(0.0);
+                        }
+                        0.0
+                    };
 
                     // ECMA-376 §17.3.1.11: `<w:framePr w:dropCap="drop|margin" w:lines="N"/>`
                     // renders a dropped initial letter overlapping the opening `N` lines of the
@@ -3060,7 +3093,9 @@ fn paginate_document_inner(
                             // of a subsequent column on the same page also collapses its explicit
                             // `space_before` against the outgoing section's `space_after`.
                             gap = if b_idx == 0 && pages.len() > prev_pages_len {
-                                compute_inter_block_gap(None, meta, &doc.settings, true, true)
+                                (compute_inter_block_gap(None, meta, &doc.settings, true, true)
+                                    - block_sec_carried_after)
+                                    .max(0.0)
                             } else if pages.len() == prev_pages_len
                                 && cur_col_idx > 0
                                 && can_continue_on_same_page
@@ -3626,6 +3661,25 @@ fn paginate_document_inner(
                     let mut lines_on_this_col = 0usize;
                     let mut seg_top_y = cur_y;
                     let mut active_start_token = resume_tok_from_cp;
+                    let suppressed_after = prepared.get(b_idx + 1).is_some_and(|nb| match nb {
+                        PreparedBlock::Paragraph { meta: nm, .. } => {
+                            let same_ctx_style = meta.contextual_spacing
+                                && meta.style_id.is_some()
+                                && nm.style_id == meta.style_id;
+                            let same_list_auto = !doc.settings.dont_use_html_autospacing
+                                && meta.after_auto
+                                && nm.before_auto
+                                && meta.num_id.is_some()
+                                && nm.num_id == meta.num_id;
+                            same_ctx_style || same_list_auto
+                        }
+                        _ => false,
+                    });
+                    let para_eff_after = if suppressed_after {
+                        0.0
+                    } else {
+                        meta.space_after_pt
+                    };
 
                     let mut l_idx = 0usize;
                     loop {
@@ -4228,15 +4282,30 @@ fn paginate_document_inner(
                                     && line_is_visually_empty(&line)
                                     && suppress_empty_break_mark)
                             {
-                                let cur_ml = bindings
-                                    .last()
-                                    .map_or(sec.margins.left_pt, |b| b.margin_left_pt);
-                                let bar_x = cur_ml - (cur_ml * 0.5).clamp(8.0, 42.0);
+                                let bar_x = change_bar_x_for_binding(
+                                    sec,
+                                    bindings.last(),
+                                    doc.settings.mirror_margins,
+                                );
+                                // In MS Word, the revision bar on the final line of a revised
+                                // paragraph extends across its effective post-paragraph spacing
+                                // (`space_after`) up to the active column bottom.
+                                let after_ext = if l_idx + 1 == total_lines
+                                    && !line.ends_with_page_break
+                                    && !line.ends_with_column_break
+                                    && para_eff_after > 0.0
+                                {
+                                    para_eff_after.min(
+                                        (eff_bottom_y - (cur_y + line.height_pt)).max(0.0),
+                                    )
+                                } else {
+                                    0.0
+                                };
                                 pages.last_mut().unwrap().ops.push(DrawCmd::FillRect {
                                     x: bar_x - 0.375,
                                     y: cur_y,
                                     w: 0.75,
-                                    h: line.height_pt,
+                                    h: line.height_pt + after_ext,
                                     color: RgbColor::BLACK,
                                 });
                             }
@@ -4708,26 +4777,7 @@ fn paginate_document_inner(
                     }
 
                     if lines_on_this_col > 0 {
-                        let suppressed_after = prepared.get(b_idx + 1).is_some_and(|nb| match nb {
-                            PreparedBlock::Paragraph { meta: nm, .. } => {
-                                let same_ctx_style = meta.contextual_spacing
-                                    && meta.style_id.is_some()
-                                    && nm.style_id == meta.style_id;
-                                let same_list_auto = !doc.settings.dont_use_html_autospacing
-                                    && meta.after_auto
-                                    && nm.before_auto
-                                    && meta.num_id.is_some()
-                                    && nm.num_id == meta.num_id;
-                                same_ctx_style || same_list_auto
-                            }
-                            _ => false,
-                        });
-                        let eff_after = if suppressed_after {
-                            0.0
-                        } else {
-                            meta.space_after_pt
-                        };
-                        col_region.record_y_with_after(cur_col_idx, cur_y, eff_after);
+                        col_region.record_y_with_after(cur_col_idx, cur_y, para_eff_after);
                     }
                     prev_meta = Some(meta.clone());
                 }
@@ -4965,10 +5015,11 @@ fn paginate_document_inner(
                                 (0.0, 0.0)
                             };
                             let draw_ty = ty + top_ext;
-                            let cur_ml = bindings
-                                .last()
-                                .map_or(sec.margins.left_pt, |b| b.margin_left_pt);
-                            let float_row_bar_x = Some(cur_ml - (cur_ml * 0.5).clamp(8.0, 42.0));
+                            let float_row_bar_x = Some(change_bar_x_for_binding(
+                                sec,
+                                bindings.last(),
+                                doc.settings.mirror_margins,
+                            ));
                             let _ = emit_static_rows_slice(
                                 &mut pages.last_mut().unwrap().ops,
                                 &active_table.rows,
@@ -5015,9 +5066,18 @@ fn paginate_document_inner(
                                 && fp.y_spec.is_none()
                                 && matches!(fp.vert_anchor, AnchorRelV::Paragraph | AnchorRelV::Line)
                                 && ty <= tbl_anchor_y + 1.0;
+                            let page_float_pushes_flow = fp.vert_anchor == AnchorRelV::Page
+                                && fp.y_spec.is_none()
+                                && (ty <= tbl_anchor_y + 12.0
+                                    || (fp.x_spec.is_some()
+                                        && fp.horz_anchor == AnchorRelH::Margin
+                                        && cur_y <= ex_t + 12.0));
                             if wrap_mode == WrapMode::TopAndBottom
-                                && matches!(fp.vert_anchor, AnchorRelV::Paragraph | AnchorRelV::Line)
-                                && ty <= tbl_anchor_y + 12.0
+                                && ((matches!(
+                                    fp.vert_anchor,
+                                    AnchorRelV::Paragraph | AnchorRelV::Line
+                                ) && ty <= tbl_anchor_y + 12.0)
+                                    || page_float_pushes_flow)
                             {
                                 cur_y = cur_y.max(ex_b);
                                 at_col_top = false;
@@ -5071,8 +5131,11 @@ fn paginate_document_inner(
                                     col_w,
                                     is_even_mirrored,
                                 );
-                                let frag_row_bar_x =
-                                    Some(bind_ml - (bind_ml * 0.5).clamp(8.0, 42.0));
+                                let frag_row_bar_x = Some(change_bar_x_for_binding(
+                                    sec,
+                                    bindings.last(),
+                                    doc.settings.mirror_margins,
+                                ));
                                 let _ = emit_static_rows_slice(
                                     &mut pages.last_mut().unwrap().ops,
                                     &active_table.rows[..1],
@@ -5118,6 +5181,7 @@ fn paginate_document_inner(
                                     &rest,
                                     0.0,
                                     false,
+                                    doc.settings.mirror_margins,
                                     sec,
                                     sec_idx,
                                     &cols,
@@ -5232,6 +5296,7 @@ fn paginate_document_inner(
                                 &shifted,
                                 0.0,
                                 false,
+                                doc.settings.mirror_margins,
                                 sec,
                                 sec_idx,
                                 &cols,
@@ -5420,6 +5485,7 @@ fn paginate_document_inner(
                         active_table,
                         next_block_min_h,
                         allow_opening_header_only,
+                        doc.settings.mirror_margins,
                         sec,
                         sec_idx,
                         &cols,
@@ -6057,14 +6123,14 @@ fn prepare_table(
         let mut row_max_top_bdr = 0.0f64;
         let mut row_max_bot_bdr = 0.0f64;
         // ECMA-376 §17.4.43: with collapsed borders (`tblCellSpacing == 0`), an explicit
-        // vertical `<w:tcMar>` (`top` / `bottom`) on any non-merged cell in a row establishes
-        // the row's shared vertical text margin for sibling non-merged cells that omit that
-        // direct cell-level override.
+        // vertical `<w:tcMar>` (`top` / `bottom`) on any non-restart cell in a row (including
+        // `vMerge="continue"` cells carrying per-row padding overrides) establishes the row's
+        // shared vertical text margin for sibling non-merged cells that omit that direct override.
         let (row_shared_top_mar, row_shared_bot_mar) = if row_cs == 0.0 {
             let mut max_t = 0.0f64;
             let mut max_b = 0.0f64;
             for c in &row_ir.cells {
-                if c.v_merge == VMergeKind::None {
+                if matches!(c.v_merge, VMergeKind::None | VMergeKind::Continue) {
                     if c.has_direct_tc_top_mar {
                         max_t = max_t.max(c.margins.top_pt);
                     }
@@ -6138,10 +6204,36 @@ fn prepare_table(
                         None
                     }
                 };
+                let prev_para_style: Option<(Option<&str>, bool)> = if r_idx > 0 {
+                    let mut pr = r_idx;
+                    let mut found = None;
+                    while pr > 0 {
+                        pr -= 1;
+                        if let Some(pc) = tbl.rows[pr]
+                            .cells
+                            .iter()
+                            .find(|pc| pc.grid_col <= c0 && c0 < pc.grid_col + pc.col_span.max(1))
+                        {
+                            if pc.v_merge == VMergeKind::Continue {
+                                continue;
+                            }
+                            found = pc.blocks.last().and_then(|b| match b {
+                                BlockIR::Paragraph(pp) => Some((pp.style_id.as_deref(), false)),
+                                _ => None,
+                            });
+                            break;
+                        }
+                        break;
+                    }
+                    found
+                } else {
+                    None
+                };
                 build_cell_flow_items(
                     &cell_ir.blocks,
                     inner_w,
                     cell_ir.hide_mark,
+                    prev_para_style,
                     next_para_style,
                     settings,
                     pool,
@@ -6236,10 +6328,14 @@ fn prepare_table(
             if cell_ir.text_direction == CellTextDirection::LrTb {
                 if let RowHeightRule::AtLeast(min_h) = row_ir.height_rule {
                     // ECMA-376 §17.4.81 / MS-DOCX: in Word 2010+ (`compatibilityMode >= 14`) or
-                    // with `cantSplit`, explicit vertical cell/table margins and horizontal border
-                    // halves add on top of `<w:trHeight w:hRule="atLeast"/>`.
+                    // with `cantSplit`, explicit vertical cell/table margins (including shared
+                    // row margins inherited from sibling `vMerge="continue"` cells) and horizontal
+                    // border halves add on top of `<w:trHeight w:hRule="atLeast"/>`.
+                    let has_eff_v_mar = cell_ir.has_explicit_v_mar
+                        || (cell_ir.v_merge == VMergeKind::None
+                            && (row_shared_top_mar >= 0.5 || row_shared_bot_mar >= 0.5));
                     let cell_floor = if cell_ir.v_merge != VMergeKind::Continue
-                        && cell_ir.has_explicit_v_mar
+                        && has_eff_v_mar
                         && v_mar >= 0.5
                         && (settings.compatibility_mode >= 14 || row_ir.cant_split)
                     {
@@ -6295,6 +6391,35 @@ fn prepare_table(
             });
         }
 
+        if !tbl.bidi_visual
+            && tbl.floating.is_none()
+            && !prep_cells.is_empty()
+            && let Some(ra) = row_ir.row_align
+        {
+            let row_min_x = prep_cells
+                .iter()
+                .map(|c| c.x_offset_pt)
+                .fold(f64::INFINITY, f64::min);
+            let row_max_x = prep_cells
+                .iter()
+                .map(|c| c.x_offset_pt + c.width_pt)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let row_w = (row_max_x - row_min_x).max(0.0);
+            if row_w > 1.0 {
+                let row_target_x = match ra {
+                    TableAlign::Left => tbl.indent_pt,
+                    TableAlign::Center => (avail_w - row_w) * 0.5,
+                    TableAlign::Right => avail_w - row_w,
+                };
+                let row_dx = (row_target_x - grid.table_x_offset_pt) - row_min_x;
+                if row_dx.abs() > 0.5 {
+                    for pc in &mut prep_cells {
+                        pc.x_offset_pt += row_dx;
+                    }
+                }
+            }
+        }
+
         // When any cell in this row carries horizontal cell borders while sibling
         // non-merged cells omit direct top or bottom borders, MS Word still reserves the
         // collapsed row border stroke thickness across the row's natural and split height.
@@ -6347,8 +6472,10 @@ fn prepare_table(
             RowHeightRule::Auto => {
                 if row_all_empty_hidemark {
                     0.0
+                } else if row_natural_max_h > 0.1 {
+                    row_natural_max_h
                 } else {
-                    row_natural_max_h.max(4.0)
+                    4.0
                 }
             }
             RowHeightRule::AtLeast(min_h) => row_natural_max_h
@@ -6566,6 +6693,7 @@ fn build_cell_flow_items(
     blocks: &[BlockIR],
     avail_w: f64,
     cell_hide_mark: bool,
+    prev_para_style: Option<(Option<&str>, bool)>,
     next_para_style: Option<(Option<&str>, bool)>,
     settings: &WordLayoutSettings,
     pool: &mut FontPool,
@@ -6637,7 +6765,19 @@ fn build_cell_flow_items(
                     .is_some_and(|nb| *nb == ir.borders && *nb != BoxBorders::default());
 
                 let cell_para_box_top_y = y;
-                let gap = compute_inter_block_gap(prev_meta.as_ref(), meta, settings, idx == 0, true);
+                let suppress_cs_before = idx == 0
+                    && settings.compatibility_mode >= 15
+                    && !meta.before_auto
+                    && meta.contextual_spacing
+                    && meta.num_id.is_none()
+                    && prev_para_style.is_some_and(|(ps, _)| ps == meta.style_id.as_deref());
+                let gap = compute_inter_block_gap(
+                    prev_meta.as_ref(),
+                    meta,
+                    settings,
+                    idx == 0,
+                    !suppress_cs_before,
+                );
                 y += gap + pbdr_top_ext;
 
                 let cell_anc_y = |rel_v: AnchorRelV, off_y: f64, base_para_y: f64, line_y: f64| -> Option<f64> {
@@ -7412,6 +7552,7 @@ fn paginate_table_block<F>(
     table: &PreparedTable,
     next_block_min_h: f64,
     allow_opening_header_only: bool,
+    mirror_margins: bool,
     sec: &SectionIR,
     sec_idx: usize,
     cols: &[(f64, f64)],
@@ -7716,8 +7857,11 @@ fn paginate_table_block<F>(
                             *cur_y += table_top_ext;
                         }
                         let new_tx = current_table_x(bindings, *cur_col_idx);
-                        let cur_ml = bindings.last().map_or(sec.margins.left_pt, |b| b.margin_left_pt);
-                        let hdr_bar_x = Some(cur_ml - (cur_ml * 0.5).clamp(8.0, 42.0));
+                        let hdr_bar_x = Some(change_bar_x_for_binding(
+                            sec,
+                            bindings.last(),
+                            mirror_margins,
+                        ));
                         let hdr_h = emit_static_rows_slice(
                             &mut pages.last_mut().unwrap().ops,
                             &rows[..header_prefix_count],
@@ -7759,8 +7903,11 @@ fn paginate_table_block<F>(
 
                 // Emit all `VMergeKind::None` cells of this row (remaining items).
                 let top_break_bdr = table.tbl_borders.top.or(table.inside_h);
-                let cur_ml = bindings.last().map_or(sec.margins.left_pt, |b| b.margin_left_pt);
-                let row_bar_x = Some(cur_ml - (cur_ml * 0.5).clamp(8.0, 42.0));
+                let row_bar_x = Some(change_bar_x_for_binding(
+                    sec,
+                    bindings.last(),
+                    mirror_margins,
+                ));
                 emit_regular_row_cells(
                     &mut pages.last_mut().unwrap().ops,
                     row,
@@ -7888,8 +8035,11 @@ fn paginate_table_block<F>(
                         *cur_y += table_top_ext;
                     }
                     let new_tx = current_table_x(bindings, *cur_col_idx);
-                    let cur_ml = bindings.last().map_or(sec.margins.left_pt, |b| b.margin_left_pt);
-                    let hdr_bar_x = Some(cur_ml - (cur_ml * 0.5).clamp(8.0, 42.0));
+                    let hdr_bar_x = Some(change_bar_x_for_binding(
+                        sec,
+                        bindings.last(),
+                        mirror_margins,
+                    ));
                     let hdr_h = emit_static_rows_slice(
                         &mut pages.last_mut().unwrap().ops,
                         &rows[..header_prefix_count],
@@ -8057,8 +8207,11 @@ fn paginate_table_block<F>(
                         *cur_y += table_top_ext;
                     }
                     let new_tx = current_table_x(bindings, *cur_col_idx);
-                    let cur_ml = bindings.last().map_or(sec.margins.left_pt, |b| b.margin_left_pt);
-                    let hdr_bar_x = Some(cur_ml - (cur_ml * 0.5).clamp(8.0, 42.0));
+                    let hdr_bar_x = Some(change_bar_x_for_binding(
+                        sec,
+                        bindings.last(),
+                        mirror_margins,
+                    ));
                     let hdr_h = emit_static_rows_slice(
                         &mut pages.last_mut().unwrap().ops,
                         &rows[..header_prefix_count],
@@ -8085,8 +8238,11 @@ fn paginate_table_block<F>(
 
             let top_break_bdr = table.tbl_borders.top.or(table.inside_h);
             let bot_break_bdr = table.tbl_borders.bottom.or(table.inside_h);
-            let cur_ml = bindings.last().map_or(sec.margins.left_pt, |b| b.margin_left_pt);
-            let row_bar_x = Some(cur_ml - (cur_ml * 0.5).clamp(8.0, 42.0));
+            let row_bar_x = Some(change_bar_x_for_binding(
+                sec,
+                bindings.last(),
+                mirror_margins,
+            ));
             emit_regular_row_cells(
                 &mut pages.last_mut().unwrap().ops,
                 row,
@@ -8121,14 +8277,19 @@ fn paginate_table_block<F>(
             let any_items_left = row.cells.iter().enumerate().any(|(ci, c)| {
                 c.v_merge == VMergeKind::None && cell_item_cursor[ci] < c.items.len()
             });
-            // ECMA-376 §17.4.81: in MS Word, when a top-aligned non-vMerge split row carrying
-            // `<w:trHeight w:hRule="atLeast"/>` continues onto the next page, the trailing
-            // continuation fragment still enforces the row's `trHeight` floor (center/bottom-
-            // aligned rows, vMerge-start rows, or rows taller than a full column subtract
-            // already-laid-out slice height).
-            let all_top_aligned = row.cells.iter().all(|c| c.v_align == CellVAlign::Top);
+            // ECMA-376 §17.4.81: in MS Word, when a top- or center-aligned non-vMerge split row
+            // carrying `<w:trHeight w:hRule="atLeast"/>` continues onto the next page, the
+            // trailing continuation fragment still enforces the row's `trHeight` floor (bottom-
+            // aligned rows, exact-height rows, vMerge-start rows, or rows taller than a full
+            // column subtract already-laid-out slice height).
+            let has_bottom_aligned = row.cells.iter().any(|c| c.v_align == CellVAlign::Bottom);
             let has_vmerge_restart = row.cells.iter().any(|c| c.v_merge == VMergeKind::Restart);
-            if !any_items_left || !all_top_aligned || has_vmerge_restart || rem_min_height > full_col_h {
+            if !any_items_left
+                || has_bottom_aligned
+                || !matches!(row.height_rule, RowHeightRule::AtLeast(_))
+                || has_vmerge_restart
+                || rem_min_height > full_col_h
+            {
                 rem_min_height = (rem_min_height - slice_h).max(0.0);
             }
             let closing_vmerge_needs_next_page = active_vmerges.iter().any(|avm| {
@@ -8199,8 +8360,11 @@ fn paginate_table_block<F>(
                     *cur_y += table_top_ext;
                 }
                 let new_tx = current_table_x(bindings, *cur_col_idx);
-                let cur_ml = bindings.last().map_or(sec.margins.left_pt, |b| b.margin_left_pt);
-                let hdr_bar_x = Some(cur_ml - (cur_ml * 0.5).clamp(8.0, 42.0));
+                let hdr_bar_x = Some(change_bar_x_for_binding(
+                    sec,
+                    bindings.last(),
+                    mirror_margins,
+                ));
                 let hdr_h = emit_static_rows_slice(
                     &mut pages.last_mut().unwrap().ops,
                     &rows[..header_prefix_count],
@@ -9265,6 +9429,7 @@ fn render_static_flow_blocks(
         anchor_origin.is_some(),
         None,
         anchor_origin.map_or(0.0, |o| o.origin_y_pt),
+        None,
     )
 }
 
@@ -9290,6 +9455,7 @@ fn render_static_flow_blocks_with_bar(
         anchor_origin.is_some(),
         change_bar_x_rel,
         anchor_origin.map_or(0.0, |o| o.origin_y_pt),
+        None,
     )
 }
 
@@ -9305,6 +9471,7 @@ fn render_static_flow_blocks_inner(
     skip_floating_frames_in_flow: bool,
     change_bar_x_rel: Option<f64>,
     hf_origin_y_pt: f64,
+    clip_max_h: Option<f64>,
 ) -> (Vec<DrawCmd>, f64, Vec<DrawCmd>, Vec<i64>) {
     let prepared = prepare_blocks(blocks, avail_w, false, settings, pool, math_measurer, field_ctx);
     let mut ops = Vec::new();
@@ -9314,8 +9481,14 @@ fn render_static_flow_blocks_inner(
     let mut max_frame_bottom = 0.0f64;
     let mut prev_meta: Option<BlockSpacingMeta> = None;
     let mut prev_para_borders: Option<BoxBorders> = None;
+    let mut static_exclusions: Vec<FloatExclusion> = Vec::new();
 
     for (b_idx, block) in prepared.iter().enumerate() {
+        if let Some(max_h) = clip_max_h {
+            if b_idx > 0 && y >= max_h - 0.5 {
+                break;
+            }
+        }
         match block {
             PreparedBlock::Paragraph { ir, lines, meta, .. } => {
                 // Positioned `<w:framePr>` paragraphs inside headers/footers float outside the
@@ -9512,6 +9685,28 @@ fn render_static_flow_blocks_inner(
                             if clear_y > y {
                                 y = clear_y;
                             }
+                        } else if skip_floating_frames_in_flow
+                            && !anc.behind_doc
+                            && matches!(
+                                anc.wrap_mode,
+                                WrapMode::Square(_) | WrapMode::Tight(_) | WrapMode::Through(_)
+                            )
+                        {
+                            push_polygon_float_exclusions(
+                                &mut static_exclusions,
+                                ax,
+                                ay,
+                                anc.width_pt,
+                                anc.height_pt,
+                                anc.dist_left_pt,
+                                anc.dist_right_pt,
+                                anc.dist_top_pt,
+                                anc.dist_bottom_pt,
+                                anc.wrap_mode,
+                                &anc.wrap_polygon,
+                                Some((0.0, avail_w)),
+                                Some(0.0),
+                            );
                         }
                     }
                     for tb in &ir.anchored_textboxes {
@@ -9574,6 +9769,28 @@ fn render_static_flow_blocks_inner(
                             bg_ops.append(&mut tb_cmds);
                         } else {
                             ops.append(&mut tb_cmds);
+                            if skip_floating_frames_in_flow
+                                && matches!(
+                                    tb.wrap_mode,
+                                    WrapMode::Square(_) | WrapMode::Tight(_) | WrapMode::Through(_)
+                                )
+                            {
+                                push_polygon_float_exclusions(
+                                    &mut static_exclusions,
+                                    tx,
+                                    ty,
+                                    tb.width_pt,
+                                    tb.height_pt,
+                                    tb.dist_left_pt,
+                                    tb.dist_right_pt,
+                                    tb.dist_top_pt,
+                                    tb.dist_bottom_pt,
+                                    tb.wrap_mode,
+                                    &tb.wrap_polygon,
+                                    Some((0.0, avail_w)),
+                                    Some(0.0),
+                                );
+                            }
                         }
                     }
                 }
@@ -9592,7 +9809,31 @@ fn render_static_flow_blocks_inner(
                     y += tb.space_pt + tb.width_pt;
                 }
                 let lines_start = y;
-                for line in lines {
+                let has_static_para_content = !ir.inlines.is_empty() || ir.list_marker.is_some();
+                let wrapped_static_lines = if !static_exclusions.is_empty() && has_static_para_content {
+                    Some(layout_paragraph_lines_with_floats(
+                        ir,
+                        0.0,
+                        avail_w,
+                        y,
+                        f64::INFINITY,
+                        &static_exclusions,
+                        settings,
+                        pool,
+                        math_measurer,
+                        field_ctx,
+                    ))
+                } else {
+                    None
+                };
+                let eff_lines: &[LaidOutLine] = wrapped_static_lines.as_deref().unwrap_or(lines.as_slice());
+                for (l_idx, line) in eff_lines.iter().enumerate() {
+                    y += line.y_skip_before_pt;
+                    if let Some(max_h) = clip_max_h {
+                        if (b_idx > 0 || l_idx > 0) && y >= max_h - 0.5 {
+                            break;
+                        }
+                    }
                     for &fid in &line.referenced_footnotes {
                         if !referenced_fns.contains(&fid) {
                             referenced_fns.push(fid);
@@ -10028,35 +10269,80 @@ fn place_paragraph_anchors(
     for (_, _, item) in anchor_items {
         match item {
             AnchorItem::Img(anc) => {
-                let mut ax = resolve_anchor_x(
-                    anc.rel_h,
-                    anc.offset_x_pt,
-                    anc.h_align,
-                    anc.width_pt,
-                    sec.page_width_pt,
-                    bind_ml,
-                    bind_mr,
-                    col_x,
-                    col_w,
-                    is_even_mirrored,
-                );
+                let is_rotated = anc.rotation_deg.abs() > 0.05
+                    && (anc.rotation_deg - 360.0).abs() > 0.05;
+                let (vis_w, vis_h) = if is_rotated {
+                    let rad = anc.rotation_deg.to_radians();
+                    let c = rad.cos().abs();
+                    let s = rad.sin().abs();
+                    (
+                        anc.width_pt * c + anc.height_pt * s,
+                        anc.width_pt * s + anc.height_pt * c,
+                    )
+                } else {
+                    (anc.width_pt, anc.height_pt)
+                };
+                let mut ax = if is_rotated && anc.h_align.is_some() {
+                    let vis_x = resolve_anchor_x(
+                        anc.rel_h,
+                        anc.offset_x_pt,
+                        anc.h_align,
+                        vis_w,
+                        sec.page_width_pt,
+                        bind_ml,
+                        bind_mr,
+                        col_x,
+                        col_w,
+                        is_even_mirrored,
+                    );
+                    vis_x - (anc.width_pt - vis_w) * 0.5
+                } else {
+                    resolve_anchor_x(
+                        anc.rel_h,
+                        anc.offset_x_pt,
+                        anc.h_align,
+                        anc.width_pt,
+                        sec.page_width_pt,
+                        bind_ml,
+                        bind_mr,
+                        col_x,
+                        col_w,
+                        is_even_mirrored,
+                    )
+                };
                 let v_origin = if anc.rel_v == AnchorRelV::Paragraph {
                     para_box_top_y
                 } else {
                     para_start_y
                 };
-                let mut ay = resolve_anchor_y(
-                    anc.rel_v,
-                    anc.offset_y_pt,
-                    anc.v_align,
-                    anc.height_pt,
-                    sec.page_height_pt,
-                    sec.margins.top_pt,
-                    sec.margins.bottom_pt,
-                    body_top_y,
-                    body_bottom_y,
-                    v_origin,
-                );
+                let mut ay = if is_rotated && anc.v_align.is_some() {
+                    let vis_y = resolve_anchor_y(
+                        anc.rel_v,
+                        anc.offset_y_pt,
+                        anc.v_align,
+                        vis_h,
+                        sec.page_height_pt,
+                        sec.margins.top_pt,
+                        sec.margins.bottom_pt,
+                        body_top_y,
+                        body_bottom_y,
+                        v_origin,
+                    );
+                    vis_y - (anc.height_pt - vis_h) * 0.5
+                } else {
+                    resolve_anchor_y(
+                        anc.rel_v,
+                        anc.offset_y_pt,
+                        anc.v_align,
+                        anc.height_pt,
+                        sec.page_height_pt,
+                        sec.margins.top_pt,
+                        sec.margins.bottom_pt,
+                        body_top_y,
+                        body_bottom_y,
+                        v_origin,
+                    )
+                };
                 if anc.behind_doc
                     && anc.wrap_mode != WrapMode::None
                     && matches!(anc.rel_v, AnchorRelV::Paragraph | AnchorRelV::Line)
@@ -10313,7 +10599,7 @@ fn place_paragraph_anchors(
 /// Decompose a `<wp:wrapPolygon>` contour for `WrapMode::Tight` / `WrapMode::Through` floats
 /// into horizontal `FloatExclusion` strips; falls back to the bounding box for rectangular floats.
 #[allow(clippy::too_many_arguments)]
-fn push_polygon_float_exclusions(
+pub(super) fn push_polygon_float_exclusions(
     out: &mut Vec<FloatExclusion>,
     ax: f64,
     ay: f64,
@@ -10373,14 +10659,15 @@ fn push_polygon_float_exclusions(
         return;
     }
 
-    // Subdivide tall vertical bands so sloped polygon edges track line-by-line wrapping accurately.
+    // Subdivide tall vertical bands so sloped and concave polygon edges track line-by-line
+    // wrapping accurately via even-odd scanline intersection.
     let mut band_ys: Vec<f64> = Vec::with_capacity(uniq_ys.len() * 2);
     band_ys.push(uniq_ys[0]);
     for win in uniq_ys.windows(2) {
         let (y0, y1) = (win[0], win[1]);
         let dy = y1 - y0;
-        if dy > 12.0 {
-            let steps = (dy / 10.0).ceil() as usize;
+        if dy > 8.0 {
+            let steps = (dy / 6.0).ceil() as usize;
             for s in 1..steps {
                 band_ys.push(y0 + dy * (s as f64 / steps as f64));
             }
@@ -10389,71 +10676,131 @@ fn push_polygon_float_exclusions(
     }
 
     let n = pts.len();
-    let mut strips: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let is_through = matches!(wrap_mode, WrapMode::Through(_));
+    let mut band_strips: Vec<(f64, f64, Vec<(f64, f64)>)> = Vec::new();
+    let mut xs_buf: Vec<f64> = Vec::with_capacity(16);
     for win in band_ys.windows(2) {
         let (y0, y1) = (win[0], win[1]);
-        if y1 - y0 < 0.25 {
+        let band_h = y1 - y0;
+        if band_h < 0.25 {
             continue;
         }
-        let mut min_x = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        for i in 0..n {
-            let (x0, py0) = pts[i];
-            let (x1, py1) = pts[(i + 1) % n];
-            let (ey_min, ey_max) = if py0 <= py1 { (py0, py1) } else { (py1, py0) };
-            if ey_max < y0 - 1e-4 || ey_min > y1 + 1e-4 {
-                continue;
+        let eps = (band_h * 0.05).min(0.05);
+        let sample_ys = [y0 + eps, 0.5 * (y0 + y1), y1 - eps];
+        let mut raw_spans: Vec<(f64, f64)> = Vec::new();
+        let mut odd_crossing = false;
+        for &sy in &sample_ys {
+            xs_buf.clear();
+            for i in 0..n {
+                let (x0, py0) = pts[i];
+                let (x1, py1) = pts[(i + 1) % n];
+                // Half-open vertical crossing test avoids double-counting vertices.
+                if (py0 <= sy && sy < py1) || (py1 <= sy && sy < py0) {
+                    let t = (sy - py0) / (py1 - py0);
+                    xs_buf.push(x0 + (x1 - x0) * t);
+                }
             }
-            if py0 >= y0 - 1e-4 && py0 <= y1 + 1e-4 {
-                min_x = min_x.min(x0);
-                max_x = max_x.max(x0);
+            if xs_buf.len() >= 2 && xs_buf.len() % 2 == 0 {
+                xs_buf.sort_by(|a, b| a.total_cmp(b));
+                for pair in xs_buf.chunks_exact(2) {
+                    if pair[1] > pair[0] + 0.05 {
+                        raw_spans.push((pair[0] - dist_l, pair[1] + dist_r));
+                    }
+                }
+            } else if xs_buf.len() % 2 == 1 {
+                odd_crossing = true;
             }
-            if py1 >= y0 - 1e-4 && py1 <= y1 + 1e-4 {
-                min_x = min_x.min(x1);
-                max_x = max_x.max(x1);
+        }
+
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        if !raw_spans.is_empty() && !odd_crossing {
+            raw_spans.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            for (xl, xr) in raw_spans {
+                if let Some(last) = merged.last_mut() {
+                    if xl <= last.1 + 0.25 {
+                        last.1 = last.1.max(xr);
+                        continue;
+                    }
+                }
+                merged.push((xl, xr));
             }
-            let dy = py1 - py0;
-            if dy.abs() > 1e-6 {
-                for &yc in &[y0, y1] {
-                    if yc >= ey_min - 1e-4 && yc <= ey_max + 1e-4 {
-                        let t = ((yc - py0) / dy).clamp(0.0, 1.0);
-                        let xi = x0 + (x1 - x0) * t;
-                        min_x = min_x.min(xi);
-                        max_x = max_x.max(xi);
+            if !is_through && merged.len() > 1 {
+                let lo = merged.first().unwrap().0;
+                let hi = merged.last().unwrap().1;
+                merged.clear();
+                merged.push((lo, hi));
+            }
+        } else {
+            // Fallback envelope for degenerate or self-intersecting polygons.
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            for i in 0..n {
+                let (x0, py0) = pts[i];
+                let (x1, py1) = pts[(i + 1) % n];
+                let (ey_min, ey_max) = if py0 <= py1 { (py0, py1) } else { (py1, py0) };
+                if ey_max < y0 - 1e-4 || ey_min > y1 + 1e-4 {
+                    continue;
+                }
+                if py0 >= y0 - 1e-4 && py0 <= y1 + 1e-4 {
+                    min_x = min_x.min(x0);
+                    max_x = max_x.max(x0);
+                }
+                if py1 >= y0 - 1e-4 && py1 <= y1 + 1e-4 {
+                    min_x = min_x.min(x1);
+                    max_x = max_x.max(x1);
+                }
+                let dy = py1 - py0;
+                if dy.abs() > 1e-6 {
+                    for &yc in &[y0, y1] {
+                        if yc >= ey_min - 1e-4 && yc <= ey_max + 1e-4 {
+                            let t = ((yc - py0) / dy).clamp(0.0, 1.0);
+                            let xi = x0 + (x1 - x0) * t;
+                            min_x = min_x.min(xi);
+                            max_x = max_x.max(xi);
+                        }
                     }
                 }
             }
-        }
-        if min_x.is_finite() && max_x.is_finite() && max_x > min_x + 0.1 {
-            let xl = min_x - dist_l;
-            let xr = max_x + dist_r;
-            if let Some(last) = strips.last_mut() {
-                if (last.0 - xl).abs() < 0.25
-                    && (last.1 - xr).abs() < 0.25
-                    && (last.3 - y0).abs() < 0.5
-                {
-                    last.3 = y1;
-                    continue;
-                }
+            if min_x.is_finite() && max_x.is_finite() && max_x > min_x + 0.1 {
+                merged.push((min_x - dist_l, max_x + dist_r));
             }
-            strips.push((xl, xr, y0, y1));
         }
+
+        if merged.is_empty() {
+            continue;
+        }
+        if let Some(last) = band_strips.last_mut() {
+            if (last.1 - y0).abs() < 0.5
+                && last.2.len() == merged.len()
+                && last
+                    .2
+                    .iter()
+                    .zip(merged.iter())
+                    .all(|(a, b)| (a.0 - b.0).abs() < 0.25 && (a.1 - b.1).abs() < 0.25)
+            {
+                last.1 = y1;
+                continue;
+            }
+        }
+        band_strips.push((y0, y1, merged));
     }
 
-    if strips.is_empty() {
+    if band_strips.is_empty() {
         push_box(out, ax - dist_l, ax + w + dist_r, ay - dist_t, ay + h + dist_b);
         return;
     }
 
-    let last_idx = strips.len() - 1;
-    for (idx, (xl, xr, mut yt, mut yb)) in strips.into_iter().enumerate() {
+    let last_idx = band_strips.len() - 1;
+    for (idx, (mut yt, mut yb, spans)) in band_strips.into_iter().enumerate() {
         if idx == 0 {
             yt -= dist_t;
         }
         if idx == last_idx {
             yb += dist_b;
         }
-        push_box(out, xl, xr, yt, yb);
+        for (xl, xr) in spans {
+            push_box(out, xl, xr, yt, yb);
+        }
     }
 }
 
@@ -10536,7 +10883,12 @@ fn render_anchored_textbox_cmds(
     let pad_t = tb.inset_top_pt.max(0.0);
     let pad_b = tb.inset_bottom_pt.max(0.0);
     let inner_w = (tb.width_pt - pad_l - pad_r).max(12.0);
-    let (inner_ops, inner_h, inner_bg, _) = render_static_flow_blocks(
+    let clip_max_h = if tb.clip_vert_overflow && !tb.auto_fit_height && tb.height_pt > 0.5 {
+        Some((tb.height_pt - pad_t - pad_b).max(0.0))
+    } else {
+        None
+    };
+    let (inner_ops, inner_h, inner_bg, _) = render_static_flow_blocks_inner(
         &tb.blocks,
         inner_w,
         settings,
@@ -10544,6 +10896,10 @@ fn render_anchored_textbox_cmds(
         math_measurer,
         field_ctx,
         None,
+        false,
+        None,
+        0.0,
+        clip_max_h,
     );
     let content_h = inner_h + pad_t + pad_b;
     let box_h = if tb.height_pt > 0.05 {
@@ -10643,6 +10999,7 @@ fn measure_story_height(
         true,
         None,
         hf_origin_y_pt,
+        None,
     );
     h
 }

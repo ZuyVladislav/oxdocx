@@ -180,6 +180,7 @@ fn extract_docx_reader_to_ir(
         margin_comments_enabled: margin_comments.enabled(),
         default_template_kerning: !parts.contains_key("word/settings.xml")
             && styles_has_doc_defaults_without_rpr_default(&parts),
+        strict_document,
     };
 
     let raw_doc = parts
@@ -770,6 +771,7 @@ struct ExtractCtx<'a> {
     in_endnote_body: bool,
     margin_comments_enabled: bool,
     default_template_kerning: bool,
+    strict_document: bool,
 }
 
 /// Returns `true` when `word/styles.xml` defines `<w:docDefaults>` without `<w:rPrDefault>`.
@@ -2114,6 +2116,8 @@ impl<'a> ExtractCtx<'a> {
         };
 
         let direct_ind = ppr_child_last(p_el, "ind");
+        let has_list_info = list_info.is_some();
+        let mut lvl_num_tab_positions: Vec<i64> = Vec::new();
         if let Some(ref li) = list_info {
             let no_direct_left = direct_ind
                 .map(|ind| attr_w(ind, "left").is_none() && attr_w(ind, "start").is_none())
@@ -2147,12 +2151,32 @@ impl<'a> ExtractCtx<'a> {
             // ECMA-376 §17.7.2: paragraph-style and direct `<w:tabs>` (including `<w:tab w:val="clear"/>`
             // entries recorded in `pp.cleared_tabs`) take precedence over numbering-level `<w:lvl><w:pPr><w:tabs>`.
             for (pos, tab_opt) in &li.tab_ops {
+                if tab_opt
+                    .as_ref()
+                    .is_some_and(|ts| ts.val.eq_ignore_ascii_case("num"))
+                {
+                    lvl_num_tab_positions.push(*pos);
+                }
                 if pp.tabs.contains_key(pos) || pp.cleared_tabs.contains(pos) {
                     continue;
                 }
                 if let Some(ts) = tab_opt {
                     pp.tabs.insert(*pos, ts.clone());
                 }
+            }
+            // Transitional OOXML exports from third-party writers emit `<w:ind w:start="..." w:hanging="..."/>`
+            // (without `w:left`) alongside `<w:tab w:val="num" w:pos="0"/>` on the numbering level.
+            // When `start > hanging > 0` without a Transitional `w:left` attribute, anchor the marker
+            // at the left margin (0pt) with continuation lines at `+hanging`.
+            let direct_uses_start_without_left = direct_ind
+                .is_some_and(|ind| attr_w(ind, "start").is_some() && attr_w(ind, "left").is_none());
+            if !self.strict_document
+                && direct_uses_start_without_left
+                && lvl_num_tab_positions.contains(&0)
+                && pp.ind_hanging_pt > 0.0
+                && pp.ind_left_pt > pp.ind_hanging_pt + 0.01
+            {
+                pp.ind_left_pt = pp.ind_hanging_pt;
             }
         }
 
@@ -2163,6 +2187,7 @@ impl<'a> ExtractCtx<'a> {
         // or `firstLine` directly.
         if list_info.is_none()
             && pp.ind_hanging_pt > 0.0
+            && pp.list_style_ind_fh
             && pp.num_id == Some(0)
             && ppr_child_last(p_el, "numPr")
                 .and_then(|np| int_attr(child_w(np, "numId"), "val"))
@@ -2206,15 +2231,20 @@ impl<'a> ExtractCtx<'a> {
             } else {
                 li.text
             };
-            let mut marker_style = self.resolve_run_style_for_cs(&li.rpr, pp.bidi || li.rpr.rtl, None);
-            if let Some(ref mf) = li.metric_font {
+            let mut marker_rpr = li.rpr;
+            let replaced_missing_embedded = li.explicit_font
+                && marker_rpr.apply_embedded_marker_fallback(&cleaned);
+            let mut marker_style = self.resolve_run_style_for_cs(&marker_rpr, pp.bidi || marker_rpr.rtl, None);
+            if !replaced_missing_embedded
+                && let Some(ref mf) = li.metric_font
+            {
                 if li.is_bullet
                     && (mf.eq_ignore_ascii_case("Symbol") || mf.eq_ignore_ascii_case("SymbolMT"))
                 {
                     marker_style.requested_family = "Symbol".to_string();
                     marker_style.resolved_family = "Symbol".to_string();
                 }
-                let fm = get_font_metrics(Some(mf), li.rpr.bold, li.rpr.italic);
+                let fm = get_font_metrics(Some(mf), marker_rpr.bold, marker_rpr.italic);
                 marker_style.win_ascent_ratio = fm.win_ascent_ratio;
                 marker_style.win_descent_ratio = fm.win_descent_ratio;
                 marker_style.word_single_ratio = fm.word_single_ratio;
@@ -2356,18 +2386,20 @@ impl<'a> ExtractCtx<'a> {
         });
         pp.resolve_line_unit_spacing(line_unit_pt, doc_grid_line_pitch_pt.is_some());
         if doc_grid_line_pitch_pt.is_some() {
-            let doc_sz = self
-                .styles
-                .doc_rpr
-                .as_ref()
-                .and_then(|r| r.size_pt)
-                .unwrap_or(pp.rpr.size_pt);
+            let doc_sz = self.styles.normal_font_size_pt();
             let base_char_pt = (doc_sz + doc_grid_char_delta_pt).max(6.0);
             pp.resolve_grid_character_indents(base_char_pt);
         }
 
         let ind_left_key = (pp.ind_left_pt * 100.0).round() as i64;
+        let lvl_has_num_tab_at_left = lvl_num_tab_positions
+            .iter()
+            .any(|&pos| (pos - ind_left_key).abs() <= 5);
+        // When a list level relies solely on its hanging indent (no explicit `<w:tab w:val="num"/>`
+        // at `ind_left_pt`), a style/paragraph `<w:tab w:val="clear"/>` at `ind_left_pt` clears user
+        // tab stops without disabling the implicit numbering tab stop at the hanging indent.
         let hanging_tab_cleared = pp.ind_hanging_pt > 0.0
+            && (!has_list_info || lvl_has_num_tab_at_left)
             && pp
                 .cleared_tabs
                 .iter()
@@ -2642,7 +2674,7 @@ impl<'a> ExtractCtx<'a> {
             ind_first_line_pt,
             mirror_indents,
             space_before_pt: pp.space_before_pt,
-            space_after_pt: pp.space_after_pt,
+            space_after_pt: (pp.space_after_pt - pp.inline_rule_descent_pad_pt).max(0.0),
             before_auto: pp.before_auto,
             after_auto: pp.after_auto,
             contextual_spacing: pp.contextual_spacing,
@@ -3791,6 +3823,10 @@ impl<'a> ExtractCtx<'a> {
         anchored_textboxes: &mut Vec<AnchoredTextBoxIR>,
     ) {
         if let Some(inline) = child_ns(drawing, WP_NS, "inline") {
+            let explicit_zero_h = child_ns(inline, WP_NS, "extent")
+                .and_then(|ex| ex.attribute("cy"))
+                .and_then(|s| s.parse::<f64>().ok())
+                .is_some_and(|v| v <= 0.0);
             let (raw_w, raw_h) = child_ns(inline, WP_NS, "extent")
                 .map(|ex| {
                     (
@@ -3832,10 +3868,25 @@ impl<'a> ExtractCtx<'a> {
                                             && c.tag_name().name() == "noFill")
                                 })))
                 });
-            let inline_eff = if inline_in_table || !inline_has_visual_effect {
+            let inline_eff = if !inline_has_visual_effect {
                 None
             } else {
-                child_ns(inline, WP_NS, "effectExtent")
+                child_ns(inline, WP_NS, "effectExtent").filter(|e| {
+                    if !inline_in_table {
+                        return true;
+                    }
+                    let t = e
+                        .attribute("t")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0)
+                        / 12700.0;
+                    let b = e
+                        .attribute("b")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0)
+                        / 12700.0;
+                    t <= 2.0 && b <= 2.0
+                })
             };
             let inline_eff_t = inline_eff
                 .and_then(|e| e.attribute("t"))
@@ -3998,7 +4049,7 @@ impl<'a> ExtractCtx<'a> {
                 }
                 let (fill_color, border) =
                     parse_drawing_shape_appearance(wsp, &self.styles.theme.colors);
-                let (inset_left_pt, inset_right_pt, inset_top_pt, inset_bottom_pt, v_align, font_scale, ln_spc_scale, auto_fit_height) =
+                let (inset_left_pt, inset_right_pt, inset_top_pt, inset_bottom_pt, v_align, font_scale, ln_spc_scale, auto_fit_height, clip_vert_overflow) =
                     parse_txbx_body_pr_full(wsp);
                 let mut blocks = if let Some(txbx_content) = find_txbx_content(wsp) {
                     let inner_w = (w_pt - inset_left_pt - inset_right_pt).max(12.0);
@@ -4010,8 +4061,9 @@ impl<'a> ExtractCtx<'a> {
                     apply_autofit_to_blocks(&mut blocks, font_scale, ln_spc_scale);
                 }
                 if blocks.is_empty() {
+                    let eff_h_pt = if explicit_zero_h { 0.0 } else { h_pt };
                     if let Some((image_id, ox, oy, vw, vh)) =
-                        self.try_render_wsp_vector_svg(wsp, w_pt, h_pt, part_path, rels, None)
+                        self.try_render_wsp_vector_svg(wsp, w_pt, eff_h_pt, part_path, rels, None)
                     {
                         if ox.abs() < 0.05 && oy.abs() < 0.05 {
                             inlines.push(InlineIR::InlineImage(InlineImageIR {
@@ -4033,7 +4085,7 @@ impl<'a> ExtractCtx<'a> {
                         } else {
                             inlines.push(InlineIR::InlineComposite(InlineCompositeIR {
                                 width_pt: w_pt,
-                                height_pt: h_pt + inline_eff_t + inline_eff_b,
+                                height_pt: eff_h_pt + inline_eff_t + inline_eff_b,
                                 images: vec![AnchoredImageIR {
                                     image_id,
                                     width_pt: vw,
@@ -4132,6 +4184,7 @@ impl<'a> ExtractCtx<'a> {
                         inset_bottom_pt,
                         v_align,
                         auto_fit_height,
+                        clip_vert_overflow,
                         rotation_deg: parse_wsp_text_rotation_deg(wsp),
                         fill_color: tb_fill,
                         border: tb_border,
@@ -4500,7 +4553,7 @@ impl<'a> ExtractCtx<'a> {
                         self.current_mar_bottom_pt,
                         h_pt,
                     );
-                    let (inset_left_pt, inset_right_pt, inset_top_pt, inset_bottom_pt, v_align, font_scale, ln_spc_scale, auto_fit_height) =
+                    let (inset_left_pt, inset_right_pt, inset_top_pt, inset_bottom_pt, v_align, font_scale, ln_spc_scale, auto_fit_height, clip_vert_overflow) =
                         parse_txbx_body_pr_full(anchor);
                     let (mut fill_color, mut border) =
                         parse_drawing_shape_appearance(anchor, &self.styles.theme.colors);
@@ -4575,6 +4628,7 @@ impl<'a> ExtractCtx<'a> {
                             inset_bottom_pt,
                             v_align,
                             auto_fit_height,
+                            clip_vert_overflow,
                             rotation_deg: text_rot,
                             fill_color,
                             border,
@@ -4659,6 +4713,7 @@ impl<'a> ExtractCtx<'a> {
                             inset_bottom_pt: 0.0,
                             v_align: CellVAlign::Top,
                             auto_fit_height: false,
+                            clip_vert_overflow: false,
                             rotation_deg: 0.0,
                             fill_color,
                             border,
@@ -5209,7 +5264,7 @@ impl<'a> ExtractCtx<'a> {
                     let th = th_raw.max(0.5);
                     let (mut fill_color, mut border) =
                         parse_drawing_shape_appearance(ch, &self.styles.theme.colors);
-                    let (inset_left_pt, inset_right_pt, inset_top_pt, inset_bottom_pt, v_align, font_scale, ln_spc_scale, auto_fit_height) =
+                    let (inset_left_pt, inset_right_pt, inset_top_pt, inset_bottom_pt, v_align, font_scale, ln_spc_scale, auto_fit_height, clip_vert_overflow) =
                         parse_txbx_body_pr_full(ch);
                     let mut blocks = if let Some(txbx_content) = find_txbx_content(ch) {
                         let inner_w = (tw - inset_left_pt - inset_right_pt).max(12.0);
@@ -5286,6 +5341,7 @@ impl<'a> ExtractCtx<'a> {
                             inset_bottom_pt,
                             v_align,
                             auto_fit_height,
+                            clip_vert_overflow,
                             rotation_deg: text_rot,
                             fill_color,
                             border,
@@ -5911,6 +5967,7 @@ impl<'a> ExtractCtx<'a> {
                     inset_bottom_pt: ib,
                     v_align: tb_v_align,
                     auto_fit_height: false,
+                    clip_vert_overflow: false,
                     rotation_deg: vml_rot_deg,
                     fill_color: tb_fill,
                     border: tb_border,
@@ -6176,6 +6233,7 @@ impl<'a> ExtractCtx<'a> {
                     inset_bottom_pt: 0.0,
                     v_align: CellVAlign::Top,
                     auto_fit_height: false,
+                    clip_vert_overflow: false,
                     rotation_deg: vml_rot_deg,
                     fill_color,
                     border,
@@ -9976,8 +10034,8 @@ fn parse_wsp_text_rotation_deg(wsp: Node) -> f64 {
 }
 
 /// Parses DrawingML `<wps:bodyPr>` / `<a:bodyPr>` text insets, vertical anchor,
-/// `<a:normAutofit>` font/line-spacing scales, and `<a:spAutoFit/>`.
-fn parse_txbx_body_pr_full(anchor: Node) -> (f64, f64, f64, f64, CellVAlign, f64, f64, bool) {
+/// `<a:normAutofit>` font/line-spacing scales, `<a:spAutoFit/>`, and vertical overflow clipping.
+fn parse_txbx_body_pr_full(anchor: Node) -> (f64, f64, f64, f64, CellVAlign, f64, f64, bool, bool) {
     let mut l_ins = 7.2;
     let mut r_ins = 7.2;
     let mut t_ins = 3.6;
@@ -9986,6 +10044,7 @@ fn parse_txbx_body_pr_full(anchor: Node) -> (f64, f64, f64, f64, CellVAlign, f64
     let mut font_scale = 1.0;
     let mut ln_spc_scale = 1.0;
     let mut sp_auto_fit = false;
+    let mut clip_vert_overflow = false;
 
     if let Some(body_pr) = anchor
         .descendants()
@@ -10014,9 +10073,26 @@ fn parse_txbx_body_pr_full(anchor: Node) -> (f64, f64, f64, f64, CellVAlign, f64
         font_scale = fs;
         ln_spc_scale = ls;
         sp_auto_fit = child_ns(body_pr, A_NS, "spAutoFit").is_some();
+        let has_no_autofit = child_ns(body_pr, A_NS, "noAutofit").is_some();
+        let vert_ov = body_pr
+            .attribute("vertOverflow")
+            .map(str::trim)
+            .map(str::to_ascii_lowercase);
+        clip_vert_overflow = matches!(vert_ov.as_deref(), Some("clip" | "ellipsis"))
+            || (has_no_autofit && !sp_auto_fit && vert_ov.as_deref() != Some("overflow"));
     }
 
-    (l_ins, r_ins, t_ins, b_ins, v_align, font_scale, ln_spc_scale, sp_auto_fit)
+    (
+        l_ins,
+        r_ins,
+        t_ins,
+        b_ins,
+        v_align,
+        font_scale,
+        ln_spc_scale,
+        sp_auto_fit,
+        clip_vert_overflow,
+    )
 }
 
 fn apply_autofit_to_blocks(blocks: &mut [BlockIR], font_scale: f64, ln_spc_scale: f64) {
