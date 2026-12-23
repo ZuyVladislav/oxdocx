@@ -680,11 +680,7 @@ pub fn layout_paragraph_lines_from_token(
                     // ECMA-376 §17.3.1.38: explicit custom tab stops placed past `right_indent`
                     // (commonly used in TOC styles so body lines wrap before the page-number column)
                     // may extend up to the column right margin (`avail_width_pt`).
-                    let tab_clamp_x = if is_explicit_tab && !para.bidi {
-                        avail_width_pt.max(logical_max_x)
-                    } else {
-                        logical_max_x
-                    };
+                    let tab_clamp_x = tab_right_limit(para, is_explicit_tab, avail_width_pt, logical_max_x);
                     if matches!(stop.align, TabAlignKind::Right | TabAlignKind::Decimal) {
                         stop.pos_pt = stop.pos_pt.min(tab_clamp_x);
                     }
@@ -1338,6 +1334,101 @@ fn resolve_ptab_pos(
     }
 }
 
+/// Align the decimal separator by its shaped cluster position, including
+/// all preceding segments when the run uses fallback fonts.
+fn decimal_prefix(tokens: &[AtomicToken]) -> Option<f64> {
+    let mut width = 0.0;
+    for token in tokens {
+        let AtomicToken::Word { segments, .. } = token else {
+            width += token.natural_width();
+            continue;
+        };
+        for seg in segments {
+            if let Some(pos) = seg.text.find(['.', ',', '\u{066b}']) {
+                for glyph in &seg.glyphs {
+                    if glyph.text_range.contains(&pos) {
+                        return Some(width);
+                    }
+                    width += glyph.x_advance_em * seg.render_size_pt;
+                }
+                return None;
+            }
+            width += seg.width_pt;
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_tab_fill(
+    leader: TabLeaderKind,
+    style: &ResolvedRunStyle,
+    is_list: bool,
+    from_right: bool,
+    left: f64,
+    right: f64,
+    pool: &mut FontPool,
+    items: &mut Vec<(f64, PlacedInline)>,
+    metric_probe_items: &mut Vec<PlacedInline>,
+) {
+    if leader != TabLeaderKind::None && right > left + 4.0 {
+        let leader_ch = match leader {
+            TabLeaderKind::Dot => '.',
+            TabLeaderKind::Hyphen => '-',
+            TabLeaderKind::Underscore => '_',
+            TabLeaderKind::None => ' ',
+        };
+        let one = leader_ch.to_string();
+        let unit_segs = shape_text_run(pool, &one, style, false);
+        let unit_w: f64 = unit_segs.iter().map(|s| s.width_pt).sum();
+        if unit_w > 0.5 {
+            let span = right - left;
+            if from_right && let Some(mut unit) = unit_segs.into_iter().next() {
+                // A leader decorates the gap without adding a Latin run to
+                // the complex-script line height. Defer its grid to the page.
+                unit.leader_pitch_pt = Some(unit_w);
+                unit.width_pt = span;
+                items.push((left, PlacedInline::Text(unit)));
+                return;
+            }
+            let (eff_span, dot_end_x) =
+                if leader == TabLeaderKind::Dot && span > unit_w * 3.0 {
+                    (span - 2.0 * unit_w, right - unit_w)
+                } else {
+                    (span, right)
+                };
+            let count = ((eff_span / unit_w).floor() as usize).min(256);
+            if count > 0 {
+                let leader_str = one.repeat(count);
+                let l_segs = shape_text_run(pool, &leader_str, style, false);
+                let mut lx = dot_end_x - (count as f64 * unit_w);
+                for s in l_segs {
+                    let sw = s.width_pt;
+                    metric_probe_items.push(PlacedInline::Text(s.clone()));
+                    items.push((lx, PlacedInline::Text(s)));
+                    lx += sw;
+                }
+            }
+        }
+    } else if !is_list
+        && right > left + 0.5
+        && (style.underline
+            || style.double_underline
+            || style.strike
+            || style.double_strike
+            || style.highlight.is_some()
+            || style.bg_color.is_some())
+    {
+        let tab_span = right - left;
+        if let Some(mut deco_seg) = shape_text_run(pool, " ", style, false).into_iter().next() {
+            deco_seg.text.clear();
+            deco_seg.glyphs.clear();
+            deco_seg.width_pt = tab_span;
+            items.push((left, PlacedInline::Text(deco_seg)));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn position_line_items(
     para: &ParagraphIR,
@@ -1450,7 +1541,7 @@ fn position_line_items(
                 _ => None,
             };
 
-            if let Some((stop, _style)) = tab_spec {
+            if let Some((stop, style)) = tab_spec {
                 let chunk_start = idx + 1;
                 let mut chunk_end = chunk_start;
                 let mut chunk_w = 0.0f64;
@@ -1464,12 +1555,19 @@ fn position_line_items(
                 } else {
                     stop.pos_pt
                 };
+                let chunk_slice = &line_tokens[chunk_start..chunk_end];
+                let ordered = visual_reorder_tokens(chunk_slice, true);
                 let target_from_right = match stop.align {
                     TabAlignKind::Left | TabAlignKind::Clear => eff_stop_pos.max(cur_from_right),
                     TabAlignKind::Center => (eff_stop_pos - chunk_w * 0.5).max(cur_from_right),
-                    TabAlignKind::Right | TabAlignKind::Decimal => (eff_stop_pos - chunk_w).max(cur_from_right),
+                    TabAlignKind::Right => (eff_stop_pos - chunk_w).max(cur_from_right),
+                    TabAlignKind::Decimal => {
+                        // Stops are measured from the right edge, while the
+                        // glyph advances below follow visual drawing order.
+                        let prefix = decimal_prefix(&ordered).unwrap_or(0.0);
+                        (eff_stop_pos - (chunk_w - prefix)).max(cur_from_right)
+                    }
                 };
-                let chunk_slice = &line_tokens[chunk_start..chunk_end];
                 let is_trailing_justifiable = justify
                     && chunk_end == line_tokens.len()
                     && matches!(stop.align, TabAlignKind::Left | TabAlignKind::Clear);
@@ -1482,6 +1580,17 @@ fn position_line_items(
                     }
                 }
                 let right_edge_x = (avail_width_pt - target_from_right).max(text_start_x);
+                let is_list = matches!(line_tokens[idx], AtomicToken::Tab { is_list_tab: true, .. });
+                if stop.leader != TabLeaderKind::None
+                    || style.strike
+                    || style.double_strike
+                    || style.has_revision
+                {
+                    emit_tab_fill(
+                        stop.leader, style, is_list, true, right_edge_x, avail_width_pt - cur_from_right,
+                        pool, &mut items, &mut metric_probe_items,
+                    );
+                }
                 let avail_chunk_w = (right_edge_x - text_start_x).max(0.0);
                 let (mut x_draw, delta_sp) = if is_trailing_justifiable
                     && chunk_spaces > 0
@@ -1491,7 +1600,6 @@ fn position_line_items(
                 } else {
                     ((avail_width_pt - target_from_right - chunk_w).max(0.0), 0.0)
                 };
-                let ordered = visual_reorder_tokens(chunk_slice, true);
                 if para.kashida_level >= 1 && is_trailing_justifiable && chunk_spaces > 0 && delta_sp > 0.0 {
                     emit_rtl_kashida_tokens(
                         &ordered,
@@ -1606,18 +1714,8 @@ fn position_line_items(
                 let chunk_start = idx + 1;
                 let mut chunk_end = chunk_start;
                 let mut chunk_w = 0.0f64;
-                let mut decimal_prefix_w: Option<f64> = None;
                 while chunk_end < line_tokens.len() && !is_any_tab(&line_tokens[chunk_end]) {
-                    let tw = line_tokens[chunk_end].natural_width();
-                    if stop.align == TabAlignKind::Decimal && decimal_prefix_w.is_none() {
-                        if let AtomicToken::Word { raw_text, .. } = &line_tokens[chunk_end] {
-                            if let Some(dot_pos) = raw_text.find(['.', ',']) {
-                                let frac = dot_pos as f64 / raw_text.len().max(1) as f64;
-                                decimal_prefix_w = Some(chunk_w + tw * frac);
-                            }
-                        }
-                    }
-                    chunk_w += tw;
+                    chunk_w += line_tokens[chunk_end].natural_width();
                     chunk_end += 1;
                 }
 
@@ -1631,11 +1729,9 @@ fn position_line_items(
                     t.align != TabAlignKind::Clear && (t.pos_pt - stop.pos_pt).abs() < 0.1
                 });
                 let eff_stop_pos = if matches!(stop.align, TabAlignKind::Right | TabAlignKind::Decimal) {
-                    let clamp_x = if is_explicit_tab && !para.bidi {
-                        avail_width_pt.max(line_max_x)
-                    } else {
-                        line_max_x
-                    };
+                    // A tab may pass a paragraph indent but never a wrapping
+                    // obstacle. Use the same right limit as the fitting pass.
+                    let clamp_x = tab_right_limit(para, is_explicit_tab, avail_width_pt, line_max_x);
                     stop.pos_pt.min(clamp_x)
                 } else {
                     stop.pos_pt
@@ -1645,66 +1741,15 @@ fn position_line_items(
                     TabAlignKind::Center => (eff_stop_pos - chunk_w * 0.5).max(cur_x),
                     TabAlignKind::Right => (eff_stop_pos - chunk_w).max(cur_x),
                     TabAlignKind::Decimal => {
-                        let dp = decimal_prefix_w.unwrap_or(chunk_w);
+                        let dp = decimal_prefix(&line_tokens[chunk_start..chunk_end]).unwrap_or(chunk_w);
                         (eff_stop_pos - dp).max(cur_x)
                     }
                 };
 
-                let is_list_tab_here = matches!(
-                    line_tokens[idx],
-                    AtomicToken::Tab {
-                        is_list_tab: true,
-                        ..
-                    }
+                emit_tab_fill(
+                    stop.leader, style, is_list_tab_token, false, cur_x, target_start_x,
+                    pool, &mut items, &mut metric_probe_items,
                 );
-                if stop.leader != TabLeaderKind::None && target_start_x > cur_x + 4.0 {
-                    let leader_ch = match stop.leader {
-                        TabLeaderKind::Dot => '.',
-                        TabLeaderKind::Hyphen => '-',
-                        TabLeaderKind::Underscore => '_',
-                        TabLeaderKind::None => ' ',
-                    };
-                    let one = leader_ch.to_string();
-                    let unit_segs = shape_text_run(pool, &one, style, false);
-                    let unit_w: f64 = unit_segs.iter().map(|s| s.width_pt).sum();
-                    if unit_w > 0.5 {
-                        let span = target_start_x - cur_x;
-                        let (eff_span, dot_end_x) =
-                            if stop.leader == TabLeaderKind::Dot && span > unit_w * 3.0 {
-                                ((span - 2.0 * unit_w).max(0.0), target_start_x - unit_w)
-                            } else {
-                                (span, target_start_x)
-                            };
-                        let count = ((eff_span / unit_w).floor() as usize).min(256);
-                        if count > 0 {
-                            let leader_str = one.repeat(count);
-                            let l_segs = shape_text_run(pool, &leader_str, style, false);
-                            let mut lx = dot_end_x - (count as f64 * unit_w);
-                            for s in l_segs {
-                                let sw = s.width_pt;
-                                metric_probe_items.push(PlacedInline::Text(s.clone()));
-                                items.push((lx, PlacedInline::Text(s)));
-                                lx += sw;
-                            }
-                        }
-                    }
-                } else if !is_list_tab_here
-                    && target_start_x > cur_x + 0.5
-                    && (style.underline
-                        || style.double_underline
-                        || style.strike
-                        || style.double_strike
-                        || style.highlight.is_some()
-                        || style.bg_color.is_some())
-                {
-                    let tab_span = target_start_x - cur_x;
-                    if let Some(mut deco_seg) = shape_text_run(pool, " ", style, false).into_iter().next() {
-                        deco_seg.text.clear();
-                        deco_seg.glyphs.clear();
-                        deco_seg.width_pt = tab_span;
-                        items.push((cur_x, PlacedInline::Text(deco_seg)));
-                    }
-                }
 
                 cur_x = target_start_x;
                 let chunk_slice = &line_tokens[chunk_start..chunk_end];
@@ -2807,12 +2852,7 @@ pub fn layout_paragraph_lines_with_floats_from_token(
                         && para.tabs.iter().any(|t| {
                             t.align != TabAlignKind::Clear && (t.pos_pt - stop.pos_pt).abs() < 0.1
                         });
-                    let slot_unconstrained_right = slot_max_x + 0.5 >= avail_width_pt - eff_ind_right;
-                    let slot_tab_clamp_x = if is_explicit_tab && !para.bidi && slot_unconstrained_right {
-                        avail_width_pt.max(slot_max_x)
-                    } else {
-                        slot_max_x
-                    };
+                    let slot_tab_clamp_x = tab_right_limit(para, is_explicit_tab, avail_width_pt, slot_max_x);
                     if matches!(stop.align, TabAlignKind::Right | TabAlignKind::Decimal) {
                         stop.pos_pt = stop.pos_pt.min(slot_tab_clamp_x);
                     }
@@ -5480,6 +5520,7 @@ fn try_push_kerned_cjk_span(
                 prev.width_pt += g_w;
             } else {
                 let ns = ShapedSegment {
+                    leader_pitch_pt: None,
                     face: seg.face,
                     text: String::new(),
                     render_size_pt: seg.render_size_pt,
@@ -5663,6 +5704,7 @@ fn try_push_kerned_arabic_span(
                 prev.width_pt += g_w;
             } else {
                 let ns = ShapedSegment {
+                    leader_pitch_pt: None,
                     face: seg.face,
                     text: String::new(),
                     render_size_pt: seg.render_size_pt,
@@ -5999,6 +6041,14 @@ fn detect_hypher_lang(word: &str, lang_hint: Option<&str>) -> Option<hypher::Lan
         }
     }
     hypher::Lang::from_iso(*b"en")
+}
+
+fn tab_right_limit(para: &ParagraphIR, explicit: bool, width: f64, edge: f64) -> f64 {
+    if explicit && !para.bidi && edge + 0.5 >= width - effective_right_indent_pt(para, width) {
+        width.max(edge)
+    } else {
+        edge
+    }
 }
 
 fn resolve_list_tab_x(

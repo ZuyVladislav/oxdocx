@@ -591,6 +591,143 @@ fn direct_table_handles_grid_before_after_indent_spacing_and_alignment() {
     assert!(out.pdf.starts_with(b"%PDF-1."));
 }
 
+fn table_note_line(text: &str) -> String {
+    format!(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="400" w:lineRule="exact"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+    )
+}
+
+fn table_note_pages(lead: usize, rows: &str, mode: u8) -> Vec<String> {
+    let padding = table_note_line("Lead").repeat(lead);
+    let doc = format!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body>{padding}<w:tbl>
+            <w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>
+            {rows}
+          </w:tbl><w:sectPr><w:pgSz w:w="11906" w:h="7440"/>
+            <w:pgMar w:top="720" w:bottom="720" w:left="720" w:right="720"/>
+          </w:sectPr></w:body></w:document>"#
+    );
+    let notes = format!(
+        r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:footnote w:id="1">{}{}</w:footnote></w:footnotes>"#,
+        table_note_line("NoteStart"),
+        table_note_line("NoteEnd")
+    );
+    let settings = format!(
+        r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>
+        </w:settings>"#
+    );
+    let bytes = build_test_docx(&[
+        ("word/document.xml", &doc),
+        ("word/footnotes.xml", &notes),
+        ("word/settings.xml", &settings),
+    ]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).unwrap();
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    paginate_document(&ir, &mut pool, &mut mb)
+        .pages
+        .iter()
+        .map(|page| {
+            page.ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawCmd::TextSegment { seg, .. } => Some(seg.text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>()
+        })
+        .collect()
+}
+
+fn table_note_reference() -> String {
+    table_note_line("Reference").replace("</w:r>", r#"<w:footnoteReference w:id="1"/></w:r>"#)
+}
+
+#[test]
+fn table_note_split_reserves_space_across_both_cell_orders() {
+    let tall = table_note_line("Detail").repeat(17);
+    let note = table_note_reference();
+    for mode in [12, 14, 15] {
+        let mut counts = Vec::new();
+        for (left, right) in [(&tall, &note), (&note, &tall)] {
+            let rows = format!("<w:tr><w:tc>{left}</w:tc><w:tc>{right}</w:tc></w:tr>");
+            let pages = table_note_pages(0, &rows, mode);
+            assert_eq!(pages.len(), 2);
+            assert!(pages[0].contains("Reference") && pages[0].contains("NoteEnd"));
+            assert!(!pages[1].contains("NoteStart"));
+            assert_eq!(pages.concat().matches("Detail").count(), 17);
+            counts.push(pages[0].matches("Detail").count());
+        }
+        assert_eq!(counts[0], counts[1], "column order changed the split");
+        assert!((10..=12).contains(&counts[0]), "note area must stay clear");
+    }
+}
+
+#[test]
+fn table_note_header_stays_with_indivisible_first_data_row() {
+    let rows = format!(
+        r#"<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc>{}</w:tc><w:tc>{}</w:tc></w:tr>
+           <w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc>{}</w:tc><w:tc>{}</w:tc></w:tr>"#,
+        table_note_line("Heading"),
+        table_note_line("Key"),
+        table_note_line("Detail").repeat(2),
+        table_note_reference()
+    );
+    for mode in [11, 14, 15] {
+        let pages = table_note_pages(11, &rows, mode);
+        assert_eq!(pages.len(), 2);
+        assert!(!pages[0].contains("Heading"), "orphan header in mode {mode}");
+        assert!(pages[1].contains("Heading") && pages[1].contains("NoteEnd"));
+        assert_eq!(pages[1].matches("Detail").count(), 2);
+        let roomy = table_note_pages(6, &rows, mode);
+        assert_eq!(roomy.len(), 1);
+    }
+}
+
+#[test]
+fn table_note_keep_next_rollback_releases_space_to_neighbor() {
+    let kept = table_note_reference().replace("<w:pPr>", "<w:pPr><w:keepNext/>");
+    let rows = format!(
+        "<w:tr><w:tc>{}{}{}{}</w:tc><w:tc>{}</w:tc></w:tr>",
+        table_note_line("Start").repeat(10),
+        kept,
+        table_note_line("Together").replace("<w:pPr>", "<w:pPr><w:keepNext/>"),
+        table_note_line("EndChain"),
+        table_note_line("Detail").repeat(17),
+    );
+    let pages = table_note_pages(0, &rows, 15);
+    assert_eq!(pages.len(), 2);
+    assert!(!pages[0].contains("NoteStart") && !pages[0].contains("Reference"));
+    assert!(pages[1].contains("NoteEnd") && pages[1].contains("EndChain"));
+    assert_eq!(pages[0].matches("Detail").count(), 15);
+}
+
+#[test]
+fn table_note_header_accounts_for_first_slice_floor() {
+    // The header and one text line would fit in the last 60 pt. The first
+    // data row needs at least 60 pt of its own before it may be split.
+    let rows = format!(
+        r#"<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc>{}</w:tc><w:tc>{}</w:tc></w:tr>
+           <w:tr><w:trPr><w:trHeight w:val="1200" w:hRule="atLeast"/></w:trPr>
+             <w:tc>{}</w:tc><w:tc>{}</w:tc></w:tr>"#,
+        table_note_line("Heading"),
+        table_note_line("Key"),
+        table_note_line("Detail").repeat(4),
+        table_note_line("Value")
+    );
+    for mode in [12, 15] {
+        let pages = table_note_pages(12, &rows, mode);
+        assert_eq!(pages.len(), 2);
+        assert!(!pages[0].contains("Heading"));
+        assert_eq!(pages[1].matches("Heading").count(), 1);
+        assert_eq!(pages[1].matches("Detail").count(), 4);
+        assert_eq!(table_note_pages(8, &rows, mode).len(), 1);
+    }
+}
+
 #[test]
 fn direct_table_splits_tall_row_across_pages_and_respects_cant_split() {
     // Part A: Tall row without `cantSplit` must split its lines across pages and repeat `tblHeader`.
@@ -797,6 +934,94 @@ fn build_test_docx_bytes(parts: &[(&str, &[u8])]) -> Vec<u8> {
         zip.finish().unwrap();
     }
     cursor.into_inner()
+}
+
+fn floating_picture(h_ref: &str, x: i64, v_ref: &str, pos: &str, width: i64) -> String {
+    let left = x * 12700;
+    let cx = width * 12700;
+    format!(
+        r#"<w:r><w:drawing><wp:anchor layoutInCell="1" behindDoc="0">
+          <wp:positionH relativeFrom="{h_ref}"><wp:posOffset>{left}</wp:posOffset></wp:positionH>
+          <wp:positionV relativeFrom="{v_ref}">{pos}</wp:positionV>
+          <wp:extent cx="{cx}" cy="152400"/><wp:wrapNone/>
+          <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
+            <pic:pic><pic:blipFill><a:blip r:embed="img"/></pic:blipFill></pic:pic>
+          </a:graphicData></a:graphic>
+        </wp:anchor></w:drawing></w:r>"#
+    )
+}
+
+fn floating_picture_positions(body: &str, header: &str) -> Vec<(i64, f64, f64)> {
+    let ns = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+        xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+        xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"
+        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+    let doc = format!(
+        r#"<w:document {ns}><w:body>{body}<w:sectPr>
+        <w:headerReference w:type="default" r:id="hdr"/>
+        <w:pgSz w:w="12000" w:h="16000"/>
+        <w:pgMar w:top="1600" w:right="1440" w:bottom="1200" w:left="1440" w:header="600" w:footer="600"/>
+        </w:sectPr></w:body></w:document>"#
+    );
+    let hdr = format!(r#"<w:hdr {ns}><w:p>{header}</w:p></w:hdr>"#);
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="hdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+      <Relationship Id="img" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/sample.png"/>
+    </Relationships>"#;
+    let docx = build_test_docx_bytes(&[
+        ("word/document.xml", doc.as_bytes()),
+        ("word/header1.xml", hdr.as_bytes()),
+        ("word/_rels/document.xml.rels", rels.as_bytes()),
+        ("word/_rels/header1.xml.rels", rels.as_bytes()),
+        ("word/media/sample.png", TINY_1X1_PNG),
+    ]);
+    let ir = extract_docx_bytes_to_ir(&docx, &CompileOptions::default()).unwrap();
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let pag = paginate_document(&ir, &mut pool, &mut mb);
+    assert_eq!(pag.pages.len(), 1);
+    let page = &pag.pages[0];
+    let mut positions: Vec<_> = page
+        .ops
+        .iter()
+        .chain(&page.fg_ops)
+        .chain(&page.bg_ops)
+        .filter_map(|op| match op {
+            super::paginator::DrawCmd::Image { x, y, w, .. } => Some((w.round() as i64, *x, *y)),
+            _ => None,
+        })
+        .collect();
+    positions.sort_by_key(|pos| pos.0);
+    positions
+}
+
+#[test]
+fn floating_picture_signed_cell_offsets_and_column_origin() {
+    let edge = floating_picture("page", -8, "page", "<wp:posOffset>-254000</wp:posOffset>", 20);
+    let text = floating_picture("column", 0, "page", "<wp:posOffset>0</wp:posOffset>", 30);
+    let body = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/></w:tblPr>
+        <w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>
+        <w:tcPr><w:tcMar><w:left w:w="180" w:type="dxa"/></w:tcMar></w:tcPr>
+        <w:p>{edge}{text}<w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#
+    );
+    let positions = floating_picture_positions(&body, "");
+    assert_eq!(positions.len(), 2);
+    assert!((positions[1].1 - positions[0].1 - 17.0).abs() < 0.01, "{positions:?}");
+    assert!((positions[1].2 - positions[0].2 - 20.0).abs() < 0.01, "{positions:?}");
+}
+
+#[test]
+fn floating_picture_aligns_to_each_margin_band_in_running_story() {
+    let header = floating_picture("page", 10, "topMargin", "<wp:align>bottom</wp:align>", 20)
+        + &floating_picture("page", 25, "bottomMargin", "<wp:align>center</wp:align>", 30)
+        + &floating_picture("page", 40, "page", "<wp:align>bottom</wp:align>", 40);
+    let positions = floating_picture_positions("<w:p/>", &header);
+    assert_eq!(positions.len(), 3);
+    for ((_, _, y), want) in positions.iter().zip([68.0, 764.0, 788.0]) {
+        assert!((y - want).abs() < 0.01, "{positions:?}");
+    }
 }
 
 #[test]
@@ -1382,6 +1607,21 @@ fn direct_cjk_docgrid_fe_metrics_theme_kinsoku_and_fittext() {
     ]);
     let ir = extract_docx_bytes_to_ir(&docx, &CompileOptions::default()).unwrap();
     assert_eq!(ir.sections[0].doc_grid_line_pitch_pt, Some(18.0));
+    // A stored pitch alone does not opt a CJK paragraph into a line grid.
+    let implicit = doc_xml.replace(r#"w:type="lines" "#, "");
+    let bytes = build_test_docx(&[
+        ("word/document.xml", &implicit),
+        ("word/theme/theme1.xml", theme_xml),
+    ]);
+    let ungridded = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).unwrap();
+    assert_eq!(ungridded.sections[0].doc_grid_line_pitch_pt, None);
+    let BlockIR::Paragraph(first) = &ungridded.sections[0].blocks[0] else {
+        panic!("expected CJK paragraph");
+    };
+    assert_eq!(first.doc_grid_line_pitch_pt, None);
+    assert!(first.inlines.iter().any(|i| matches!(i,
+        InlineIR::Text(run) if run.style.east_asia_family.as_deref() == Some("MS Mincho")
+    )));
     if let BlockIR::Paragraph(p0) = &ir.sections[0].blocks[0] {
         let run0 = p0.inlines.iter().find_map(|i| match i {
             InlineIR::Text(r) => Some(r),
@@ -1438,6 +1678,96 @@ fn direct_cjk_docgrid_fe_metrics_theme_kinsoku_and_fittext() {
     let out = render_word_ir_to_pdf(ir, &CompileOptions::default(), 0.0).unwrap();
     assert_eq!(out.pages, 1);
     assert!(out.pdf.starts_with(b"%PDF-1."));
+}
+
+#[test]
+fn bidi_visual_start_tracks_right_margin_and_legacy_padding() {
+    let bytes = minimal_docx(
+        r#"<w:tbl>
+          <w:tblPr>
+            <w:bidiVisual/><w:tblW w:type="dxa" w:w="6000"/>
+            <w:tblInd w:type="dxa" w:w="400"/><w:tblLayout w:type="fixed"/>
+            <w:tblCellMar><w:left w:type="dxa" w:w="40"/><w:right w:type="dxa" w:w="120"/></w:tblCellMar>
+          </w:tblPr>
+          <w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="4000"/></w:tblGrid>
+          <w:tr><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr>
+        </w:tbl>"#,
+    );
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).unwrap();
+    let BlockIR::Table(table) = &ir.sections[0].blocks[0] else {
+        panic!("expected a table");
+    };
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let mut origin = |tbl: &TableIR, mode, width, nested| {
+        let mut settings = ir.settings.clone();
+        settings.has_settings_xml = true;
+        settings.compatibility_mode = mode;
+        super::table_layout::resolve_table_grid(
+            tbl, width, nested, &settings, &mut pool, &mut mb, None,
+        )
+        .table_x_offset_pt
+    };
+    // With a 300 pt grid in 450 pt, the 20 pt indent applies from the right.
+    assert!((origin(table, 15, 450.0, false) - 130.0).abs() < 0.01);
+    assert!((origin(table, 14, 450.0, false) - 136.0).abs() < 0.01);
+    assert!((origin(table, 12, 450.0, true) - 130.0).abs() < 0.01);
+    let mut other = table.clone();
+    other.bidi_visual = false;
+    assert!((origin(&other, 14, 450.0, false) - 18.0).abs() < 0.01);
+    other.bidi_visual = true;
+    other.align = TableAlign::Center;
+    assert!((origin(&other, 14, 450.0, false) - 75.0).abs() < 0.01);
+    other.align = TableAlign::Right;
+    assert!(origin(&other, 15, 450.0, false).abs() < 0.01);
+    other.align = TableAlign::Left;
+    other.indent_pt = 0.0;
+    assert!(origin(&other, 15, 300.25, false).abs() < 0.01);
+    assert!((origin(&other, 15, 290.0, false) + 10.0).abs() < 0.01);
+}
+
+#[test]
+fn bidi_visual_split_measures_note_before_opposite_label() {
+    let line = |text: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="400" w:lineRule="exact"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+        )
+    };
+    let label = line("Label").repeat(17);
+    let body = line("Body").replace("</w:r>", r#"<w:footnoteReference w:id="1"/></w:r>"#);
+    let notes = format!(
+        r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:footnote w:id="1">{}{}</w:footnote></w:footnotes>"#,
+        line("NoteStart"),
+        line("NoteEnd"),
+    );
+    for (direction, left, right) in [("<w:bidiVisual/>", &label, &body), ("", &body, &label)] {
+        let doc = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body><w:tbl><w:tblPr>{direction}</w:tblPr>
+                <w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>
+                <w:tr><w:tc>{left}</w:tc><w:tc>{right}</w:tc></w:tr>
+              </w:tbl><w:sectPr><w:pgSz w:w="11906" w:h="7440"/>
+                <w:pgMar w:top="720" w:bottom="720" w:left="720" w:right="720"/>
+              </w:sectPr></w:body></w:document>"#
+        );
+        let bytes = build_test_docx(&[("word/document.xml", &doc), ("word/footnotes.xml", &notes)]);
+        let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).unwrap();
+        let mut pool = FontPool::new(&ir.embedded_fonts);
+        let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+        let pag = paginate_document(&ir, &mut pool, &mut mb);
+        assert_eq!(pag.pages.len(), 2);
+        let pages: Vec<String> = pag.pages.iter().map(|page| {
+            page.ops.iter().filter_map(|op| match op {
+                DrawCmd::TextSegment { seg, .. } => Some(seg.text.as_str()),
+                _ => None,
+            }).collect()
+        }).collect();
+        assert!(pages[0].contains("Body") && pages[0].contains("NoteEnd"));
+        assert_eq!(pages[0].matches("Label").count(), 12);
+        assert_eq!(pages[1].matches("Label").count(), 5);
+        assert_eq!(pages.concat().matches("NoteStart").count(), 1);
+    }
 }
 
 #[test]
@@ -12856,6 +13186,191 @@ fn transitional_start_end_hanging_list_with_zero_num_tab_aligns_at_zero() {
 }
 
 #[test]
+fn missing_swiss_face_only_changes_empty_table_marks_in_fe_headers() {
+    let ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    let rs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let rels = format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="h" Type="{rs}/header" Target="header1.xml"/></Relationships>"#);
+    let xml = format!(r#"<w:document xmlns:w="{ns}" xmlns:r="{rs}"><w:body><w:p/>
+        <w:sectPr><w:headerReference w:type="default" r:id="h"/></w:sectPr></w:body></w:document>"#);
+    let fonts = format!(r#"<w:fonts xmlns:w="{ns}"><w:font w:name="Missing Swiss Test Face">
+        <w:altName w:val="Calibri"/><w:family w:val="swiss"/></w:font></w:fonts>"#);
+    let props = r#"<w:pPr><w:rPr><w:rFonts w:ascii="Missing Swiss Test Face"/></w:rPr></w:pPr>"#;
+    let header = format!(r#"<w:hdr xmlns:w="{ns}">
+        <w:p>{props}</w:p>
+        <w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc>
+            <w:p>{props}<w:r><w:t>Title</w:t></w:r></w:p><w:p>{props}</w:p>
+        </w:tc></w:tr></w:tbl><w:p>{props}</w:p></w:hdr>"#);
+    for enabled in [false, true] {
+        let flag = if enabled { "<w:useFELayout/>" } else { "" };
+        let settings = format!(r#"<w:settings xmlns:w="{ns}"><w:compat>{flag}</w:compat></w:settings>"#);
+        let bytes = build_test_docx(&[
+            ("word/document.xml", &xml),
+            ("word/settings.xml", &settings),
+            ("word/fontTable.xml", &fonts),
+            ("word/header1.xml", &header),
+            ("word/_rels/document.xml.rels", &rels),
+        ]);
+        let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).unwrap();
+        let hdr = ir.sections[0].headers_footers.default_header.as_ref().unwrap();
+        let BlockIR::Table(table) = &hdr.blocks[1] else { panic!() };
+        let cell = &table.rows[0].cells[0].blocks;
+        let uses_fe = |block: &BlockIR| matches!(block, BlockIR::Paragraph(p)
+            if p.p_mark_style.requested_family == "Malgun Gothic");
+        assert!(!uses_fe(&hdr.blocks[0]));
+        assert!(!uses_fe(&cell[0]));
+        assert_eq!(uses_fe(&cell[1]), enabled);
+        assert_eq!(uses_fe(&hdr.blocks[2]), enabled);
+    }
+}
+
+#[test]
+fn footnote_clearance_preserves_final_pair_and_empty_rtl_spacer() {
+    let ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    let notes = format!(r#"<w:footnotes xmlns:w="{ns}"><w:footnote w:id="1"><w:p>
+        <w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr>
+        <w:r><w:t>Note</w:t></w:r></w:p></w:footnote></w:footnotes>"#);
+    let settings = format!(r#"<w:settings xmlns:w="{ns}"><w:compat><w:useFELayout/></w:compat></w:settings>"#);
+    let make = |body: &str| {
+        let xml = format!(r#"<w:document xmlns:w="{ns}"><w:body>
+          <w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="400" w:lineRule="exact"/></w:pPr>
+            <w:r><w:t>Reference</w:t><w:footnoteReference w:id="1"/></w:r></w:p>
+          {body}<w:sectPr><w:pgSz w:w="10000" w:h="3760"/>
+            <w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>
+          </w:sectPr></w:body></w:document>"#);
+        let bytes = build_test_docx(&[
+            ("word/document.xml", &xml),
+            ("word/settings.xml", &settings),
+            ("word/footnotes.xml", &notes),
+        ]);
+        let mut ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).unwrap();
+        ir.footnote_sep_height_pt = 16.0;
+        let mut pool = FontPool::new(&ir.embedded_fonts);
+        let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+        paginate_document(&ir, &mut pool, &mut mb)
+    };
+    // The body holds 88pt after reserving the note. The last line ends at 84pt.
+    for (after, expected) in [(0, 0), (160, 1)] {
+        let pag = make(&format!(r#"<w:p><w:pPr><w:widowControl/>
+            <w:spacing w:before="0" w:after="{after}" w:line="320" w:lineRule="exact"/></w:pPr>
+            <w:r><w:t>First</w:t><w:br/><w:t>Second</w:t><w:br/><w:t>Third</w:t><w:br/><w:t>Last</w:t></w:r></w:p>"#));
+        for word in ["Third", "Last"] {
+            let page = pag.pages.iter().position(|pg| pg.ops.iter().any(|op|
+                matches!(op, DrawCmd::TextSegment { seg, .. } if seg.text == word)));
+            assert_eq!(page, Some(expected), "{word} after={after}");
+        }
+    }
+    let mut positions = Vec::new();
+    for after in [0, 360] {
+        let pag = make(&format!(r#"<w:p><w:pPr><w:spacing w:after="0" w:line="800" w:lineRule="exact"/></w:pPr>
+            <w:r><w:t>Filler</w:t></w:r></w:p>
+            <w:p><w:pPr><w:bidi/><w:spacing w:after="{after}" w:line="360" w:lineRule="auto"/></w:pPr></w:p>
+            <w:p><w:r><w:t>Next</w:t></w:r></w:p>"#));
+        let op = pag.pages[1].ops.iter().find_map(|op| match op {
+            DrawCmd::TextSegment { baseline_y, seg, .. } if seg.text == "Next" => Some(*baseline_y),
+            _ => None,
+        });
+        positions.push(op.unwrap());
+    }
+    assert!(positions[1] > positions[0] + 18.0, "{positions:?}");
+}
+
+#[test]
+fn logical_list_indents_respect_suffix_nesting_and_compatibility() {
+    for (mode, level, suffix, start, hanging, expected) in [
+        (11, 1, "tab", 567, 432, 432),
+        (14, 1, "tab", 567, 432, 432),
+        (15, 1, "tab", 567, 432, 567),
+        (11, 1, "space", 567, 432, 567),
+        (11, 2, "space", 851, 504, 851),
+        (11, 2, "tab", 851, 504, 851),
+        (14, 3, "nothing", 1080, 540, 1080),
+    ] {
+        let ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        let settings = format!(r#"<w:settings xmlns:w="{ns}"><w:compat>
+            <w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/>
+            </w:compat></w:settings>"#);
+        let numbering = format!(r#"<w:numbering xmlns:w="{ns}">
+            <w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="{level}">
+              <w:numFmt w:val="decimal"/><w:suff w:val="{suffix}"/><w:lvlText w:val="%1."/>
+              <w:pPr><w:tabs><w:tab w:val="num" w:pos="0"/></w:tabs></w:pPr>
+            </w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+            </w:numbering>"#);
+        let xml = format!(r#"<w:document xmlns:w="{ns}"><w:body><w:p><w:pPr>
+            <w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="1"/></w:numPr>
+            <w:ind w:hanging="{hanging}" w:start="{start}" w:end="180"/>
+            </w:pPr><w:r><w:t>Nested clause</w:t></w:r></w:p></w:body></w:document>"#);
+        let bytes = build_test_docx(&[
+            ("word/document.xml", &xml),
+            ("word/numbering.xml", &numbering),
+            ("word/settings.xml", &settings),
+        ]);
+        let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).unwrap();
+        let BlockIR::Paragraph(p) = &ir.sections[0].blocks[0] else { panic!() };
+        assert!(p.list_marker.is_some());
+        assert_eq!(p.ind_left_pt, f64::from(expected) / 20.0, "{mode} {level} {suffix}");
+        assert_eq!(p.ind_first_line_pt, -f64::from(hanging) / 20.0);
+        assert_eq!(p.ind_right_pt, 9.0);
+    }
+}
+
+#[test]
+fn page_float_respects_caption_anchor_and_clearance_across_fragments() {
+    let ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    let numbering = format!(r#"<w:numbering xmlns:w="{ns}">
+        <w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0">
+        <w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>
+        <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#);
+    for (caption_height, count) in [(170, 1), (22, 4), (22, 6), (170, 6)] {
+        let rows: String = (0..count).map(|i| format!(r#"<w:tr>
+            <w:trPr><w:trHeight w:val="1200" w:hRule="exact"/></w:trPr>
+            <w:tc><w:p><w:r><w:t>Cell{i}</w:t></w:r></w:p></w:tc></w:tr>"#)).collect();
+        let line = caption_height * 20;
+        let xml = format!(r#"<w:document xmlns:w="{ns}"><w:body>
+          <w:p><w:pPr><w:spacing w:line="{line}" w:lineRule="exact"/></w:pPr><w:r><w:t>Caption</w:t></w:r></w:p>
+          <w:tbl><w:tblPr>
+            <w:tblpPr w:vertAnchor="page" w:horzAnchor="margin" w:tblpXSpec="center"
+              w:leftFromText="180" w:rightFromText="180" w:bottomFromText="240" w:tblpY="3901"/>
+            <w:tblW w:w="8000" w:type="dxa"/>
+          </w:tblPr><w:tblGrid><w:gridCol w:w="8000"/></w:tblGrid>{rows}</w:tbl>
+          <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+          <w:r><w:t>Clause</w:t></w:r></w:p>
+          <w:sectPr><w:pgSz w:w="10000" w:h="8000"/>
+            <w:pgMar w:top="1000" w:right="1000" w:bottom="1000" w:left="1000"/></w:sectPr>
+          </w:body></w:document>"#);
+        let bytes = build_test_docx(&[("word/document.xml", &xml), ("word/numbering.xml", &numbering)]);
+        let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).unwrap();
+        let mut pool = FontPool::new(&ir.embedded_fonts);
+        let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+        let pag = paginate_document(&ir, &mut pool, &mut mb);
+        let position = |name: &str| {
+            let mut hits = Vec::new();
+            for (index, page) in pag.pages.iter().enumerate() {
+                for op in &page.ops {
+                    if let super::paginator::DrawCmd::TextSegment { baseline_y, seg, .. } = op
+                        && seg.text == name
+                    {
+                        hits.push((index, *baseline_y));
+                    }
+                }
+            }
+            assert_eq!(hits.len(), 1, "{name} in {count} rows: {hits:?}");
+            hits[0]
+        };
+        let first = position("Cell0");
+        assert_eq!(first.0, 0);
+        assert!(first.1 > 195.0_f64.max(50.0 + f64::from(caption_height)),
+            "first cell overlaps caption or ignores anchor: {first:?}");
+        let last = position(&format!("Cell{}", count - 1));
+        assert!(last.1 < 350.0, "row clipped below page: {last:?}");
+        assert_eq!(last.0 > 0, count > 1);
+        let clause = position("Clause");
+        assert!(clause.0 > last.0 || (clause.0 == last.0 && clause.1 >= last.1 + 71.5),
+            "missing clearance after {count} rows: {last:?}, {clause:?}");
+    }
+}
+
+#[test]
 fn full_width_page_anchored_floating_table_pushes_following_list_below() {
     let numbering_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -13035,6 +13550,721 @@ fn table_level_tbl_pr_change_emits_row_change_bar() {
         tbl.rows[0].has_change_bar,
         "table with <w:tblPrChange> must mark its rows with a revision change bar"
     );
+}
+
+#[test]
+fn cell_keep_next_chain_moves_split_table_row_to_next_page() {
+    let settings_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:compat>
+    <w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>
+  </w:compat>
+</w:settings>"#;
+    let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+    <w:name w:val="Normal"/>
+    <w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>
+    <w:rPr><w:sz w:val="22"/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading4">
+    <w:name w:val="heading 4"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr><w:keepNext/><w:spacing w:before="0" w:after="0" w:line="280" w:lineRule="exact"/></w:pPr>
+    <w:rPr><w:b/><w:sz w:val="24"/></w:rPr>
+  </w:style>
+</w:styles>"#;
+    // Page body height = 400pt - 72pt - 72pt = 256pt.
+    // Row 0 takes 232pt leaving ~24pt (enough for 1 empty 14pt Heading4 paragraph, NOT enough for Heading4 + title).
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tblPr><w:tblW w:w="6000" w:type="dxa"/></w:tblPr>
+      <w:tblGrid><w:gridCol w:w="6000"/></w:tblGrid>
+      <w:tr>
+        <w:trPr><w:trHeight w:val="4640" w:hRule="atLeast"/></w:trPr>
+        <w:tc><w:p><w:r><w:t>FillerRow</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc>
+          <w:p><w:pPr><w:pStyle w:val="Heading4"/></w:pPr></w:p>
+          <w:p><w:pPr><w:pStyle w:val="Heading4"/></w:pPr><w:r><w:t>SectionTitle</w:t></w:r></w:p>
+          <w:p><w:r><w:t>BodyDetailLine</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:sectPr>
+      <w:pgSz w:w="10000" w:h="8000"/>
+      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+    </w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[
+        ("word/settings.xml", settings_xml),
+        ("word/styles.xml", styles_xml),
+        ("word/document.xml", doc_xml),
+    ]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let paginated = paginate_document(&ir, &mut pool, &mut mb);
+    assert!(
+        paginated.pages.len() >= 2,
+        "expected table to span 2 pages, got {}",
+        paginated.pages.len()
+    );
+    let title_y = paginated.pages[1]
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            DrawCmd::TextSegment { baseline_y, seg, .. } if seg.text.contains("SectionTitle") => {
+                Some(*baseline_y)
+            }
+            _ => None,
+        })
+        .expect("SectionTitle must appear on page 2");
+    // Because the leading empty 14pt Heading4 paragraph moved together with SectionTitle to page 2,
+    // SectionTitle baseline must sit ~14pt below top margin (72pt + 14pt + ascent ~ 96pt, not ~82pt).
+    assert!(
+        title_y >= 92.0,
+        "leading empty keepNext paragraph must stay bound to SectionTitle on page 2 (got baseline_y={title_y:.2})"
+    );
+}
+
+#[test]
+fn collect_valid_bar_xs_includes_gutter_and_mirrored_tracks() {
+    let settings_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:mirrorMargins/>
+</w:settings>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Body</w:t></w:r></w:p>
+    <w:sectPr>
+      <w:pgSz w:w="12240" w:h="15840"/>
+      <w:pgMar w:top="1440" w:right="1080" w:bottom="1440" w:left="1440" w:gutter="360"/>
+    </w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[
+        ("word/settings.xml", settings_xml),
+        ("word/document.xml", doc_xml),
+    ]);
+    let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).expect("ir");
+    let xs = super::review_margin::collect_valid_bar_xs(&ir);
+    // ml=72, gutter=18 => ml_gutter=90 => bar_x = 90 - 42 - 0.375 = 47.625.
+    let expected_gutter_left = 90.0 - 42.0 - 0.375;
+    // mr=54, gutter=18 => mr_gutter=72 => mirrored right track = 612 - 72 + 36 - 0.375 = 575.625.
+    let expected_gutter_right = 612.0 - 72.0 + 36.0 - 0.375;
+    assert!(
+        xs.iter().any(|&x| (x - expected_gutter_left).abs() < 0.05),
+        "expected gutter left bar track {expected_gutter_left:.3} in {xs:?}"
+    );
+    assert!(
+        xs.iter().any(|&x| (x - expected_gutter_right).abs() < 0.05),
+        "expected gutter mirrored right bar track {expected_gutter_right:.3} in {xs:?}"
+    );
+}
+
+#[test]
+fn sect_pr_change_and_ppr_rpr_change_handled_in_markup_and_reject() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr>
+        <w:rPr>
+          <w:b/>
+          <w:rPrChange w:id="1" w:author="Reviewer" w:date="2026-01-01T00:00:00Z">
+            <w:rPr/>
+          </w:rPrChange>
+        </w:rPr>
+      </w:pPr>
+      <w:r><w:t>Tracked paragraph mark</w:t></w:r>
+    </w:p>
+    <w:sectPr>
+      <w:pgSz w:w="12240" w:h="15840"/>
+      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="2160"/>
+      <w:sectPrChange w:id="2" w:author="Reviewer" w:date="2026-01-01T00:00:00Z">
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="720"/>
+        </w:sectPr>
+      </w:sectPrChange>
+    </w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[("word/document.xml", doc_xml)]);
+
+    let markup_ir = extract_docx_bytes_to_ir(
+        &bytes,
+        &CompileOptions {
+            revisions: crate::RevisionsMode::Markup,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("markup ir");
+    assert!(
+        (markup_ir.sections[0].margins.left_pt - 108.0).abs() < 0.1,
+        "Markup must keep current body sectPr margin (108pt), got {}",
+        markup_ir.sections[0].margins.left_pt
+    );
+
+    let reject_ir = extract_docx_bytes_to_ir(
+        &bytes,
+        &CompileOptions {
+            revisions: crate::RevisionsMode::Reject,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("reject ir");
+    assert!(
+        (reject_ir.sections[0].margins.left_pt - 36.0).abs() < 0.1,
+        "Reject must restore previous body sectPrChange margin (36pt), got {}",
+        reject_ir.sections[0].margins.left_pt
+    );
+
+    // Ensure Markup strips nested <w:rPrChange> inside <w:pPr><w:rPr> and <w:sectPrChange>.
+    let mut parts = std::collections::HashMap::from([(
+        "word/document.xml".to_owned(),
+        doc_xml.as_bytes().to_vec(),
+    )]);
+    crate::revisions::prepare_parts(&mut parts, crate::RevisionsMode::Markup, crate::CommentsMode::Hide);
+    let out_xml = String::from_utf8(parts["word/document.xml"].clone()).unwrap();
+    assert!(!out_xml.contains("sectPrChange"), "Markup must strip sectPrChange: {out_xml}");
+    assert!(!out_xml.contains("rPrChange"), "Markup must strip pPr/rPr/rPrChange: {out_xml}");
+}
+
+#[test]
+fn move_to_no_break_hyphen_merges_continuous_double_underline_fill_rects() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:moveTo w:id="1" w:author="Editor" w:date="2026-01-01T00:00:00Z">
+        <w:r>
+          <w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/></w:rPr>
+          <w:t>cross</w:t><w:noBreakHyphen/><w:t>section</w:t><w:noBreakHyphen/><w:t>clause</w:t>
+        </w:r>
+      </w:moveTo>
+    </w:p>
+    <w:sectPr>
+      <w:pgSz w:w="12240" w:h="15840"/>
+      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+    </w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx(&[("word/document.xml", doc_xml)]);
+    let opts = CompileOptions {
+        revisions: crate::RevisionsMode::Markup,
+        comments: crate::CommentsMode::Margin,
+        ..CompileOptions::default()
+    };
+    let ir = extract_docx_bytes_to_ir(&bytes, &opts).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let paginated = paginate_document(&ir, &mut pool, &mut mb);
+
+    let du_rects: Vec<(f64, f64, f64, f64)> = paginated.pages[0]
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawCmd::FillRect { x, y, w, h, color }
+                if *color != RgbColor::BLACK && *w > 20.0 && *h > 0.1 && *h < 1.5 =>
+            {
+                Some((*x, *y, *w, *h))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        du_rects.len(),
+        2,
+        "double underline across noBreakHyphen must merge into exactly 2 continuous FillRects, got {du_rects:?}"
+    );
+}
+
+#[test]
+fn footnote_and_header_revisions_emit_expected_change_bars() {
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdHdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+  <Relationship Id="rIdFn" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>
+</Relationships>"#;
+    let header_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:tbl>
+    <w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr>
+    <w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid>
+    <w:tr>
+      <w:tc><w:p><w:ins w:id="1" w:author="Editor"><w:r><w:t>HeaderTableEdit</w:t></w:r></w:ins></w:p></w:tc>
+    </w:tr>
+  </w:tbl>
+  <w:p><w:r><w:t>UnchangedHeaderMiddle</w:t></w:r></w:p>
+  <w:p>
+    <w:ins w:id="2" w:author="Editor"><w:r><w:t>FirstHeaderLineEdited</w:t></w:r></w:ins>
+    <w:r><w:br/><w:t>SecondHeaderLineUnchanged</w:t></w:r>
+  </w:p>
+</w:hdr>"#;
+    let footnotes_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>
+  <w:footnote w:id="1">
+    <w:p>
+      <w:r><w:footnoteRef/></w:r>
+      <w:ins w:id="3" w:author="Editor"><w:r><w:t>TrackedFootnoteText</w:t></w:r></w:ins>
+    </w:p>
+  </w:footnote>
+</w:footnotes>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Unchanged body paragraph</w:t></w:r>
+      <w:r><w:footnoteReference w:id="1"/></w:r>
+    </w:p>
+    <w:sectPr>
+      <w:headerReference w:type="default" r:id="rIdHdr"/>
+      <w:pgSz w:w="12240" w:h="15840"/>
+      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/>
+    </w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bytes = build_test_docx_raw(&[
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+        ("word/header1.xml", header_xml.as_bytes()),
+        ("word/footnotes.xml", footnotes_xml.as_bytes()),
+        ("word/document.xml", doc_xml.as_bytes()),
+    ]);
+    let opts = CompileOptions {
+        revisions: crate::RevisionsMode::Markup,
+        comments: crate::CommentsMode::Margin,
+        ..CompileOptions::default()
+    };
+    let ir = extract_docx_bytes_to_ir(&bytes, &opts).expect("ir");
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let paginated = paginate_document(&ir, &mut pool, &mut mb);
+    let bars: Vec<(f64, f64, f64)> = paginated.pages[0]
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawCmd::FillRect { x, y, w, h, color }
+                if *color == RgbColor::BLACK && (*w - 0.75).abs() < 0.01 && *h > 2.0 =>
+            {
+                Some((*x, *y, *y + *h))
+            }
+            _ => None,
+        })
+        .collect();
+    // Header table bar + header first-line bar (in top margin, y < 140), plus footnote bar (near bottom, y > 650).
+    let header_bars: Vec<_> = bars.iter().filter(|b| b.1 < 140.0).collect();
+    let footnote_bars: Vec<_> = bars.iter().filter(|b| b.1 > 650.0).collect();
+    assert_eq!(
+        header_bars.len(),
+        2,
+        "header table revision + first line of multi-line header paragraph separated by unchanged line must emit 2 bars, got {header_bars:?}"
+    );
+    let second_line_y = paginated.pages[0]
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            DrawCmd::TextSegment { baseline_y, seg, .. }
+                if seg.text.contains("SecondHeaderLineUnchanged") =>
+            {
+                Some(*baseline_y)
+            }
+            _ => None,
+        })
+        .expect("SecondHeaderLineUnchanged baseline");
+    assert!(
+        header_bars.iter().all(|b| b.2 < second_line_y - 2.0),
+        "unchanged 2nd line of multi-line header paragraph (y={second_line_y:.2}) must not be covered by change bar: {header_bars:?}"
+    );
+    assert!(
+        !footnote_bars.is_empty(),
+        "tracked revision inside footnotes.xml must emit a change bar at footnote y, all bars={bars:?}"
+    );
+}
+
+fn revised_list_package(body: &str, running: &str) -> Vec<u8> {
+    let ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let xml = format!(
+        r#"<w:document xmlns:w="{ns}" xmlns:r="{rel}"><w:body>{body}
+          <w:sectPr><w:headerReference w:type="default" r:id="h"/>
+            <w:footerReference w:type="default" r:id="f"/>
+            <w:sectPrChange><w:sectPr><w:headerReference w:type="default" r:id="old"/></w:sectPr></w:sectPrChange>
+          </w:sectPr></w:body></w:document>"#
+    );
+    let relationships = format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="h" Type="{rel}/header" Target="header1.xml"/>
+        <Relationship Id="f" Type="{rel}/footer" Target="footer1.xml"/></Relationships>"#
+    );
+    let header = format!(r#"<w:hdr xmlns:w="{ns}">{running}</w:hdr>"#);
+    let footer = format!(r#"<w:ftr xmlns:w="{ns}">{running}</w:ftr>"#);
+    let notes = format!(
+        r#"<w:footnotes xmlns:w="{ns}"><w:footnote w:id="1">{running}</w:footnote></w:footnotes>"#
+    );
+    let numbering = format!(
+        r#"<w:numbering xmlns:w="{ns}"><w:abstractNum w:abstractNumId="3">
+          <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+        </w:abstractNum><w:num w:numId="8"><w:abstractNumId w:val="3"/>
+          <w:lvlOverride w:ilvl="0"><w:startOverride w:val="7"/></w:lvlOverride></w:num></w:numbering>"#
+    );
+    build_test_docx(&[
+        ("word/document.xml", &xml),
+        ("word/_rels/document.xml.rels", &relationships),
+        ("word/numbering.xml", &numbering),
+        ("word/header1.xml", &header),
+        ("word/footer1.xml", &footer),
+        ("word/footnotes.xml", &notes),
+    ])
+}
+
+fn numbered_mark(edit: &str) -> String {
+    format!(
+        r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="8"/></w:numPr>
+        <w:rPr>{edit}</w:rPr></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#
+    )
+}
+
+fn markup_labels(blocks: &[BlockIR]) -> Vec<&str> {
+    blocks.iter().filter_map(|block| match block {
+        BlockIR::Paragraph(p) => p.list_marker.as_ref().map(|m| m.text.as_str()),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn revised_story_keeps_original_and_current_list_sequences() {
+    let body = ["", "<w:del/>", "<w:ins/>", "<w:ins/>", "", "<w:del/>", ""]
+        .map(numbered_mark).join("");
+    let opts = CompileOptions { revisions: crate::RevisionsMode::Markup, ..Default::default() };
+    let bytes = revised_list_package(&body, "");
+    let ir = extract_docx_bytes_to_ir(&bytes, &opts).unwrap();
+    let blocks = &ir.sections[0].blocks;
+    assert_eq!(markup_labels(blocks), ["7.", "8.", "8.", "9.", "10.", "10.", "11."]);
+    assert_eq!(blocks.len(), 7);
+}
+
+#[test]
+fn revised_story_separates_running_lists_and_table_row_history() {
+    let plain = numbered_mark("");
+    let row = |tag: &str| format!(
+        r#"<w:tr><w:trPr><w:{tag}/></w:trPr><w:tc>{plain}</w:tc></w:tr>"#
+    );
+    let table = format!(
+        r#"<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>{}{}</w:tbl>"#,
+        row("del"), row("ins")
+    );
+    let body = format!(
+        r#"{plain}{table}{plain}<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#
+    );
+    let running = format!("{}{}{}", numbered_mark("<w:del/>"), numbered_mark("<w:ins/>"), plain);
+    let opts = CompileOptions { revisions: crate::RevisionsMode::Markup, ..Default::default() };
+    let bytes = revised_list_package(&body, &running);
+    let ir = extract_docx_bytes_to_ir(&bytes, &opts).unwrap();
+    let sec = &ir.sections[0];
+    for story in [&sec.headers_footers.default_header, &sec.headers_footers.default_footer] {
+        assert_eq!(markup_labels(&story.as_ref().unwrap().blocks), ["7.", "7.", "8."]);
+    }
+    assert_eq!(markup_labels(&sec.blocks), ["7.", "9."]);
+    assert_eq!(markup_labels(&ir.footnotes[&1]), ["7.", "7.", "8."]);
+    let BlockIR::Table(tbl) = &sec.blocks[1] else { panic!("table") };
+    for row in &tbl.rows {
+        assert_eq!(markup_labels(&row.cells[0].blocks), ["8."]);
+    }
+}
+
+#[test]
+fn revised_story_retains_prior_field_result_without_consuming_live_value() {
+    let opts = CompileOptions {
+        revisions: crate::RevisionsMode::Markup,
+        comments: crate::CommentsMode::Margin,
+        ..Default::default()
+    };
+    let old = r#"<w:del><w:r><w:delText>27</w:delText></w:r></w:del>"#;
+    let live = r#"<w:ins><w:r><w:t>3</w:t></w:r></w:ins>"#;
+    for simple in [false, true] {
+        let field = if simple {
+            format!(r#"<w:fldSimple w:instr="PAGE">{old}{live}</w:fldSimple>"#)
+        } else {
+            format!(r#"<w:r><w:fldChar w:fldCharType="begin"/><w:instrText>PAGE</w:instrText>
+              <w:fldChar w:fldCharType="separate"/></w:r>{old}{live}
+              <w:r><w:fldChar w:fldCharType="end"/></w:r>"#)
+        };
+        let bytes = revised_list_package("<w:p/>", &format!("<w:p>{field}</w:p>"));
+        let ir = extract_docx_bytes_to_ir(&bytes, &opts).unwrap();
+        let story = ir.sections[0].headers_footers.default_header.as_ref().unwrap();
+        let BlockIR::Paragraph(p) = &story.blocks[0] else { panic!("paragraph") };
+        assert_eq!(p.inlines.len(), 2);
+        assert!(matches!(&p.inlines[0], InlineIR::Text(t) if t.text == "27" && t.style.strike));
+        assert!(matches!(&p.inlines[1], InlineIR::Field { fallback_text, style, .. }
+            if fallback_text == "3" && style.underline));
+    }
+}
+
+#[test]
+fn story_fit_sparse_deleted_column_uses_matching_prior_grid() {
+    let body = r#"<w:tbl>
+      <w:tblGrid><w:gridCol w:w="2400"/><w:gridCol w:w="1600"/>
+        <w:tblGridChange w:id="1"><w:tblGrid>
+          <w:gridCol w:w="2400"/><w:gridCol w:w="1200"/><w:gridCol w:w="1600"/>
+        </w:tblGrid></w:tblGridChange>
+      </w:tblGrid>
+      <w:tr><w:trPr><w:gridAfter w:val="1"/><w:wAfter w:type="dxa" w:w="1600"/></w:trPr>
+        <w:tc><w:p/></w:tc>
+        <w:tc><w:tcPr><w:cellDel w:id="2"/></w:tcPr><w:p/></w:tc>
+      </w:tr>
+    </w:tbl>"#;
+    let opts = CompileOptions {
+        revisions: crate::revisions::RevisionsMode::Markup,
+        ..CompileOptions::default()
+    };
+    for (markup, expected, skipped) in [
+        (body.to_owned(), vec![120.0, 60.0, 80.0], 1),
+        (body.replace(r#"<w:cellDel w:id="2"/>"#, ""), vec![120.0, 80.0], 0),
+    ] {
+        let ir = extract_docx_bytes_to_ir(&minimal_docx(&markup), &opts).unwrap();
+        let BlockIR::Table(tbl) = &ir.sections[0].blocks[0] else { panic!() };
+        assert_eq!(tbl.grid_cols_pt, expected);
+        assert_eq!(tbl.rows[0].grid_after, skipped);
+    }
+}
+
+#[test]
+fn story_fit_decimal_tab_uses_shaped_prefix_in_each_run() {
+    let doc = minimal_docx(r#"<w:p>
+      <w:pPr><w:tabs><w:tab w:val="decimal" w:pos="3200"/></w:tabs></w:pPr>
+      <w:r><w:tab/><w:t>12</w:t></w:r>
+      <w:r><w:rPr><w:sz w:val="32"/></w:rPr><w:t>34.56</w:t></w:r>
+    </w:p>"#);
+    let ir = extract_docx_bytes_to_ir(&doc, &CompileOptions::default()).unwrap();
+    let BlockIR::Paragraph(p) = &ir.sections[0].blocks[0] else { panic!() };
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let lines = super::linebreak::layout_paragraph_lines(p, 320.0, &ir.settings, &mut pool, &mut mb, None);
+    let dot_x = lines[0].items.iter().find_map(|(x, item)| {
+        let super::linebreak::PlacedInline::Text(seg) = item else { return None };
+        let mut pen = *x;
+        for glyph in &seg.glyphs {
+            if seg.text.get(glyph.text_range.clone()) == Some(".") {
+                return Some(pen);
+            }
+            pen += glyph.x_advance_em * seg.render_size_pt;
+        }
+        None
+    }).unwrap();
+    assert!((dot_x - 160.0).abs() < 0.01, "separator at {dot_x}");
+}
+
+#[test]
+fn story_fit_rtl_decimal_tab_measures_from_right_edge() {
+    let doc = minimal_docx(r#"<w:p><w:pPr><w:bidi/><w:tabs>
+      <w:tab w:val="decimal" w:pos="2400"/>
+      </w:tabs></w:pPr><w:r><w:tab/><w:t>45,67</w:t></w:r></w:p>"#);
+    let ir = extract_docx_bytes_to_ir(&doc, &CompileOptions::default()).unwrap();
+    let BlockIR::Paragraph(p) = &ir.sections[0].blocks[0] else { panic!() };
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let lines = super::linebreak::layout_paragraph_lines(p, 360.0, &ir.settings, &mut pool, &mut mb, None);
+    let comma_x = lines[0].items.iter().find_map(|(x, item)| {
+        let super::linebreak::PlacedInline::Text(seg) = item else { return None };
+        let mut pen = *x;
+        for glyph in &seg.glyphs {
+            if seg.text.get(glyph.text_range.clone()) == Some(",") {
+                return Some(pen);
+            }
+            pen += glyph.x_advance_em * seg.render_size_pt;
+        }
+        None
+    }).unwrap();
+    assert!((comma_x - 240.0).abs() < 0.01, "separator at {comma_x}");
+}
+
+#[test]
+fn story_fit_rtl_tab_preserves_leader_and_run_decoration() {
+    let doc = minimal_docx(r#"<w:p><w:pPr><w:bidi/><w:tabs>
+      <w:tab w:val="left" w:leader="dot" w:pos="2000"/>
+      <w:tab w:val="left" w:pos="4000"/>
+      </w:tabs></w:pPr><w:r><w:tab/></w:r>
+      <w:r><w:rPr><w:strike/></w:rPr><w:tab/></w:r><w:r><w:t>Z</w:t></w:r></w:p>"#);
+    let ir = extract_docx_bytes_to_ir(&doc, &CompileOptions::default()).unwrap();
+    let BlockIR::Paragraph(p) = &ir.sections[0].blocks[0] else { panic!() };
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let lines = super::linebreak::layout_paragraph_lines(p, 360.0, &ir.settings, &mut pool, &mut mb, None);
+    let text: Vec<_> = lines[0].items.iter().filter_map(|(x, item)| match item {
+        super::linebreak::PlacedInline::Text(seg) => Some((*x, seg)),
+        _ => None,
+    }).collect();
+    assert!(text.iter().any(|(x, seg)| seg.leader_pitch_pt.is_some()
+        && seg.text == "." && *x == 260.0 && seg.width_pt == 100.0));
+    let paged = paginate_document(&ir, &mut pool, &mut mb);
+    assert!(paged.pages[0].ops.iter().any(|op| match op {
+        DrawCmd::TextSegment { x, seg, .. } if seg.text.contains("...") => {
+            let pitch = seg.width_pt / seg.glyphs.len() as f64;
+            let index = x / pitch;
+            (index - index.round()).abs() < 1e-6 && seg.width_pt <= 100.0
+        }
+        _ => false,
+    }));
+    assert!(text.iter().any(|(x, seg)| seg.style.strike && seg.text.is_empty()
+        && (*x - 160.0).abs() < 0.01 && (seg.width_pt - 100.0).abs() < 0.01));
+}
+
+#[test]
+fn story_fit_table_leaders_share_the_page_grid_after_translation() {
+    let line = r#"<w:p><w:pPr><w:bidi/><w:tabs>
+        <w:tab w:val="left" w:leader="dot" w:pos="1800"/>
+        </w:tabs></w:pPr><w:r><w:tab/><w:t>X</w:t></w:r></w:p>"#;
+    let doc = minimal_docx(&format!(r#"{line}
+        <w:tbl><w:tblPr><w:tblW w:w="5257" w:type="dxa"/>
+        <w:tblInd w:w="317" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>
+        <w:tblGrid><w:gridCol w:w="5257"/></w:tblGrid>
+        <w:tr><w:tc><w:tcPr><w:tcW w:w="5257" w:type="dxa"/></w:tcPr>
+        {line}</w:tc></w:tr></w:tbl>"#));
+    let ir = extract_docx_bytes_to_ir(&doc, &CompileOptions::default()).unwrap();
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    let paged = paginate_document(&ir, &mut pool, &mut mb);
+    let mut starts = Vec::new();
+    for op in &paged.pages[0].ops {
+        if let DrawCmd::TextSegment { x, seg, .. } = op
+            && seg.text.contains("...")
+        {
+            assert!(seg.leader_pitch_pt.is_none());
+            let pitch = seg.width_pt / seg.glyphs.len() as f64;
+            assert!((x / pitch - (x / pitch).round()).abs() < 1e-6);
+            assert!(seg.width_pt <= 90.0 && seg.width_pt > 90.0 - 2.0 * pitch,
+                "x={x} width={} pitch={pitch}", seg.width_pt);
+            starts.push(*x);
+        }
+    }
+    assert_eq!(starts.len(), 2);
+    assert!((starts[0] - starts[1]).abs() > 10.0);
+}
+
+#[test]
+fn story_fit_anchor_uses_inside_margin_of_each_header() {
+    let doc = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <w:body><w:p><w:r><w:t>A</w:t><w:br w:type="page"/><w:t>B</w:t></w:r></w:p>
+        <w:sectPr><w:headerReference w:type="default" r:id="h"/>
+        <w:pgSz w:w="12240" w:h="15840"/>
+        <w:pgMar w:left="1800" w:right="1000" w:top="1440" w:bottom="1440" w:header="720"/>
+        </w:sectPr></w:body></w:document>"#;
+    let hdr = r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+        xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+        <w:p><w:r><w:drawing><wp:anchor>
+          <wp:positionH relativeFrom="insideMargin"><wp:align>center</wp:align></wp:positionH>
+          <wp:positionV relativeFrom="page"><wp:posOffset>127000</wp:posOffset></wp:positionV>
+          <wp:extent cx="254000" cy="254000"/><wp:wrapNone/>
+          <a:graphic><a:graphicData><a:blip r:embed="pic"/></a:graphicData></a:graphic>
+        </wp:anchor></w:drawing></w:r></w:p></w:hdr>"#;
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="h" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+        </Relationships>"#;
+    let links = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="pic" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/mark"/>
+        </Relationships>"#;
+    let settings = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:mirrorMargins/></w:settings>"#;
+    let positioned = |xml: &str| {
+        let bytes = build_test_docx_bytes(&[
+            ("word/document.xml", doc.as_bytes()),
+            ("word/settings.xml", settings.as_bytes()),
+            ("word/_rels/document.xml.rels", rels.as_bytes()),
+            ("word/header1.xml", xml.as_bytes()),
+            ("word/_rels/header1.xml.rels", links.as_bytes()),
+            ("word/media/mark", TINY_1X1_PNG),
+        ]);
+        let ir = extract_docx_bytes_to_ir(&bytes, &CompileOptions::default()).unwrap();
+        let mut pool = FontPool::new(&ir.embedded_fonts);
+        let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+        let paged = paginate_document(&ir, &mut pool, &mut mb);
+        assert_eq!(paged.pages.len(), 2);
+        paged.pages.iter().map(|pg| {
+            pg.ops.iter().find_map(|op| match op {
+                DrawCmd::Image { x, w, h, .. } => Some((*x, *w, *h)),
+                _ => None,
+            }).unwrap()
+        }).collect::<Vec<_>>()
+    };
+    assert_eq!(positioned(hdr), [(35.0, 20.0, 20.0), (557.0, 20.0, 20.0)]);
+    let sized = hdr.replace("</wp:anchor>", r#"
+        <wp14:sizeRelH xmlns:wp14="http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing"
+          relativeFrom="insideMargin"><wp14:pctWidth>50000</wp14:pctWidth></wp14:sizeRelH>
+        <wp14:sizeRelV xmlns:wp14="http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing"
+          relativeFrom="page"><wp14:pctHeight>0</wp14:pctHeight></wp14:sizeRelV>
+        </wp:anchor>"#);
+    assert_eq!(positioned(&sized), [(22.5, 45.0, 20.0), (544.5, 45.0, 20.0)]);
+}
+
+#[test]
+fn story_fit_header_keeps_first_chain_on_same_page() {
+    let opening = table_note_line("Intro").replace("<w:pPr>", "<w:pPr><w:keepNext/>");
+    let rows = format!(
+        r#"<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc>{}</w:tc><w:tc>{}</w:tc></w:tr>
+           <w:tr><w:tc>{opening}{opening}{}</w:tc><w:tc>{}</w:tc></w:tr>"#,
+        table_note_line("Heading"),
+        table_note_line("Key"),
+        table_note_line("Detail").repeat(2),
+        table_note_line("Value"),
+    );
+    let short = table_note_pages(12, &rows, 15);
+    assert_eq!(short.len(), 2);
+    assert!(!short[0].contains("Heading"));
+    assert_eq!(short[1].matches("Intro").count(), 2);
+    // When there is room for the chain, the following paragraph can move.
+    let roomy = table_note_pages(11, &rows, 15);
+    assert!(roomy[0].contains("Heading"));
+    assert_eq!(roomy[0].matches("Intro").count(), 2);
+    assert_eq!(roomy[0].matches("Detail").count(), 1);
+}
+
+#[test]
+fn story_fit_tab_respects_wrap_edge_but_can_pass_right_indent() {
+    let doc = minimal_docx(r#"<w:p>
+      <w:pPr><w:ind w:right="800"/><w:tabs>
+        <w:tab w:val="right" w:pos="7000" w:leader="dot"/>
+      </w:tabs></w:pPr>
+      <w:r><w:t>A</w:t><w:tab/><w:t>7</w:t></w:r>
+    </w:p>"#);
+    let ir = extract_docx_bytes_to_ir(&doc, &CompileOptions::default()).unwrap();
+    let BlockIR::Paragraph(p) = &ir.sections[0].blocks[0] else { panic!() };
+    let mut pool = FontPool::new(&ir.embedded_fonts);
+    let mut mb = MathFallbackBank::new_native(ir.settings.compatibility_mode);
+    for (origin, edge) in [(0.0, 220.0), (180.0, 350.0)] {
+        let obstacle = super::linebreak::FloatExclusion {
+            x_left_pt: 292.0,
+            x_right_pt: 432.0,
+            y_top_pt: 0.0,
+            y_bottom_pt: 120.0,
+            wrap_mode: WrapMode::Square(WrapSide::BothSides),
+        };
+        let lines = super::linebreak::layout_paragraph_lines_with_floats(
+            p, 72.0, 360.0, origin, 720.0, &[obstacle], &ir.settings, &mut pool, &mut mb, None,
+        );
+        assert_eq!(lines.len(), 1);
+        let right = lines[0].items.iter().find_map(|(x, item)| match item {
+            super::linebreak::PlacedInline::Text(seg) if seg.text == "7" => Some(*x + seg.width_pt),
+            _ => None,
+        }).unwrap();
+        assert!((right - edge).abs() < 0.01, "end at {right}, expected {edge}");
+    }
 }
 
 #[test]

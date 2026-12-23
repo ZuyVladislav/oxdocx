@@ -39,6 +39,40 @@ struct RenderedCard {
     text_ops: Vec<DrawCmd>,
 }
 
+pub(crate) fn collect_valid_bar_xs(ir: &WordDocIR) -> Vec<f64> {
+    let mut valid_bar_xs: Vec<f64> = Vec::with_capacity(ir.sections.len() * 4);
+    for s in &ir.sections {
+        let ml = s.margins.left_pt;
+        let gutter = s.margins.gutter_pt;
+        let ml_gutter = ml + gutter;
+        valid_bar_xs.push(ml - (ml * 0.5).clamp(8.0, 42.0) - 0.375);
+        if gutter > 0.5 {
+            valid_bar_xs.push(ml_gutter - (ml_gutter * 0.5).clamp(8.0, 42.0) - 0.375);
+        }
+        let sec_mirror = ir.settings.mirror_margins
+            || (ir.settings.even_and_odd_headers
+                && gutter > 0.0
+                && (ml - gutter - s.margins.right_pt).abs() <= 0.5);
+        if sec_mirror {
+            let mr = s.margins.right_pt;
+            let mr_gutter = mr + gutter;
+            valid_bar_xs.push(mr - (mr * 0.5).clamp(8.0, 42.0) - 0.375);
+            valid_bar_xs.push(s.page_width_pt - mr + (mr * 0.5).clamp(8.0, 42.0) - 0.375);
+            if gutter > 0.5 {
+                valid_bar_xs.push(mr_gutter - (mr_gutter * 0.5).clamp(8.0, 42.0) - 0.375);
+                valid_bar_xs.push(s.page_width_pt - mr_gutter + (mr_gutter * 0.5).clamp(8.0, 42.0) - 0.375);
+            }
+            if ir.margin_comments.enabled() {
+                valid_bar_xs.push(s.page_width_pt - mr + 3.0 - 0.375);
+                if gutter > 0.5 {
+                    valid_bar_xs.push(s.page_width_pt - mr_gutter + 3.0 - 0.375);
+                }
+            }
+        }
+    }
+    valid_bar_xs
+}
+
 /// Applies the review margin pane, balloon cards, connectors, print scaling,
 /// and optional overflow `Comments` appendix to `pages` when any valid review
 /// anchor rendered in the document.
@@ -51,19 +85,7 @@ pub(crate) fn apply_review_margin(
     if pages.is_empty() {
         return;
     }
-    let mut valid_bar_xs: Vec<f64> = Vec::with_capacity(ir.sections.len() * 2);
-    for s in &ir.sections {
-        let ml = s.margins.left_pt;
-        valid_bar_xs.push(ml - (ml * 0.5).clamp(8.0, 42.0) - 0.375);
-        if ir.settings.mirror_margins {
-            let mr = s.margins.right_pt;
-            valid_bar_xs.push(mr - (mr * 0.5).clamp(8.0, 42.0) - 0.375);
-            valid_bar_xs.push(s.page_width_pt - mr + (mr * 0.5).clamp(8.0, 42.0) - 0.375);
-            if ir.margin_comments.enabled() {
-                valid_bar_xs.push(s.page_width_pt - mr + 3.0 - 0.375);
-            }
-        }
-    }
+    let valid_bar_xs = collect_valid_bar_xs(ir);
     let mut line_metrics_cache: HashMap<FontId, (f64, f64, f64, f64)> = HashMap::new();
     for page in pages.iter_mut() {
         refine_revision_decorations(&mut page.bg_ops, pool, &mut line_metrics_cache);
@@ -970,7 +992,7 @@ fn refine_revision_decorations(
                             stroke.width_pt = (sz * s_thick).clamp(0.36, 2.2);
                             matched = true;
                         } else if is_du && *y1 > base_y {
-                            let sep = (sz * 0.12).clamp(1.0, 2.0);
+                            let sep = (sz * 0.13).clamp(1.1, 2.2);
                             let uy = if du_seen == 0 {
                                 base_y + sz * u_pos - 0.25 * sep
                             } else {
@@ -978,7 +1000,7 @@ fn refine_revision_decorations(
                             };
                             *y1 = uy;
                             *y2 = uy;
-                            stroke.width_pt = (sz * u_thick * 0.85).clamp(0.36, 1.8);
+                            stroke.width_pt = (sz * u_thick * 0.52).clamp(0.32, 1.4);
                             du_seen += 1;
                             matched = true;
                         } else if is_u && *y1 > base_y {

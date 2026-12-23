@@ -609,13 +609,24 @@ pub struct ListLabel {
     pub tab_ops: Vec<(i64, Option<TabStop>)>,
 }
 
+#[derive(Clone, Default)]
+struct Counters {
+    values: HashMap<(i64, i64), i64>,
+    used_start_overrides: HashSet<(i64, i64)>,
+}
+
+#[derive(Default)]
+pub(crate) struct StoryNumbering {
+    current: Counters,
+    original: Option<Counters>,
+}
+
 pub struct NumberingEngine {
     abstracts: HashMap<i64, AbstractNumDef>,
     nums: HashMap<i64, NumDef>,
     style_to_abstract: HashMap<String, i64>,
     style_to_num_id: HashMap<String, i64>,
-    counters: HashMap<(i64, i64), i64>,
-    used_start_overrides: HashSet<(i64, i64)>,
+    pub(crate) story: StoryNumbering,
 }
 
 impl NumberingEngine {
@@ -631,8 +642,7 @@ impl NumberingEngine {
             nums: HashMap::new(),
             style_to_abstract: HashMap::new(),
             style_to_num_id,
-            counters: HashMap::new(),
-            used_start_overrides: HashSet::new(),
+            story: StoryNumbering::default(),
         };
         eng.load(parts, styles);
         eng
@@ -819,6 +829,32 @@ impl NumberingEngine {
             .unwrap_or(false)
     }
 
+    /// Track both numbered sequences from their first divergence. The old
+    /// marker is still printed, but cannot consume a start override or
+    /// restart a subordinate level in the current sequence.
+    pub(crate) fn paragraph_label(&mut self, props: &PPr, p: Node) -> Option<ListLabel> {
+        if props.num_id? <= 0 {
+            return None;
+        }
+        use crate::revisions::ListEdit;
+        let edit = crate::revisions::list_edit(p);
+        if edit.is_some() && self.story.original.is_none() {
+            self.story.original = Some(self.story.current.clone());
+        }
+        if edit != Some(ListEdit::Inserted)
+            && let Some(mut original) = self.story.original.take()
+        {
+            std::mem::swap(&mut self.story.current, &mut original);
+            let previous = self.next_label(props);
+            std::mem::swap(&mut self.story.current, &mut original);
+            self.story.original = Some(original);
+            if edit == Some(ListEdit::Deleted) {
+                return previous;
+            }
+        }
+        self.next_label(props)
+    }
+
     pub fn next_label(&mut self, p_props: &PPr) -> Option<ListLabel> {
         let num_id = p_props.num_id?;
         if num_id <= 0 {
@@ -832,10 +868,10 @@ impl NumberingEngine {
 
         let cgroup = self.counter_group(num_id);
         let key = (cgroup, ilvl);
-        if has_start_override && self.used_start_overrides.insert((num_id, ilvl)) {
-            self.counters.insert(key, start_val);
+        if has_start_override && self.story.current.used_start_overrides.insert((num_id, ilvl)) {
+            self.story.current.values.insert(key, start_val);
         } else {
-            self.counters.entry(key)
+            self.story.current.values.entry(key)
                 .and_modify(|count| *count = count.saturating_add(1))
                 .or_insert(start_val);
         }
@@ -846,10 +882,10 @@ impl NumberingEngine {
                     .filter(|value| (0..=sub).contains(value))
                     .unwrap_or(sub);
                 if restart_at != 0 && ilvl < restart_at {
-                    self.counters.remove(&(cgroup, sub));
+                    self.story.current.values.remove(&(cgroup, sub));
                 }
             } else {
-                self.counters.remove(&(cgroup, sub));
+                self.story.current.values.remove(&(cgroup, sub));
             }
         }
 
@@ -980,9 +1016,9 @@ impl NumberingEngine {
                         ref_fmt = "decimal".to_owned();
                     }
                     let val = if ref_lvl < ilvl {
-                        *self.counters.entry((cgroup, ref_lvl)).or_insert(ref_start)
+                        *self.story.current.values.entry((cgroup, ref_lvl)).or_insert(ref_start)
                     } else {
-                        self.counters
+                        self.story.current.values
                             .get(&(cgroup, ref_lvl))
                             .copied()
                             .unwrap_or(ref_start)

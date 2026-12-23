@@ -704,6 +704,31 @@ pub(crate) fn has_run_revision(node: Node) -> bool {
     node.attribute((margin::REVIEW_NS, "rchanged")) == Some("1")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListEdit {
+    Inserted,
+    Deleted,
+}
+
+pub(crate) fn list_edit(p: Node) -> Option<ListEdit> {
+    // Row revisions affect list membership but do not decorate cell text.
+    // Do not propagate a surrounding row through a separate text story.
+    p.ancestors()
+        .take_while(|a| !is_w(*a, "txbxContent"))
+        .filter(|a| *a == p || is_w(*a, "tr"))
+        .filter_map(|a| a.attribute((margin::REVIEW_NS, "listEdit")))
+        .filter_map(|kind| match kind {
+            "del" => Some(ListEdit::Deleted),
+            "ins" => Some(ListEdit::Inserted),
+            _ => None,
+        })
+        .reduce(|a, b| if a == ListEdit::Deleted { a } else { b })
+}
+
+pub(crate) fn deleted_run(r: Node) -> bool {
+    r.attribute((margin::REVIEW_NS, "removed")) == Some("1")
+}
+
 fn paragraph_has_para_level_revision(p: Node, inherited: Option<Revision>) -> bool {
     if inherited.is_some() {
         return true;
@@ -1582,10 +1607,14 @@ impl<'a> Story<'a, '_> {
     ) {
         let kind = node.tag_name().name();
         if node.tag_name().namespace() == Some(W_NS)
-            && matches!(kind, "rPr" | "pPr" | "trPr" | "tcPr" | "tblPr" | "tblPrEx" | "tblGrid")
+            && matches!(
+                kind,
+                "rPr" | "pPr" | "sectPr" | "trPr" | "tcPr" | "tblPr" | "tblPrEx" | "tblGrid"
+            )
         {
             // Numbering (direct or style-linked) inherits paragraph-mark formatting.
             // Keep the revision local to that mark so ordinary runs retain their own properties.
+            let mut ppr_mark_decorated = false;
             if self.mode == RevisionsMode::Markup && kind == "pPr" {
                 let has_list_or_style = child_w(node, "numPr")
                     .is_some_and(|num| child_w(num, "numId").and_then(|id| attr_w(id, "val")) != Some("0"))
@@ -1601,12 +1630,14 @@ impl<'a> Story<'a, '_> {
                     if let Some(rev) = mark_rev {
                         let color = self.annotations.palette.color_for(rev.author).accent;
                         decorate(self.xml, node, Some((rev, color)), None, false, self.mode, &mut self.edits);
+                        ppr_mark_decorated = true;
                     }
                 }
             }
             if self.mode == RevisionsMode::Reject
                 && let Some(restored) = match kind {
                     "pPr" => child_w(node, "pPrChange").and_then(|c| child_w(c, kind)),
+                    "sectPr" => child_w(node, "sectPrChange").and_then(|c| child_w(c, kind)),
                     _ => table_changes::previous_properties(node),
                 }
             {
@@ -1628,6 +1659,12 @@ impl<'a> Story<'a, '_> {
                         if let Some(chg) = child_w(node, "pPrChange") {
                             self.edits.push((chg.range(), String::new()));
                         }
+                        if !ppr_mark_decorated
+                            && let Some(rpr) = child_w(node, "rPr")
+                            && let Some(chg) = child_w(rpr, "rPrChange")
+                        {
+                            self.edits.push((chg.range(), String::new()));
+                        }
                         if let Some(sect) = child_w(node, "sectPr")
                             && let Some(chg) = child_w(sect, "sectPrChange")
                         {
@@ -1636,6 +1673,11 @@ impl<'a> Story<'a, '_> {
                         if let Some(num) = child_w(node, "numPr")
                             && let Some(chg) = child_w(num, "numberingChange")
                         {
+                            self.edits.push((chg.range(), String::new()));
+                        }
+                    }
+                    "sectPr" => {
+                        if let Some(chg) = child_w(node, "sectPrChange") {
                             self.edits.push((chg.range(), String::new()));
                         }
                     }
@@ -1942,8 +1984,25 @@ impl<'a> Story<'a, '_> {
                 if tr_chg {
                     extra_attrs.push_str(r#" dcr:trchanged="1""#);
                 }
+                let mark = if p_chg {
+                    child_w(node, "pPr")
+                        .and_then(|pr| child_w(pr, "rPr"))
+                        .and_then(|pr| pr.children().find_map(|c| self.revision(c)))
+                        .or(revision)
+                } else if tr_chg {
+                    row.or(revision)
+                } else {
+                    None
+                };
+                if let Some(edit) = mark {
+                    let kind = if edit.is_removed() { "del" } else { "ins" };
+                    let _ = write!(extra_attrs, r#" dcr:listEdit="{kind}""#);
+                }
                 if run_has_rev_attr {
                     extra_attrs.push_str(r#" dcr:rchanged="1""#);
+                    if removed_field {
+                        extra_attrs.push_str(r#" dcr:removed="1""#);
+                    }
                 }
             }
         }

@@ -151,6 +151,7 @@ fn extract_docx_reader_to_ir(
     let mut ctx = ExtractCtx {
         parts: &parts,
         styles: &styles,
+        font_table_fallbacks,
         numbering,
         kashida_styles,
         mirror_indent_styles,
@@ -223,7 +224,7 @@ fn extract_docx_reader_to_ir(
         paper_fill,
         embedded_fonts,
         doc_font_snapshot,
-        font_table_fallbacks,
+        font_table_fallbacks: ctx.font_table_fallbacks,
         images: ctx.images,
         footnotes,
         footnote_marks: ctx.footnote_marks,
@@ -743,6 +744,7 @@ struct RawSectRefs {
 struct ExtractCtx<'a> {
     parts: &'a HashMap<String, Vec<u8>>,
     styles: &'a StyleResolver,
+    font_table_fallbacks: Vec<(String, Option<String>, Option<String>)>,
     numbering: NumberingEngine,
     kashida_styles: crate::bidi::kashida::KashidaStyles,
     mirror_indent_styles: HashMap<String, bool>,
@@ -971,7 +973,7 @@ impl<'a> ExtractCtx<'a> {
                 .and_then(|style| attr_w(style, "val"));
             let mut props = self.styles.resolve_paragraph(paragraph, table_style, None);
             props.num_ilvl = numbering.paragraph_level(&props, child_w(paragraph, "pPr"), self.styles);
-            let label = numbering.next_label(&props);
+            let label = numbering.paragraph_label(&props, paragraph);
             if paragraph.parent() != Some(body) {
                 continue;
             }
@@ -1419,6 +1421,9 @@ impl<'a> ExtractCtx<'a> {
         }
         let mut nodes = Vec::new();
         collect_story_elements(doc.root_element(), &mut nodes);
+        // A running story starts its own counters, even if its list
+        // definition is shared with the body or another running story.
+        let body_numbering = std::mem::take(&mut self.numbering.story);
         let mut blocks = Vec::new();
         for n in nodes {
             if is_w(n, "p") {
@@ -1439,6 +1444,7 @@ impl<'a> ExtractCtx<'a> {
                 )));
             }
         }
+        self.numbering.story = body_numbering;
         // MS Word includes even a single empty paragraph inside an explicitly referenced header/footer
         // when computing top/bottom margin expansion (`header_dist + hdr_h > top_pt`).
         (!blocks.is_empty()).then_some(StoryIR {
@@ -1463,6 +1469,7 @@ impl<'a> ExtractCtx<'a> {
         let Ok(doc) = Document::parse(txt.trim_start_matches('\u{FEFF}')) else {
             return (out, sep_height_pt, sep_rule_offset_pt, sep_bidi, sep_indent_pt, cont_notice_reserve_pt);
         };
+        let body_numbering = std::mem::take(&mut self.numbering.story);
         for fn_node in doc.root_element().children().filter(|n| is_w(*n, "footnote")) {
             let ftype = attr_w(fn_node, "type").unwrap_or("normal");
             if ftype == "separator" {
@@ -1755,6 +1762,7 @@ impl<'a> ExtractCtx<'a> {
                 out.insert(fid, blocks);
             }
         }
+        self.numbering.story = body_numbering;
         if !sep_bidi && !out.is_empty() {
             let rtl_fn_cnt = out
                 .values()
@@ -1975,10 +1983,7 @@ impl<'a> ExtractCtx<'a> {
         }
 
         let mut note_blocks: Vec<BlockIR> = Vec::new();
-        let saved_numbering = std::mem::replace(
-            &mut self.numbering,
-            NumberingEngine::new(self.parts, self.styles),
-        );
+        let saved_numbering = std::mem::take(&mut self.numbering.story);
         for &eid in endnote_ids {
             let Some(&en_node) = by_id.get(&eid) else {
                 continue;
@@ -2010,7 +2015,7 @@ impl<'a> ExtractCtx<'a> {
             self.in_endnote_body = false;
             self.active_endnote_mark = None;
         }
-        self.numbering = saved_numbering;
+        self.numbering.story = saved_numbering;
 
         if note_blocks.is_empty() {
             return;
@@ -2108,12 +2113,8 @@ impl<'a> ExtractCtx<'a> {
             .find(|pr| child_w(*pr, "numPr").is_some())
             .or_else(|| child_w(p_el, "pPr"));
 
-        let list_info = if !in_hf {
-            pp.num_ilvl = self.numbering.paragraph_level(&pp, ppr_for_num, self.styles);
-            self.numbering.next_label(&pp)
-        } else {
-            None
-        };
+        pp.num_ilvl = self.numbering.paragraph_level(&pp, ppr_for_num, self.styles);
+        let list_info = self.numbering.paragraph_label(&pp, p_el);
 
         let direct_ind = ppr_child_last(p_el, "ind");
         let has_list_info = list_info.is_some();
@@ -2164,15 +2165,18 @@ impl<'a> ExtractCtx<'a> {
                     pp.tabs.insert(*pos, ts.clone());
                 }
             }
-            // Transitional OOXML exports from third-party writers emit `<w:ind w:start="..." w:hanging="..."/>`
-            // (without `w:left`) alongside `<w:tab w:val="num" w:pos="0"/>` on the numbering level.
-            // When `start > hanging > 0` without a Transitional `w:left` attribute, anchor the marker
-            // at the left margin (0pt) with continuation lines at `+hanging`.
+            // Some legacy Transitional lists align a shallow tab-suffixed marker at
+            // the margin. A space suffix consumes no tab and deeper levels use the
+            // logical start for nesting, even if the level declares a zero tab.
             let direct_uses_start_without_left = direct_ind
                 .is_some_and(|ind| attr_w(ind, "start").is_some() && attr_w(ind, "left").is_none());
             if !self.strict_document
+                && self.styles.settings.compatibility_mode <= 14
+                && pp.num_ilvl <= 1
+                && li.suff.eq_ignore_ascii_case("tab")
                 && direct_uses_start_without_left
                 && lvl_num_tab_positions.contains(&0)
+                && pp.tabs.get(&0).is_some_and(|t| t.val.eq_ignore_ascii_case("num"))
                 && pp.ind_hanging_pt > 0.0
                 && pp.ind_left_pt > pp.ind_hanging_pt + 0.01
             {
@@ -2325,7 +2329,25 @@ impl<'a> ExtractCtx<'a> {
         tabs.sort_by(|a, b| a.pos_pt.partial_cmp(&b.pos_pt).unwrap_or(std::cmp::Ordering::Equal));
 
         let mark_rpr = pp.p_mark_rpr.as_ref().unwrap_or(&pp.rpr);
-        let p_mark_style = if let Some(cs_sz) = crate::bidi::empty_bidi_mark_size(p_el, &pp) {
+        let p_mark_style = if in_hf
+            && self.styles.settings.use_fe_layout
+            && !mark_rpr.rtl
+            && crate::metrics::font_table_alternate(Some(&mark_rpr.font))
+                .is_some_and(|alt| alt.eq_ignore_ascii_case("Calibri"))
+            && self.font_table_fallbacks.iter().any(|(name, _, family)| {
+                family.as_deref() == Some("swiss") && name.eq_ignore_ascii_case(&mark_rpr.font)
+            })
+            && p_el.children().filter(Node::is_element).all(|el| is_w(el, "pPr"))
+            && (p_el.ancestors().any(|el| is_w(el, "tc"))
+                || p_el.prev_sibling_element().is_some_and(|el| is_w(el, "tbl")))
+        {
+            // On an empty cell or end-of-table mark in an FE header/footer,
+            // the missing Swiss face uses the East Asian sans metrics. Keep
+            // the Latin font-table alias for paragraphs with actual runs.
+            let mut mark = mark_rpr.clone();
+            mark.font = "Malgun Gothic".into();
+            self.resolve_run_style_for_cs(&mark, false, None)
+        } else if let Some(cs_sz) = crate::bidi::empty_bidi_mark_size(p_el, &pp) {
             let mut st = self.resolve_run_style_for_cs(mark_rpr, false, None);
             st.size_pt = cs_sz;
             st
@@ -2568,9 +2590,7 @@ impl<'a> ExtractCtx<'a> {
         };
 
         let in_textbox = p_el.ancestors().any(is_txbx_content);
-        let in_footnote = part_path == "word/footnotes.xml" || self.in_endnote_body;
         let has_change_bar = !in_table
-            && !in_footnote
             && !in_textbox
             && crate::revisions::has_change_bar(p_el);
 
@@ -2906,9 +2926,30 @@ impl<'a> ExtractCtx<'a> {
                 "fldSimple" => {
                     let instr = attr_w(ch, "instr").unwrap_or("");
                     if let Some(kind) = classify_dynamic_field(instr) {
-                        let fb = iter_text(ch).trim().to_string();
                         let mut fld_runs = Vec::new();
                         collect_paragraph_runs(ch, &mut fld_runs);
+                        if fld_runs.iter().copied().any(crate::revisions::deleted_run) {
+                            // The displayed deletion is historical text, never
+                            // the source of the replacement field's value.
+                            let depth = field_stack.len();
+                            field_stack.push(FieldState {
+                                in_instr: false,
+                                instr: String::new(),
+                                dynamic_kind: Some(kind),
+                                dynamic_emitted: false,
+                                saw_result_content: false,
+                                form_checkbox: None,
+                                form_dropdown: None,
+                                style: self.resolve_run_style(&pp.rpr, None),
+                            });
+                            self.extract_inline_children(
+                                ch, part_path, pp, rels, avail_w, field_stack, inlines,
+                                anchored_images, anchored_textboxes,
+                            );
+                            field_stack.truncate(depth);
+                            continue;
+                        }
+                        let fb = iter_text(ch).trim().to_string();
                         let first_r = fld_runs.first().copied();
                         let rpr = first_r
                             .map(|r| self.styles.resolve_run(r, &pp.rpr))
@@ -3223,7 +3264,7 @@ impl<'a> ExtractCtx<'a> {
                                         .dynamic_kind
                                         .or_else(|| classify_dynamic_field(&popped.instr));
                                     if let Some(k) = kind {
-                                        if !popped.dynamic_emitted && !rpr.vanish {
+                                        if !popped.dynamic_emitted && !popped.saw_result_content && !rpr.vanish {
                                             inlines.push(InlineIR::Field {
                                                 kind: k,
                                                 fallback_text: "1".to_string(),
@@ -3252,10 +3293,12 @@ impl<'a> ExtractCtx<'a> {
                     if in_instr {
                         continue;
                     }
-                    if let Some(top_dyn) = field_stack
-                        .iter_mut()
-                        .rev()
-                        .find(|f| f.dynamic_kind.is_some())
+                    // A changed result may start with run properties before
+                    // its cached text. Only the live text can bind the field.
+                    let prior_result = style.has_revision && crate::revisions::deleted_run(parent);
+                    if !prior_result
+                        && let Some(top_dyn) = field_stack.iter_mut().rev().find(|f| f.dynamic_kind.is_some())
+                        && (is_w(sub, "t") || (!style.has_revision && !top_dyn.saw_result_content))
                     {
                         if !top_dyn.dynamic_emitted {
                             let fallback = sub.text().unwrap_or("1").trim().to_string();
@@ -4337,47 +4380,54 @@ impl<'a> ExtractCtx<'a> {
                 .and_then(|ex| ex.attribute("cy"))
                 .and_then(|s| s.parse::<f64>().ok())
                 .map(|v| (v / 12_700.0).max(0.0));
-            let rel_w_opt = if ext_w_opt.is_none_or(|w| w <= 0.0) {
-                child_ns(anchor, WP14_NS, "sizeRelH").and_then(|srel_h| {
-                    let frac = child_ns(srel_h, WP14_NS, "pctWidth")
-                        .and_then(|n| n.text())
-                        .and_then(drawing_percentage)?;
-                    if frac <= 0.0 {
-                        return None;
-                    }
-                    let ref_w = match srel_h.attribute("relativeFrom").unwrap_or("margin") {
-                        "page" => self.current_page_w_pt,
-                        "leftMargin" | "insideMargin" => self.current_mar_left_pt,
-                        "rightMargin" | "outsideMargin" => self.current_mar_right_pt,
-                        _ => avail_w,
-                    };
-                    Some((ref_w * frac).max(1.0))
-                })
-            } else {
-                None
-            };
-            let rel_h_opt = if ext_h_opt.is_none_or(|h| h <= 0.0) {
-                child_ns(anchor, WP14_NS, "sizeRelV").and_then(|srel_v| {
-                    let frac = child_ns(srel_v, WP14_NS, "pctHeight")
-                        .and_then(|n| n.text())
-                        .and_then(drawing_percentage)?;
-                    if frac <= 0.0 {
-                        return None;
-                    }
-                    let ref_h = match srel_v.attribute("relativeFrom").unwrap_or("margin") {
-                        "page" => self.current_page_h_pt,
-                        "topMargin" => self.current_mar_top_pt,
-                        "bottomMargin" => self.current_mar_bottom_pt,
-                        _ => (self.current_page_h_pt
-                            - self.current_mar_top_pt
-                            - self.current_mar_bottom_pt)
-                            .max(72.0),
-                    };
-                    Some((ref_h * frac).max(1.0))
-                })
-            } else {
-                None
-            };
+            // Recompute margin-band sizes from section geometry. Keep a
+            // resolved page or text-area extent when one is supplied.
+            let rel_w_opt = child_ns(anchor, WP14_NS, "sizeRelH").and_then(|srel_h| {
+                let frac = child_ns(srel_h, WP14_NS, "pctWidth")
+                    .and_then(|n| n.text())
+                    .and_then(drawing_percentage)?;
+                if frac <= 0.0 {
+                    return None;
+                }
+                let base = srel_h.attribute("relativeFrom").unwrap_or("margin");
+                if !matches!(base, "leftMargin" | "rightMargin" | "insideMargin" | "outsideMargin")
+                    && ext_w_opt.is_some_and(|v| v > 0.0)
+                {
+                    return None;
+                }
+                let ref_w = match base {
+                    "page" => self.current_page_w_pt,
+                    "leftMargin" | "insideMargin" => self.current_mar_left_pt,
+                    "rightMargin" | "outsideMargin" => self.current_mar_right_pt,
+                    _ => (self.current_page_w_pt - self.current_mar_left_pt - self.current_mar_right_pt)
+                        .max(72.0),
+                };
+                Some((ref_w * frac).max(1.0))
+            });
+            let rel_h_opt = child_ns(anchor, WP14_NS, "sizeRelV").and_then(|srel_v| {
+                let frac = child_ns(srel_v, WP14_NS, "pctHeight")
+                    .and_then(|n| n.text())
+                    .and_then(drawing_percentage)?;
+                if frac <= 0.0 {
+                    return None;
+                }
+                let base = srel_v.attribute("relativeFrom").unwrap_or("margin");
+                if !matches!(base, "topMargin" | "bottomMargin")
+                    && ext_h_opt.is_some_and(|v| v > 0.0)
+                {
+                    return None;
+                }
+                let ref_h = match base {
+                    "page" => self.current_page_h_pt,
+                    "topMargin" => self.current_mar_top_pt,
+                    "bottomMargin" => self.current_mar_bottom_pt,
+                    _ => (self.current_page_h_pt
+                        - self.current_mar_top_pt
+                        - self.current_mar_bottom_pt)
+                        .max(72.0),
+                };
+                Some((ref_h * frac).max(1.0))
+            });
             let raw_w = rel_w_opt
                 .or_else(|| ext_w_opt.map(|v| v.max(1.0)))
                 .unwrap_or(144.0);
@@ -6385,24 +6435,24 @@ impl<'a> ExtractCtx<'a> {
             .unwrap_or_default();
 
         let cached_cols = raw_grid_cols.len();
-        let max_cols = count_max_table_columns(&tr_nodes, cached_cols).max(cached_cols);
+        let prior_grid = child_w(tbl_el, "tblGrid")
+            .and_then(|g| child_w(g, "tblGridChange"))
+            .and_then(|chg| child_w(chg, "tblGrid"));
+        let prior_cols = prior_grid.map_or(0, |g| {
+            g.children().filter(|c| is_w(*c, "gridCol")).count()
+        });
+        let max_cols = count_max_table_columns(&tr_nodes, cached_cols, prior_cols).max(cached_cols);
         // In All Markup, deleted columns (`<w:cellDel/>`) remain visible in rows while the
         // current `<w:tblGrid>` lists only surviving columns; fall back to `<w:tblGridChange>`
         // when it matches the expanded row column count.
-        if max_cols > raw_grid_cols.len() {
-            if let Some(prev_cols) = child_w(tbl_el, "tblGrid")
-                .and_then(|g| child_w(g, "tblGridChange"))
-                .and_then(|chg| child_w(chg, "tblGrid"))
-                .map(|g| {
-                    g.children()
-                        .filter(|c| is_w(*c, "gridCol"))
-                        .map(|c| parse_ooxml_measure_pt(c, "w").unwrap_or(0.0).max(0.0))
-                        .collect::<Vec<f64>>()
-                })
-                .filter(|cols| cols.len() == max_cols)
-            {
-                raw_grid_cols = prev_cols;
-            }
+        if max_cols > cached_cols && prior_cols == max_cols
+            && let Some(grid) = prior_grid
+        {
+            raw_grid_cols = grid
+                .children()
+                .filter(|c| is_w(*c, "gridCol"))
+                .map(|c| parse_ooxml_measure_pt(c, "w").unwrap_or(0.0).max(0.0))
+                .collect();
         }
 
         let tbl_box_borders = BoxBorders {
@@ -6450,9 +6500,9 @@ impl<'a> ExtractCtx<'a> {
         // re-resolves all column widths with exact font shaping metrics in `table_layout.rs`.
         fill_column_widths_from_cells(&tr_nodes, &mut grid_cols, explicit_tbl_w_pt, avail_w);
 
-        let is_body_story_table = part_path == "word/document.xml"
-            && !in_hf
-            && !self.in_endnote_body
+        let is_change_bar_table = (part_path == "word/document.xml"
+            || in_hf
+            || part_path == "word/footnotes.xml")
             && !tbl_el
                 .ancestors()
                 .any(|n| is_txbx_content(n) || is_w(n, "tc"));
@@ -6787,8 +6837,8 @@ impl<'a> ExtractCtx<'a> {
                 w_after,
                 cell_spacing_pt: row_cell_spacing_pt,
                 row_align,
-                has_change_bar: is_body_story_table && crate::revisions::has_change_bar(tr),
-                has_row_level_change_bar: is_body_story_table
+                has_change_bar: is_change_bar_table && crate::revisions::has_change_bar(tr),
+                has_row_level_change_bar: is_change_bar_table
                     && crate::revisions::has_row_level_change_bar(tr),
                 cells,
             });
@@ -9453,7 +9503,7 @@ fn parse_css_pt(raw: &str) -> Option<f64> {
     num.trim().parse::<f64>().ok().map(|v| v * mult)
 }
 
-fn count_max_table_columns(rows: &[Node], cached_grid_len: usize) -> usize {
+fn count_max_table_columns(rows: &[Node], cached_grid_len: usize, prior_cols: usize) -> usize {
     let mut max_cols = 0usize;
     let before_limit = if cached_grid_len == 0 {
         4096
@@ -9469,6 +9519,11 @@ fn count_max_table_columns(rows: &[Node], cached_grid_len: usize) -> usize {
             .max(0) as usize;
         let mut cells = Vec::new();
         collect_row_cells(tr, &mut cells);
+        let shows_deletion = prior_cols > cached_grid_len
+            && (tr_pr.is_some_and(|pr| child_w(pr, "del").is_some())
+                || cells.iter().any(|&tc| {
+                    child_w(tc, "tcPr").and_then(|pr| child_w(pr, "cellDel")).is_some()
+                }));
         let row_span_sum: usize = cells
             .into_iter()
             .map(|tc| {
@@ -9490,6 +9545,13 @@ fn count_max_table_columns(rows: &[Node], cached_grid_len: usize) -> usize {
             .and_then(|n| int_attr(Some(n), "val"))
             .unwrap_or(0)
             .max(0) as usize;
+        // A visible deleted row or cell may end in skipped columns. Check
+        // the full span against its old grid before discarding gridAfter as
+        // inconsistent with the shorter current grid.
+        if shows_deletion && raw_before + row_span_sum + raw_after == prior_cols {
+            max_cols = max_cols.max(prior_cols);
+            continue;
+        }
         let grid_after = if cached_grid_len == 0
             || raw_after == cached_grid_len.saturating_sub(cell_end)
             || cell_end > cached_grid_len

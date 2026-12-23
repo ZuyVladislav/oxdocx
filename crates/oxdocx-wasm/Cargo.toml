@@ -1,6 +1,6 @@
 [package]
 name = "oxdocx-wasm"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "WebAssembly bindings for OxDocx v2 (100% client-side pure Rust DOCX to PDF in the browser)"

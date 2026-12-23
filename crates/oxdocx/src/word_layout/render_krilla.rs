@@ -109,19 +109,7 @@ pub fn render_paginated_to_pdf(
         .map(decode_asset)
         .collect();
 
-    let mut valid_bar_xs: Vec<f64> = Vec::with_capacity(ir.sections.len() * 2);
-    for s in &ir.sections {
-        let ml = s.margins.left_pt;
-        valid_bar_xs.push(ml - (ml * 0.5).clamp(8.0, 42.0) - 0.375);
-        if ir.settings.mirror_margins {
-            let mr = s.margins.right_pt;
-            valid_bar_xs.push(mr - (mr * 0.5).clamp(8.0, 42.0) - 0.375);
-            valid_bar_xs.push(s.page_width_pt - mr + (mr * 0.5).clamp(8.0, 42.0) - 0.375);
-            if ir.margin_comments.enabled() {
-                valid_bar_xs.push(s.page_width_pt - mr + 3.0 - 0.375);
-            }
-        }
-    }
+    let valid_bar_xs = super::review_margin::collect_valid_bar_xs(ir);
 
     for page_ir in &paginated.pages {
         let w = (page_ir.width_pt as f32).max(10.0);

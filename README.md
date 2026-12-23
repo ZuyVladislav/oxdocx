@@ -1,4 +1,4 @@
-# OxDocx v2.2
+# OxDocx v2.3
 
 **Pure Rust headless DOCX (OOXML) to PDF & PDF/A-2b direct layout engine — Microsoft Word fidelity with zero Microsoft Office, zero LibreOffice, zero Typst, and zero proprietary fonts.**
 
@@ -11,20 +11,28 @@
 
 ---
 
-## What's New in v2.2 (Direct Layout M23–M27 Fidelity & NDB 2026-12)
+## What's New in v2.3 (Direct Layout M28–M35 Fidelity)
 
-Building on the pure Rust direct layout architecture introduced in v2.0 (`WordDocIR` + `rustybuzz` + `ttf-parser` + `unicode-bidi` + native OpenType `MATH` + Word Paginator + `krilla`, with **zero Typst / `comemo`** dependencies), **OxDocx v2.2.0** advances every benchmark and overtakes `jubarte-0.12.0` on raw score in the 400-document All Markup suite:
+Building on the pure Rust direct layout architecture introduced in v2.0 (`WordDocIR` + `rustybuzz` + `ttf-parser` + `unicode-bidi` + native OpenType `MATH` + Word Paginator + `krilla`, with **zero Typst / `comemo`** dependencies), **OxDocx v2.3.0** ships Direct Layout M28–M35 improvements and advances every measured benchmark:
 
-- **Higher fidelity across every benchmark (with 0 Microsoft fonts):**
-  - **Blind Holdout (200 unseen docs):** **90.30%** Windows (**191 / 200** exact pages, median `99.70%`, `<70=223`) / **89.97%** Open World 73 (`190 / 200`) / **89.85%** Open 53 (`190 / 200`) — **+0.32 pp** Windows over v2.1.0, **+19.94 pp** over WordCraft v0.21.0, **+25.21 pp** over LibreOffice 26.2.7.1.
-  - **9-Category Open Suite (800 docs):** **95.41%** Windows (**798 / 800** exact pages, median `99.88%`, `<70=390`) / **95.04%** Open World 73 (`795 / 800`) / **94.83%** Open 53 (`796 / 800`).
-  - **Real-World Public (50 docs):** **97.71%** (**50 / 50** exact pages, median `99.91%`, `<70=2`).
-  - **Real-World Blind (20 unseen docs):** **86.84%** and **20 / 20 (100%)** exact page count (median `99.21%`).
-  - **Legacy 150 Regression Gate:** **150 / 150 (100%)** exact pages, **94.46%** Ink-F1 (median `99.91%`).
-  - **All Markup Review Suite (NDB-400, 400 docs, Track Changes + Margin Comments):** **79.98 raw / 79.91 page-fidelity** (`388 / 400` exact pages, `0` failures — **+0.05 raw ahead of `jubarte-0.12.0` `79.93`**): `clean` `83.57/83.54`, `tracking_without_comments` `77.81/77.63` (`+0.12` vs `jubarte`), `with_comments_clean` `80.96/80.93` (`+1.25` vs `jubarte`), `with_comments_tracking` `77.58/77.53` (`+0.46` vs `jubarte`).
-  - **NDB `convert_1000` (edition 2026-12, 1,000 docs, 5,429 pages):** **76.52 raw / 76.34 page-fidelity** (**941 / 1,000** exact pages, `0` failures, `~18s` total): **#1 on comments** (`with_comments_clean` `81.92`, `+4.06` vs `jubarte-0.21.0`; `with_comments_tracking` `77.02`, `+1.50` vs `jubarte-0.21.0`), **`+17.72`** vs LibreOffice 26.8.3 (`913W-87L`), **`+15.77`** vs rdocx 0.18.0 (`904W-92L`), **`+15.38`** vs WordCraft 0.19.1 (`840W-159L`), **`+10.51`** vs ONLYOFFICE 10.0 (`807W-192L`), **`+3.79`** vs docxide 0.23.2 (`658W-342L`).
-- **Key Direct Layout M23–M27 improvements:** Implicit hanging list-tab and zero-position `numTab` thresholds, transitional `start`/`end` hanging lists, `contextualSpacing` before tables, page-anchored full-width float tables, even-odd polygon scanline wrapping, `vMerge` continue shared row `tcMar`, rotated anchor AABB alignment, `tblPrEx` row justification, centered `atLeast` row splitting, zero-height inline connectors, single-face CloudFonts (`notTrueType` filtering), textbox overflow clipping, table `effectExtent`, table-level `tblPrChange` revision change bars, mirrored margins/review bars, and `SimHei` SC sans-serif fallback priority.
-- **Compact Pure Rust Footprint:** **14.58 MiB** stripped Linux `x86_64` ELF (**15.68 MiB** Windows EXE), **74.3 MB** hardened distroless Docker image (`512 MiB` RO, 30 open fonts), and built-in open-source fallback fonts for standalone binaries.
+- **Verified v2.3.0 benchmark gains (0 Typst / `comemo`):**
+  - **Blind Holdout (200 unseen docs):** **90.33%** Windows (**+0.03 pp** vs v2.2.0) / **90.00%** Open World 73 (`0` Microsoft fonts, **+0.03 pp** vs v2.2.0).
+  - **9-Category Open Suite (800 docs):** **95.55%** Windows (**+0.14 pp** vs v2.2.0).
+  - **Extended Open Training Suite (300 docs):** **90.07%** (**+1.19 pp** vs v2.2.0 `88.88%`).
+  - **All Markup Review Suite (NDB-400, 400 docs):** **79.989 raw** (above `jubarte-0.12.0` `79.93`).
+  - **NDB `convert_1000` (edition 2026-12, 1,000 docs):** **76.526 raw**.
+- **Key Direct Layout M28–M35 improvements:** Cell `keepNext` split protection, mirrored gutter/footnote/header change bars and continuous `MoveTo` double underline (M28); preserved list indents and cleared page tables/footnotes (M29); preserved cell picture offsets and float alignment within header/footer margin bands (M30); mirrored inline table origins and visual-order split cell fitting (M33); separate list histories and revised field results preserved across stories (M34); headers kept with split rows plus resolved tabs and drawing margins (M35).
+- **Compact Pure Rust Footprint:** **14.60 MiB** (`15,304,624` B) Linux `x86_64` ELF (**15.70 MiB** Windows EXE), **80.5 MB** hardened distroless Docker image (`512 MiB` RO, 60 open-source fonts, `0` Microsoft fonts), and built-in open-source fallback fonts for standalone binaries.
+
+### Previous Baseline (v2.2.0)
+
+- **Blind Holdout (200 docs):** `90.30%` Windows (`191 / 200` exact, median `99.70%`, `<70=223`) / `89.97%` Open World 73 (`190 / 200`) / `89.85%` Open 53 (`190 / 200`).
+- **9-Category Open Suite (800 docs):** `95.41%` Windows (`798 / 800` exact, median `99.88%`, `<70=390`) / `95.04%` Open World 73 (`795 / 800`) / `94.83%` Open 53 (`796 / 800`).
+- **Real-World Public (50 docs):** `97.71%` (`50 / 50` exact, median `99.91%`, `<70=2`).
+- **Real-World Blind (20 docs):** `86.84%` (`20 / 20` exact, median `99.21%`).
+- **Legacy 150 Regression Gate:** `150 / 150` exact, `94.46%` Ink-F1 (median `99.91%`).
+- **NDB-400 (400 docs):** `79.98 raw / 79.91 pf` (`388 / 400` exact, `0` failures).
+- **NDB `convert_1000` (edition 2026-12):** `76.52 raw / 76.34 pf` (`941 / 1,000` exact, `0` failures).
 
 ---
 
@@ -34,11 +42,11 @@ Converting Microsoft Word `.docx` files on Linux servers and containers usually 
 - **LibreOffice headless** is slow, heavy (~1+ GB), drifts from Word pagination, drops or misplaces OMML equations and floating text wraps, and struggles under tight container RAM limits.
 - **Fast lightweight converters** skip Microsoft Word's complex layout semantics (compatibility modes, metric-matched font shaping, floating wraps, multi-column sections, RTL/BiDi, CJK `docGrid`, Track Changes + margin comment cards), causing page counts to diverge.
 
-**OxDocx v2.2** parses OOXML directly into a typed `WordDocIR`, shapes text and native Office Math (`OMML`) via `rustybuzz` + OpenType `MATH`, runs a Word-compatible paginator, and serializes PDF 1.7 / archival PDF/A-2b directly via [krilla](https://github.com/LaurenzV/krilla) — in a **~15 MB single Rust binary**, a hardened **~74 MB distroless Docker container (`512 MiB` RAM, `--read-only`, `--network=none`)**, or **browser WebAssembly**.
+**OxDocx v2.3** parses OOXML directly into a typed `WordDocIR`, shapes text and native Office Math (`OMML`) via `rustybuzz` + OpenType `MATH`, runs a Word-compatible paginator, and serializes PDF 1.7 / archival PDF/A-2b directly via [krilla](https://github.com/LaurenzV/krilla) — in a **~15 MB single Rust binary**, a hardened **~80 MB distroless Docker container (`512 MiB` RAM, `--read-only`, `--network=none`)**, or **browser WebAssembly**.
 
 ### Key Capabilities
 
-- **Word-faithful pagination on zero Microsoft fonts:** Metric-matched open-source shaping (`vendor/oxdocx-metrics`) aligns Liberation, Carlito, Caladea, DejaVu, and Noto metrics with Microsoft Word line breaks and page counts. On our 200-document strictly held-out blind suite, OxDocx v2.2 with **0 Microsoft fonts** achieves **89.97%** Ink-F1.
+- **Word-faithful pagination on zero Microsoft fonts:** Metric-matched open-source shaping (`vendor/oxdocx-metrics`) aligns Liberation, Carlito, Caladea, DejaVu, and Noto metrics with Microsoft Word line breaks and page counts. On our 200-document strictly held-out blind suite, OxDocx v2.3 with **0 Microsoft fonts** achieves **90.00%** Ink-F1.
 - **Rich OOXML feature coverage:** Native OpenType **OMML** equations, complex tables (`tblGrid`, nested tables, merged cells, repeating headers, `cantSplit`/`keepLines` row splitting), multi-column continuous sections, floating shapes/images/tables with even-odd polygon wrap geometry, headers/footers, footnotes/endnotes, DrawingML charts, WMF/EMF vector rendering, **RTL/BiDi** (Arabic Kashida & Hebrew), **CJK** (`docGrid`, ruby/kinsoku, `fitText`), Strict OOXML & non-Word generators (Google Docs, LibreOffice, WPS, Pandoc).
 - **Track Changes & Word-style Margin Comments:** Full All Markup rendering (`--revisions markup --comments margin`) with author color coding, inline insertions/deletions/moves, table-level and row/cell change bars, OMML revision markup, mirrored review margins, and right-margin callout cards with connector lines.
 - **Archival PDF/A-2b:** Export ISO 19005-2 PDF/A-2b (`--pdf-a`) with preserved `docProps/core.xml` XMP metadata, sRGB ICC intent, and PDF outline bookmarks.
@@ -81,16 +89,19 @@ Evaluated against Microsoft Word reference PDFs at 100 DPI using visual **Ink-F1
 
 | Corpus | Engine | Ink-F1 (±2px) | Exact Pages |
 | --- | --- | ---: | ---: |
-| **Blind Holdout (200 docs, 1,694p)** | **OxDocx v2.2 (Windows Native)** | **90.30%** | **191 / 200 (95.5%)** |
-| *(strictly unseen)* | **OxDocx v2.2 (Open World 73, 0 MS)** | **89.97%** | **190 / 200 (95.0%)** |
-| | **OxDocx v2.2 (Open 53, 0 MS)** | **89.85%** | **190 / 200 (95.0%)** |
+| **Blind Holdout (200 docs, 1,694p)** | **OxDocx v2.3 (Windows Native)** | **90.33%** | — |
+| *(strictly unseen)* | **OxDocx v2.3 (Open World 73, 0 MS)** | **90.00%** | — |
+| | OxDocx v2.2 (Windows Native) | 90.30% | 191 / 200 (95.5%) |
+| | OxDocx v2.2 (Open World 73, 0 MS) | 89.97% | 190 / 200 (95.0%) |
+| | OxDocx v2.2 (Open 53, 0 MS) | 89.85% | 190 / 200 (95.0%) |
 | | OxDocx v2.1 (Windows / Open World 73) | 89.98% / 89.87% | 190 / 200 (95.0%) |
 | | OxDocx v1.0 (Open World 73, legacy Typst) | 84.68% | 185 / 200 (92.5%) |
 | | WordCraft v0.21.0 | 70.36% | 154 / 200 (77.0%) |
 | | LibreOffice 26.2.7.1 | 65.09% | 142 / 200 (71.0%) |
-| **9-Category Open Suite (800 docs, 6,947p)** | **OxDocx v2.2 (Windows Native)** | **95.41%** | **798 / 800 (99.8%)** |
-| | **OxDocx v2.2 (Open World 73, 0 MS)** | **95.04%** | **795 / 800 (99.4%)** |
-| | **OxDocx v2.2 (Open 53, 0 MS)** | **94.83%** | **796 / 800 (99.5%)** |
+| **9-Category Open Suite (800 docs, 6,947p)** | **OxDocx v2.3 (Windows Native)** | **95.55%** | — |
+| | OxDocx v2.2 (Windows Native) | 95.41% | 798 / 800 (99.8%) |
+| | OxDocx v2.2 (Open World 73, 0 MS) | 95.04% | 795 / 800 (99.4%) |
+| | OxDocx v2.2 (Open 53, 0 MS) | 94.83% | 796 / 800 (99.5%) |
 | | OxDocx v2.1 (Windows / Open World 73) | 95.31% / 94.94% | 798 / 800 (99.8%) |
 | | OxDocx v1.0 (Windows / Open World 73) | 92.75% / 92.63% | 799 / 800 (99.9%) |
 | | WordCraft v0.21.0 | 71.30% | 603 / 800 (75.4%) |
@@ -108,10 +119,12 @@ Evaluated against Microsoft Word reference PDFs at 100 DPI using visual **Ink-F1
 
 ### Track Changes & Margin Comments (NDB-400 & NDB `convert_1000` Edition 2026-12)
 
-- **NDB-400 (400 docs, All Markup vs MS Word for Mac):** **`79.98 raw / 79.91 page-fidelity`** (**`388 / 400`** exact pages, `0` failures — **`+0.05 raw` above `jubarte-0.12.0` `79.93`**): `clean` `83.57/83.54`, `tracking_without_comments` `77.81/77.63` (`+0.12` vs `jubarte`), `with_comments_clean` `80.96/80.93` (`+1.25` vs `jubarte`), `with_comments_tracking` `77.58/77.53` (`+0.46` vs `jubarte`).
-- **NDB `convert_1000` (edition 2026-12, 1,000 docs, 5,429 pages):** **`76.52 raw / 76.34 page-fidelity`** (**`941 / 1,000`** exact pages, `0` failures, `~18s` total): `clean` `79.18`, `tracking_without_comments` `73.39`, `with_comments_clean` **`81.92` (#1, `+4.06` vs `jubarte-0.21.0`)**, `with_comments_tracking` **`77.02` (#1, `+1.50` vs `jubarte-0.21.0`)**.
+- **OxDocx v2.3.0 (M35 direct-only):** NDB-400 **`79.989 raw`** (above `jubarte-0.12.0` `79.93`); NDB `convert_1000` (edition 2026-12) **`76.526 raw`**.
+- **OxDocx v2.2.0 (previous full breakdown):**
+  - **NDB-400 (400 docs, All Markup vs MS Word for Mac):** `79.98 raw / 79.91 page-fidelity` (`388 / 400` exact pages, `0` failures): `clean` `83.57/83.54`, `tracking_without_comments` `77.81/77.63`, `with_comments_clean` `80.96/80.93`, `with_comments_tracking` `77.58/77.53`.
+  - **NDB `convert_1000` (edition 2026-12, 1,000 docs, 5,429 pages):** `76.52 raw / 76.34 page-fidelity` (`941 / 1,000` exact pages, `0` failures, `~18s` total): `clean` `79.18`, `tracking_without_comments` `73.39`, `with_comments_clean` `81.92`, `with_comments_tracking` `77.02`.
 
-| NDB `convert_1000` Head-to-Head (raw) | Delta | Record (W-L) |
+| NDB `convert_1000` Head-to-Head (v2.2.0 baseline, raw) | Delta | Record (W-L) |
 | --- | ---: | ---: |
 | vs LibreOffice 26.8.3 | **+17.72** | 913W–87L |
 | vs rdocx 0.18.0 | **+15.77** | 904W–92L |
@@ -123,9 +136,9 @@ Evaluated against Microsoft Word reference PDFs at 100 DPI using visual **Ink-F1
 
 ### Footprint, Speed & Headless Linux Verification
 
-- **Binary size (pure Rust, 0 Typst):** **14.58 MiB** (`15,288,528` B) stripped Linux `x86_64` ELF (`libc.so.6`, `libm.so.6`, `libgcc_s.so.1` only), **15.68 MiB** (`16,440,320` B) Windows `x86_64` EXE.
+- **Binary size (pure Rust, 0 Typst):** **14.60 MiB** (`15,304,624` B) Linux `x86_64` ELF (`libc.so.6`, `libm.so.6`, `libgcc_s.so.1` only), **15.70 MiB** (`16,465,920` B) Windows `x86_64` EXE.
 - **Throughput & cold start:** **250–530 pages/s** batch throughput (`~18s` for 1,000 documents / 5,429 pages), **1.4–16.9 ms** engine init.
-- **Hardened Distroless Docker (`512 MiB` RO):** **74.3 MB** unpacked (`gcr.io/distroless/cc-debian12:nonroot`, 30 open-source fonts, `0` Microsoft fonts), verified `3/3` with `--read-only --network=none --memory=512m` across basic PDF, All Markup, and archival PDF/A-2b.
+- **Hardened Distroless Docker (`512 MiB` RO):** **80.5 MB** (`gcr.io/distroless/cc-debian12:nonroot`, 60 open-source fonts, `0` Microsoft fonts), verified `3/3` with `--read-only --network=none --memory=512m` across basic PDF (`402.7 ms`), All Markup (`285.0 ms`), and archival PDF/A-2b (`294.3 ms`).
 
 ---
 
@@ -157,7 +170,7 @@ oxdocx --batch --parallel --metrics-json \
   b.docx=b.pdf
 ```
 
-### 2. Hardened Docker Image (~74 MB Distroless / ~120 MB Slim)
+### 2. Hardened Docker Image (~80 MB Distroless / ~120 MB Slim)
 
 ```bash
 docker run --rm \

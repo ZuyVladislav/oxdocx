@@ -71,6 +71,9 @@ pub fn resolve_table_grid(
 
     let base_avail_w = avail_w.max(36.0);
     let eff_align = effective_table_align(tbl);
+    // Inline visual RTL tables start at the right text edge. An anchored
+    // table gets its physical origin from the floating positioning rules.
+    let rtl_start = tbl.bidi_visual && tbl.floating.is_none();
     let center_autofit_overflows_col = eff_align == TableAlign::Center
         && !tbl.is_fixed_layout
         && matches!(tbl.tbl_width, TableWidthSpec::Auto)
@@ -85,49 +88,51 @@ pub fn resolve_table_grid(
                 .sum();
             tcw_sum > base_avail_w + 1.0
         });
-    // Word 2007/2010 (`compatibilityMode <= 14`) aligns a left-aligned top-level table's outer
-    // cell text edges with the page text margins by overhanging the first cell's left padding
-    // and expanding an auto-width table's available width by `left_mar + right_mar`.
-    // A centered auto-width table whose explicit cell widths overflow a narrower column
-    // (e.g. inside a multi-column section) similarly expands its autofit target by `first_l + last_r`.
-    let (legacy_left_overhang, legacy_right_overhang) = if !is_nested
+    // Word 2007/2010 aligns the first cell's leading text edge with the
+    // text margin. AutoFit can use both outer insets, including for a
+    // centered grid whose explicit widths overflow a narrow column.
+    let (legacy_start_overhang, legacy_end_overhang) = if !is_nested
         && settings.compatibility_mode <= 14
         && settings.has_settings_xml
         && (eff_align == TableAlign::Left || center_autofit_overflows_col)
     {
-            let first_l = tbl
-                .rows
-                .first()
-                .and_then(|r| r.cells.first())
-                .filter(|c| c.grid_col == 0)
-                .map_or(0.0, |c| {
-                    let base_l = if tbl.legacy_start_only_left_overhang {
-                        tbl.default_cell_margins.left_pt.max(5.4)
-                    } else {
-                        c.margins.left_pt
-                    };
-                    base_l
-                        + if eff_cs > 0.0 && tbl.tbl_borders.left.is_none() {
-                            eff_cs
-                        } else {
-                            0.0
-                        }
-                });
-            let last_r = tbl
-                .rows
-                .first()
-                .and_then(|r| r.cells.last())
-                .filter(|c| c.grid_col + c.col_span >= n_cols)
-                .map_or(0.0, |c| c.margins.right_pt);
-            (first_l, last_r)
-        } else {
-            (0.0, 0.0)
-        };
+        let first_margin = tbl
+            .rows
+            .first()
+            .and_then(|r| r.cells.first())
+            .filter(|c| c.grid_col == 0)
+            .map_or(0.0, |c| {
+                let start_border = if rtl_start { tbl.tbl_borders.right } else { tbl.tbl_borders.left };
+                let leading = if rtl_start {
+                    c.margins.right_pt
+                } else if tbl.legacy_start_only_left_overhang {
+                    tbl.default_cell_margins.left_pt.max(5.4)
+                } else {
+                    c.margins.left_pt
+                };
+                leading + if eff_cs > 0.0 && start_border.is_none() {
+                    eff_cs
+                } else {
+                    0.0
+                }
+            });
+        let last_margin = tbl
+            .rows
+            .first()
+            .and_then(|r| r.cells.last())
+            .filter(|c| c.grid_col + c.col_span >= n_cols)
+            .map_or(0.0, |c| {
+                if rtl_start { c.margins.left_pt } else { c.margins.right_pt }
+            });
+        (first_margin, last_margin)
+    } else {
+        (0.0, 0.0)
+    };
 
     let legacy_overhang = if tbl.indent_pt.abs() < 0.1
-        && (legacy_left_overhang > 0.0 || legacy_right_overhang > 0.0)
+        && (legacy_start_overhang > 0.0 || legacy_end_overhang > 0.0)
     {
-        legacy_left_overhang + legacy_right_overhang
+        legacy_start_overhang + legacy_end_overhang
     } else {
         0.0
     };
@@ -136,10 +141,10 @@ pub fn resolve_table_grid(
     } else {
         base_avail_w
     };
-    let pct_overhang = if tbl.indent_pt <= legacy_left_overhang + 0.5
-        && (legacy_left_overhang > 0.0 || legacy_right_overhang > 0.0)
+    let pct_overhang = if tbl.indent_pt <= legacy_start_overhang + 0.5
+        && (legacy_start_overhang > 0.0 || legacy_end_overhang > 0.0)
     {
-        legacy_left_overhang + legacy_right_overhang
+        legacy_start_overhang + legacy_end_overhang
     } else if !is_nested
         && !settings.has_settings_xml
         && matches!(tbl.tbl_width, TableWidthSpec::Pct(_))
@@ -338,15 +343,23 @@ pub fn resolve_table_grid(
     col_x_offsets_pt.push(acc);
     let total_width_pt = acc;
 
-    let mut table_x_offset_pt = match eff_align {
-        TableAlign::Left => tbl.indent_pt,
+    let start_inset = tbl.indent_pt - legacy_start_overhang.max(0.0);
+    let table_x_offset_pt = match eff_align {
+        TableAlign::Left if rtl_start => {
+            // Preserve a full-width grid when rounding of the stored widths
+            // and borders leaves the two origins within half a point.
+            let mirrored = base_avail_w - total_width_pt - start_inset;
+            if (mirrored - start_inset).abs() <= 0.5 {
+                start_inset
+            } else {
+                mirrored
+            }
+        }
+        TableAlign::Left => start_inset,
         TableAlign::Center => (base_avail_w - total_width_pt) * 0.5,
+        TableAlign::Right if rtl_start => 0.0,
         TableAlign::Right => base_avail_w - total_width_pt,
     };
-
-    if legacy_left_overhang > 0.0 && eff_align == TableAlign::Left {
-        table_x_offset_pt -= legacy_left_overhang;
-    }
 
     ResolvedTableGrid {
         col_widths_pt,

@@ -34,6 +34,9 @@ pub struct ShapedSegment {
     pub style: ResolvedRunStyle,
     pub glyphs: Vec<PositionedGlyph>,
     pub width_pt: f64,
+    /// A pending leader contains one pattern unit and reserves the full tab
+    /// span until pagination has applied cell, frame and column offsets.
+    pub leader_pitch_pt: Option<f64>,
     pub face_win_ascent_ratio: f64,
     pub face_win_descent_ratio: f64,
     pub face_word_single_ratio: f64,
@@ -188,6 +191,17 @@ fn shape_uniform_case_run(
             } else {
                 super::font_pool::decode_symbol_pua_to_unicode(query_family, ch).unwrap_or(ch)
             }
+        } else if ch == '\u{2011}' {
+            // MS Word renders `<w:noBreakHyphen/>` using the active face's ASCII hyphen-minus
+            // when the face lacks a dedicated U+2011 glyph, avoiding a fallback face switch
+            // that splits underlines/strikethroughs and alters advance metrics.
+            let needs_ascii_hyphen = pool
+                .resolve_primary(query_family, style.bold, style.italic)
+                .is_some_and(|rf| {
+                    let lf = pool.get(rf.font_id);
+                    !lf.has_char('\u{2011}') && lf.has_char('-')
+                });
+            if needs_ascii_hyphen { '-' } else { ch }
         } else {
             ch
         };
@@ -426,6 +440,7 @@ fn shape_single_face_piece(
                 piece_text,
             );
             return Some(ShapedSegment {
+                leader_pitch_pt: None,
                 face,
                 text: piece_text.to_string(),
                 render_size_pt: base_render_size_pt,
@@ -525,6 +540,8 @@ fn shape_single_face_piece(
             // the primary face's space glyph (with exact em advance for typographic spaces)
             // instead of jumping to a taller fallback font such as Calibri.
             ' '
+        } else if ch == '\u{2011}' && !loaded.has_char(ch) && loaded.has_char('-') {
+            '-'
         } else if matches!(ch, '\u{00AD}' | '\u{200B}') {
             // Zero-width soft hyphen / ZWSP inside a line (visible hyphen is shaped separately on break).
             ch
@@ -1252,6 +1269,7 @@ fn shape_single_face_piece(
     }
 
     Some(ShapedSegment {
+        leader_pitch_pt: None,
         face,
         text: piece_text.to_string(),
         render_size_pt: eff_render_size_pt,
